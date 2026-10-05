@@ -192,6 +192,18 @@ class RideProcessor(val config: RideConfig) {
         serviceRestarts++
     }
 
+    /**
+     * The engine restarted its service and resumes recording at [tNs] after a gap (crash recovery): counted like
+     * [noteServiceRestart], and — like a user [resume] — samples from [tNs] on are plausible although the recording
+     * jumped ahead, so the first samples after the gap are not dropped as an implausible clock jump. The engine calls
+     * it before feeding any sample of the resumed recording, writes a `service_restarted` event at the same [tNs]
+     * (a replay applies it there), and never feeds samples older than [tNs] afterwards.
+     */
+    fun noteServiceRestart(tNs: Long) {
+        serviceRestarts++
+        if (result == null) merger.noteResume(tNs)
+    }
+
     /** The rider pressed "I'm OK" on the crash countdown. */
     fun cancelCrashAlert() = pipeline.crash.cancel()
 

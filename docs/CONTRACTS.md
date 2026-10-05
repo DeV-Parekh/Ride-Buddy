@@ -128,6 +128,12 @@ data class RideResult(val summary: RideSummary, val corners: List<Corner>, val s
 
 `RbrWriter`, `RbrReader` and `ReplayRunner` (§6) also live in core. DEFLATE is an `expect`/`actual` (jvm: `java.util.zip`; ios: `platform.zlib`), so commonMain stays pure Kotlin.
 
+Engine additions (v1.7, additive):
+- `fun noteServiceRestart(tNs: Long)`: the engine restarted its service and resumes recording at `tNs` after a gap (crash recovery). It counts like `noteServiceRestart()` and, like a user resume, makes samples from `tNs` on plausible, so the first samples after the gap are not dropped as a clock jump. The engine calls it before feeding any resumed sample, writes a `service_restarted` event at the same `tNs`, and never feeds samples older than `tNs` afterwards. A replay applies the event at its time.
+- `RbrReplay.restore(segments, config)` / `restoreStreaming(sources, config)` return the processor after feeding every segment, **unfinished** (crash recovery continues it); `replay()` = restore + finish. `restoreStreaming` decodes one segment at a time (sources are called up to twice), so memory stays at about two decoded segments; `ReplayRunner` uses it.
+- `WireJson` (commonMain): `encodeLiveMetrics`, `encodeRideResult` (the engine envelope `{schemaVersion: 1, summary, corners, style, extras, routeGeoJson}`, `routeGeoJson` embedded as an object or `null`), `encodeProfile`, `decodeProfile`. All use `RideJson`.
+- Build: core publishes `app.ridebuddy:ridebuddy-core-jvm:<version>` (JVM 17 bytecode) with `./gradlew publishAllPublicationsToEngineLocalRepository` to `core/build/engine-repo` for the Android engine.
+
 ---
 
 ## 3. Measured values and confidence
@@ -880,3 +886,7 @@ WebSocket-only codes:
 - **v1.5 (2026-10-05)**: Core fixer, from the core audit. §2 and §6.3 only; additive.
   - §2: `RideProcessor.on…` return a `SampleStatus`; `onDtcs`, `noteSosSent` and `finish(endTNs, rawSegmentCount)` fill `obd.dtcsSeen`, `events.sosSent` and `rawSegments.count`.
   - §6.3: event types `sample_rejected`, `obd_dtcs` and `sos_sent`, so a replay reproduces the device result exactly.
+- **v1.7 (2026-10-05)**: Phase 2 engine builder (PHASE2_PLAN §0.4, docs/research/engine.md R1). §2 only; additive, no wire change.
+  - `RideProcessor.noteServiceRestart(tNs)`; the replay applies `service_restarted` events with their time (previously only counted), so a ride recovered after a kill gap > 10 s gives the same result on the device and in a replay.
+  - Streaming `RbrReplay.restore`/`restoreStreaming` (unfinished processor; segments decoded one at a time; a simulated 3.8 h ride replays in a 256 MB heap, where the whole-ride replay ran out of memory at 512 MB). Item order unchanged (checked against the previous implementation).
+  - `WireJson` string codec for the engine ⇄ app boundary; `RbrReader.readHeaderOnly`; core published as a JVM 17 jar for the Android build.

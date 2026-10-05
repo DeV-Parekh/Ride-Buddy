@@ -1,6 +1,9 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
 plugins {
     kotlin("multiplatform") version "2.2.21"
     kotlin("plugin.serialization") version "2.2.21"
+    `maven-publish`
 }
 
 group = "app.ridebuddy"
@@ -8,7 +11,13 @@ version = "0.1.0"
 
 kotlin {
     jvmToolchain(21)
-    jvm()
+    jvm {
+        // The Android app build (React Native Gradle plugin) compiles every module for Java 17 and Kotlin refuses to
+        // inline bytecode of a newer target, so the jar the engine consumes must be JVM 17 bytecode (PHASE2_PLAN D5).
+        compilerOptions {
+            jvmTarget.set(JvmTarget.JVM_17)
+        }
+    }
 
     sourceSets {
         commonMain.dependencies {
@@ -16,6 +25,22 @@ kotlin {
         }
         commonTest.dependencies {
             implementation(kotlin("test"))
+        }
+    }
+}
+
+// Java bytecode level follows the Kotlin target (there are no Java sources today; this keeps the two consistent).
+tasks.withType<JavaCompile>().configureEach {
+    options.release.set(17)
+}
+
+// `./gradlew publishAllPublicationsToEngineLocalRepository` writes app.ridebuddy:ridebuddy-core-jvm:<version> to a
+// file repository that the Android engine module (app/modules/ride-engine) consumes (PHASE2_PLAN D5, §4.2).
+publishing {
+    repositories {
+        maven {
+            name = "engineLocal"
+            url = uri(layout.buildDirectory.dir("engine-repo"))
         }
     }
 }

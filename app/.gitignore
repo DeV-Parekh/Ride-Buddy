@@ -1,0 +1,13 @@
+node_modules/
+.expo/
+dist/
+web-build/
+android/
+ios/
+coverage/
+*.apk
+*.aab
+.jest-cache/
+npm-debug.*
+.env
+.env.local

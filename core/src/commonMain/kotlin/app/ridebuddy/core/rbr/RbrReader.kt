@@ -155,6 +155,12 @@ object RbrReader {
         return RbrSegment(header, accel, gyro, mag, gnss, baro, attitude, obd, events, end, truncated, skipped)
     }
 
+    /**
+     * Decodes only the header. [bytes] may be just the start of the file (at most 16 + [RbrFormat.MAX_HEADER_BYTES] + 4
+     * bytes are needed).
+     */
+    fun readHeaderOnly(bytes: ByteArray): RbrHeader = readHeader(bytes, ByteCursor(bytes))
+
     private val KNOWN_STREAMS = setOf("accel", "gyro", "mag", "gnss", "baro", "attitude", "obd")
 
     /** Record-header sanity before allocating anything (see [RbrFormat.MAX_RECORD_RAW_BYTES]). */
