@@ -134,8 +134,14 @@ class ElevationEstimator {
         baroCount++
     }
 
-    /** One GNSS fix. [altMslM]/[altEllM] as delivered; the reference is chosen from the first fix with altitude. */
-    fun onGnss(tS: Double, altMslM: Double?, altEllM: Double?, vAccM: Double?, speedMps: Double) {
+    /**
+     * One GNSS fix. [altMslM]/[altEllM] as delivered; the reference is chosen from the first fix with altitude.
+     * Non-finite values are treated as absent (defence in depth: [GnssSanitizer] already clears them upstream).
+     */
+    fun onGnss(tS: Double, altMslMRaw: Double?, altEllMRaw: Double?, vAccMRaw: Double?, speedMps: Double) {
+        val altMslM = altMslMRaw?.takeIf { it.isFinite() }
+        val altEllM = altEllMRaw?.takeIf { it.isFinite() }
+        val vAccM = vAccMRaw?.takeIf { it.isFinite() && it >= 0 }
         if (altRef == null) altRef = when {
             altMslM != null -> AltRef.MSL
             altEllM != null -> AltRef.ELLIPSOID
@@ -200,7 +206,9 @@ class ElevationEstimator {
             val conf = ConfidenceRules.elevation(false, medianVAcc())
             // GNSS-only gain error is dominated by slowly wandering vertical error: ±15 % (estimate) plus 5 m.
             val sd = 0.15 * maxOf(acc.gainM, acc.lossM) + 5.0
-            return ElevationResult(acc.gainM, acc.lossM, sd, conf, smoothed.min(), smoothed.max(), ref, ElevationSource.GNSS, false)
+            return ElevationResult(
+                acc.gainM, acc.lossM, sd, conf, smoothed.finiteMin(), smoothed.finiteMax(), ref, ElevationSource.GNSS, false,
+            )
         }
         val reg = DriftRegression()
         val sm = AltitudeSmoother()
@@ -221,10 +229,13 @@ class ElevationEstimator {
         val conf = ConfidenceRules.elevation(stable, medianVAcc())
         val sd = 0.05 * maxOf(acc.gainM, acc.lossM) + 2.0
         return ElevationResult(
-            acc.gainM, acc.lossM, sd, conf, absolute.min(), absolute.max(), ref,
+            acc.gainM, acc.lossM, sd, conf, absolute.finiteMin(), absolute.finiteMax(), ref,
             if (dynamic) ElevationSource.FUSED else ElevationSource.BARO, dynamic,
         )
     }
+
+    private fun List<Double>.finiteMin(): Double? = filter { it.isFinite() }.minOrNull()
+    private fun List<Double>.finiteMax(): Double? = filter { it.isFinite() }.maxOrNull()
 
     companion object {
         const val DEFAULT_VACC_M = 8.0

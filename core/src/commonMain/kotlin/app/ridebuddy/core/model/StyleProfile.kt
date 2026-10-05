@@ -65,10 +65,14 @@ data class Trait(
     val inputs: Map<String, Double>,
 ) {
     companion object {
-        fun of(score: Double?, basisCount: Int, inputs: Map<String, Double>): Trait {
+        /**
+         * A trait whose confidence is the CONTRACTS §3.2 score rule for [basisCount], capped by [cap] (the data-quality
+         * caps that apply to the events behind it).
+         */
+        fun of(score: Double?, basisCount: Int, inputs: Map<String, Double>, cap: Confidence = Confidence.HIGH): Trait {
             if (score == null || !score.isFinite()) return Trait(null, null, null, basisCount, inputs.filterFinite())
             val s = kotlin.math.round(score.coerceIn(0.0, 100.0)).toInt()
-            return Trait(s, TraitBand.of(s), ConfidenceRules.score(basisCount), basisCount, inputs.filterFinite())
+            return Trait(s, TraitBand.of(s), ConfidenceRules.score(basisCount).cap(cap), basisCount, inputs.filterFinite())
         }
 
         private fun Map<String, Double>.filterFinite() = filterValues { it.isFinite() }

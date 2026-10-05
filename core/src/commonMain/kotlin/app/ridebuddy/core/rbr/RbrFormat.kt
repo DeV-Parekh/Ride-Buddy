@@ -1,13 +1,16 @@
 package app.ridebuddy.core.rbr
 
+import app.ridebuddy.core.sensor.SampleStatus
 import app.ridebuddy.core.sensor.SensorAccuracy
 import app.ridebuddy.core.sensor.SensorAccuracyEvent
 import app.ridebuddy.core.sensor.SensorKind
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.longOrNull
 
 /**
  * The raw ride file format `.rbr` v1.0 (CONTRACTS §6): magic, version, a JSON header that describes every stream
@@ -43,10 +46,51 @@ object RbrFormat {
     const val FLUSH_MAX_SAMPLES = 4096
 
     /**
+     * Reader limits on a record header, checked before anything is allocated (the CRC covers only the payload, so a
+     * corrupt header must not be trusted): a payload never exceeds the server's 32 MiB segment limit (§6.5), a
+     * record never holds more than 16× the writer's sample limit, and DEFLATE cannot expand more than ≈ 1032:1.
+     */
+    const val MAX_RECORD_RAW_BYTES = 32L * 1024 * 1024
+    const val MAX_RECORD_COUNT = 16L * FLUSH_MAX_SAMPLES
+    const val MAX_DEFLATE_RATIO = 1032L
+
+    /**
      * EVENTS line for an OS sensor-accuracy change: `{"t":…,"type":"sensor_accuracy","sensor":"GYRO","accuracy":"UNRELIABLE"}`
      * (`sensor` and `accuracy` are the [SensorKind] and [SensorAccuracy] names).
      */
     const val EVENT_SENSOR_ACCURACY = "sensor_accuracy"
+
+    /**
+     * EVENTS line for a sample the processor dropped because of its *arrival* order:
+     * `{"t":…,"type":"sample_rejected","stream":"GNSS","sampleT":…,"reason":"LATE"}` (`stream` a [SensorKind] name,
+     * `sampleT` the sample's stored time in µs since `t0BootNs`, `reason` a [SampleStatus] name). A replay drops the
+     * same stored sample instead of processing it (CONTRACTS §6.7: replay reproduces the device result).
+     */
+    const val EVENT_SAMPLE_REJECTED = "sample_rejected"
+
+    /** EVENTS line with OBD diagnostic trouble codes: `{"t":…,"type":"obd_dtcs","codes":["P0123"]}`. */
+    const val EVENT_OBD_DTCS = "obd_dtcs"
+
+    /** EVENTS line written when the engine sent an SOS for this ride: `{"t":…,"type":"sos_sent"}`. */
+    const val EVENT_SOS_SENT = "sos_sent"
+
+    /** Drops that depend on arrival order and therefore must be logged for an exact replay. */
+    fun mustLogRejection(status: SampleStatus): Boolean =
+        status == SampleStatus.LATE || status == SampleStatus.IMPLAUSIBLE_TIME
+
+    /** A decoded `sample_rejected` line. */
+    class Rejection(val stream: SensorKind, val sampleTUs: Long, val status: SampleStatus)
+
+    fun rejection(e: JsonObject): Rejection? {
+        val stream = (e["stream"] as? JsonPrimitive)?.contentOrNull?.let { n -> SensorKind.entries.firstOrNull { it.name == n } }
+        val t = (e["sampleT"] as? JsonPrimitive)?.longOrNull
+        val status = (e["reason"] as? JsonPrimitive)?.contentOrNull?.let { n -> SampleStatus.entries.firstOrNull { it.name == n } }
+        return if (stream != null && t != null && status != null) Rejection(stream, t, status) else null
+    }
+
+    /** The codes of an `obd_dtcs` line (empty when malformed). */
+    fun dtcCodes(e: JsonObject): List<String> =
+        (e["codes"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull } ?: emptyList()
 
     /** The extra fields of a `sensor_accuracy` event line for [e]. */
     fun accuracyFields(e: SensorAccuracyEvent): Map<String, JsonElement> =

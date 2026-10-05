@@ -122,6 +122,61 @@ class CrashDetectorTest {
     }
 
     @Test
+    fun ridingAwayDuringTheCountdownCancelsItAndDetectionReArms() {
+        // Audit finding: a rider who picks the bike up and rides off within the countdown must not trigger an SOS.
+        val drv = Driver(CrashDetector(countdownS = 30.0))
+        drv.run(8.0, { 12.0 }, riding)
+        drv.impact(10.0)
+        drv.tumble(5.0, 0.6)
+        drv.run(22.0, { 0.0 }, onItsSide, quiet = true)
+        assertEquals(CrashDetector.State.COUNTDOWN, drv.d.state)
+        drv.run(6.0, { 8.0 }, riding, riding = true)
+        assertEquals(CrashDetector.State.CANCELLED, drv.d.state)
+        assertFalse(drv.d.crashCandidate)
+        assertEquals(CrashDetector.RejectReason.RIDING_RESUMED, drv.d.rejections.last().reason)
+        drv.run(40.0, { 8.0 }, riding, riding = true)
+        assertEquals(CrashDetector.State.ARMED, drv.d.state, "detection re-arms")
+        assertEquals(1, drv.d.confirmedCount, "the candidate itself is still counted")
+    }
+
+    @Test
+    fun briefMovementDoesNotCancelTheCountdown() {
+        // A Doppler spike or someone jogging a few steps with the phone must not silence a real alert.
+        val drv = Driver(CrashDetector(countdownS = 30.0))
+        drv.run(8.0, { 12.0 }, riding)
+        drv.impact(10.0)
+        drv.tumble(5.0, 0.6)
+        drv.run(22.0, { 0.0 }, onItsSide, quiet = true)
+        assertEquals(CrashDetector.State.COUNTDOWN, drv.d.state)
+        drv.run(3.0, { 6.0 }, riding, riding = true)
+        drv.run(4.0, { 3.0 }, riding, riding = true)
+        assertEquals(CrashDetector.State.COUNTDOWN, drv.d.state)
+        drv.run(30.0, { 0.0 }, onItsSide, quiet = true)
+        assertEquals(CrashDetector.State.ALERT, drv.d.state)
+    }
+
+    @Test
+    fun ridingAfterTheAlertReArmsDetection() {
+        val drv = Driver(CrashDetector(countdownS = 30.0))
+        drv.run(8.0, { 12.0 }, riding)
+        drv.impact(10.0)
+        drv.tumble(5.0, 0.6)
+        drv.run(55.0, { 0.0 }, onItsSide, quiet = true)
+        assertEquals(CrashDetector.State.ALERT, drv.d.state)
+        drv.run(6.0, { 10.0 }, riding, riding = true)
+        assertEquals(CrashDetector.State.CANCELLED, drv.d.state)
+        assertFalse(drv.d.crashCandidate)
+        drv.run(6.0, { 10.0 }, riding, riding = true)
+        assertEquals(CrashDetector.State.ARMED, drv.d.state)
+        // A second crash later in the ride is detected again.
+        drv.impact(10.0)
+        drv.tumble(5.0, 0.6)
+        drv.run(22.0, { 0.0 }, onItsSide, quiet = true)
+        assertEquals(CrashDetector.State.COUNTDOWN, drv.d.state)
+        assertEquals(2, drv.d.confirmedCount)
+    }
+
+    @Test
     fun mockLocationDisablesDetection() {
         val d = CrashDetector()
         var t = 0L

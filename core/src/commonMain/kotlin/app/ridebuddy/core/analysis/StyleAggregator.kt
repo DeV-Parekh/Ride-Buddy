@@ -1,8 +1,8 @@
 package app.ridebuddy.core.analysis
 
-import app.ridebuddy.core.CORE_VERSION
 import app.ridebuddy.core.model.BrakingTiming
 import app.ridebuddy.core.model.Confidence
+import app.ridebuddy.core.model.ConfidenceRules
 import app.ridebuddy.core.model.Fatigue
 import app.ridebuddy.core.model.Insight
 import app.ridebuddy.core.model.InsightKey
@@ -18,8 +18,14 @@ import app.ridebuddy.core.model.TraitKey
 /**
  * Rolling style profiles from the rider's own history (CONTRACTS §5.3, `StyleAggregator`): ROLLING_30D and
  * ALL_TIME. Trait scores are basis-weighted means of the per-ride scores (a ride with 40 corners counts more than
- * one with 3); confidence follows the summed basis. ROLLING profiles carry `progress`: the trait deltas against the
- * previous 30-day window. Everything is the rider vs their own past — there is no cross-rider comparison here.
+ * one with 3); confidence follows the summed basis, capped when the rides behind it were themselves capped by data
+ * quality. ROLLING profiles carry `progress`: the trait deltas against the previous 30-day window (for ALL_TIME:
+ * against the all-time profile as it was 30 days ago). Everything is the rider vs their own past — there is no
+ * cross-rider comparison here.
+ *
+ * Only rides analysed by the same core version are combined: score constants are versioned with `CORE_VERSION`, so
+ * mixing versions would show a calibration change as progress. The newest version present wins; the engine keeps
+ * older rides in the history by re-deriving their profiles from the `.rbr` files ([app.ridebuddy.core.rbr.RbrReplay]).
  */
 object StyleAggregator {
     data class RideEntry(val endedAtUtcMs: Long, val profile: RidingStyleProfile)
@@ -44,8 +50,10 @@ object StyleAggregator {
         computedAt: String,
         previousWindow: List<RidingStyleProfile> = emptyList(),
     ): RidingStyleProfile? {
-        val perRide = rides.filter { it.scope == StyleScope.RIDE }
-        if (perRide.isEmpty()) return null
+        val allRides = rides.filter { it.scope == StyleScope.RIDE }
+        if (allRides.isEmpty()) return null
+        val version = allRides.map { it.coreVersion }.maxWith(::compareVersions)
+        val perRide = allRides.filter { it.coreVersion == version }
         val traits = combineTraits(perRide)
         val basis = StyleBasis(
             rideCount = perRide.size,
@@ -55,7 +63,7 @@ object StyleAggregator {
             brakingEventCount = perRide.sumOf { it.basis.brakingEventCount },
             accelEventCount = perRide.sumOf { it.basis.accelEventCount },
         )
-        val progress = previousWindow.filter { it.scope == StyleScope.RIDE }.takeIf { it.isNotEmpty() }?.let { prev ->
+        val progress = previousWindow.filter { it.scope == StyleScope.RIDE && it.coreVersion == version }.takeIf { it.isNotEmpty() }?.let { prev ->
             val before = combineTraits(prev).byKey()
             val deltas = LinkedHashMap<TraitKey, Double>()
             for ((k, t) in traits.byKey()) {
@@ -76,8 +84,10 @@ object StyleAggregator {
         )
         val insights = ArrayList<Insight>()
         progress?.traitDeltas?.let { d ->
-            val improved = d.filter { it.value >= 5 }
-            val declined = d.filter { it.value <= -5 }
+            // Like the per-ride insights: only traits known at ≥ medium confidence may claim a change.
+            val trusted = traits.byKey().filterValues { it.confidence != null && it.confidence >= Confidence.MEDIUM }.keys
+            val improved = d.filter { it.value >= 5 && it.key in trusted }
+            val declined = d.filter { it.value <= -5 && it.key in trusted }
             if (improved.isNotEmpty()) insights.add(Insight(InsightKey.IMPROVED_VS_BASELINE, improved.mapKeys { it.key.name }, Confidence.MEDIUM))
             if (declined.isNotEmpty()) insights.add(Insight(InsightKey.DECLINED_VS_BASELINE, declined.mapKeys { it.key.name }, Confidence.MEDIUM))
         }
@@ -88,7 +98,7 @@ object StyleAggregator {
             scope = scope,
             rideId = null,
             computedAt = computedAt,
-            coreVersion = CORE_VERSION,
+            coreVersion = version, // the version whose scores were combined
             basis = basis,
             traits = traits,
             brakingTiming = combineTiming(perRide),
@@ -106,12 +116,45 @@ object StyleAggregator {
             val basis = items.sumOf { it.basisCount }
             if (basis == 0) return Trait.of(null, rides.sumOf { select(it.traits).basisCount }, emptyMap())
             val score = items.sumOf { it.score!!.toDouble() * it.basisCount } / basis
-            return Trait.of(score, basis, emptyMap())
+            return Trait.of(score, basis, emptyMap(), carriedCap(items))
         }
         return StyleTraits(
             combine { it.brakingSmoothness }, combine { it.accelerationSmoothness }, combine { it.corneringSmoothness },
             combine { it.cornerConsistency }, combine { it.overallSmoothness },
         )
+    }
+
+    /**
+     * A ride whose trait confidence is below what its basis count alone gives was capped for data quality (mock
+     * location, unreliable IMU, a bag…). The combined trait keeps the cap that [StyleProfileBuilder.TRUSTED_SHARE]
+     * of the basis reaches, so many capped rides cannot add up to a HIGH confidence.
+     */
+    private fun carriedCap(items: List<Trait>): Confidence {
+        val total = items.sumOf { it.basisCount }.toDouble()
+        var cumulative = 0.0
+        val capped = items.map { t ->
+            val rule = ConfidenceRules.score(t.basisCount)
+            val c = t.confidence ?: Confidence.LOW
+            Pair(if (c < rule) c else Confidence.HIGH, t.basisCount)
+        }.sortedBy { it.first }
+        for ((cap, basis) in capped) {
+            cumulative += basis
+            if (cumulative > (1 - StyleProfileBuilder.TRUSTED_SHARE) * total) return cap
+        }
+        return Confidence.HIGH
+    }
+
+    /** Numeric comparison of dotted versions ("0.10.0" > "0.9.1"); non-numeric parts compare as text. */
+    internal fun compareVersions(a: String, b: String): Int {
+        val pa = a.split('.')
+        val pb = b.split('.')
+        for (i in 0 until maxOf(pa.size, pb.size)) {
+            val x = pa.getOrNull(i) ?: "0"
+            val y = pb.getOrNull(i) ?: "0"
+            val c = (x.toIntOrNull() ?: Int.MIN_VALUE).compareTo(y.toIntOrNull() ?: Int.MIN_VALUE).takeIf { it != 0 } ?: x.compareTo(y)
+            if (c != 0) return c
+        }
+        return 0
     }
 
     private fun combineTiming(rides: List<RidingStyleProfile>): BrakingTiming {

@@ -161,6 +161,45 @@ class StreamRobustnessTest {
         assertTrue(abs(d.userPausedS - 60.0) < 0.1, "userPausedS ${d.userPausedS}")
         assertTrue(abs(d.elapsedS - ((end - startNs) / 1e9 - 60.0)) < 1.0, "elapsed ${d.elapsedS} excludes the pause")
         assertTrue(abs(d.elapsedS - d.movingTimeS - d.stoppedTimeS) < 1e-6)
+        // Audit finding: the paused minute was counted as a GNSS gap (with a false tunnel note) and diluted the
+        // reported IMU rate.
+        val q = r.summary.dataQuality
+        val reference = process(samples, end).summary.dataQuality
+        assertEquals(reference.gnssGapS, q.gnssGapS, "a pause is not a GNSS gap")
+        assertEquals(reference.gnssGapCount, q.gnssGapCount)
+        assertTrue(DataQualityNote.GNSS_GAP_TUNNEL !in q.notes, "no tunnel note for a pause: ${q.notes}")
+        assertTrue(abs(q.accelRateHz - reference.accelRateHz) <= 0.02 * reference.accelRateHz, "accel rate ${q.accelRateHz} vs ${reference.accelRateHz}")
+        assertTrue(abs(q.gyroRateHz - reference.gyroRateHz) <= 0.02 * reference.gyroRateHz, "gyro rate ${q.gyroRateHz} vs ${reference.gyroRateHz}")
+    }
+
+    @Test
+    fun aRideStoppedWhilePausedCountsTheOpenPause() {
+        val (samples, end) = delivered
+        val startNs = tNs(samples.first())
+        val pauseAt = end - 20_000_000_000L
+        val stopAt = end + 600_000_000_000L // the rider pauses, then stops the recording ten minutes later
+        val p = RideProcessor(RideConfig("r", options.bootToUtcNs))
+        var paused = false
+        for (s in samples) {
+            if (tNs(s) >= pauseAt) {
+                if (!paused) p.pause(pauseAt)
+                paused = true
+                continue
+            }
+            when (s) {
+                is AccelSample -> p.onAccel(s)
+                is GyroSample -> p.onGyro(s)
+                is GnssFix -> p.onGnss(s)
+                is BaroSample -> p.onBaro(s)
+            }
+        }
+        val r = p.finish(stopAt)
+        val d = r.summary.durations
+        assertTrue(abs(d.userPausedS - (stopAt - pauseAt) / 1e9) < 0.1, "userPausedS ${d.userPausedS}")
+        assertTrue(abs(d.elapsedS + d.userPausedS - (stopAt - startNs) / 1e9) < 0.1, "endedAt − startedAt = elapsed + paused: $d")
+        val q = r.summary.dataQuality
+        assertEquals(0.0, q.gnssGapS, "the paused tail is not a GNSS gap")
+        assertTrue(DataQualityNote.GNSS_GAP_TUNNEL !in q.notes, "${q.notes}")
     }
 
     @Test
@@ -212,6 +251,35 @@ class StreamRobustnessTest {
         assertTrue(elsewhere.any { it.confidence != Confidence.LOW })
         val reference = process(samples, end)
         assertEquals(reference.summary.distanceM, r.summary.distanceM)
+    }
+
+    @Test
+    fun maximaAndStyleTraitsSetWithAnUnreliableImuStayLow() {
+        // Audit finding: live maxima and style traits ignored the IMU_UNRELIABLE cap.
+        val (samples, end) = delivered
+        val p = RideProcessor(RideConfig("r", options.bootToUtcNs))
+        p.onAccuracy(SensorAccuracyEvent(tNs(samples.first()), SensorKind.GYRO, SensorAccuracy.UNRELIABLE))
+        for (s in samples) {
+            when (s) {
+                is AccelSample -> p.onAccel(s)
+                is GyroSample -> p.onGyro(s)
+                is GnssFix -> p.onGnss(s)
+                is BaroSample -> p.onBaro(s)
+            }
+        }
+        val live = p.liveMetrics()
+        for ((name, mv) in listOf(
+            "maxLeanLeft" to live.maxLeanLeftRad, "maxLeanRight" to live.maxLeanRightRad, "maxBraking" to live.maxBrakingMps2,
+            "maxAccel" to live.maxAccelMps2, "maxLat" to live.maxLatAccelMps2,
+        )) {
+            assertTrue(mv.value != null, "$name exists")
+            assertEquals(Confidence.LOW, mv.confidence, "live $name")
+        }
+        assertTrue(live.maxSpeedMps.confidence != Confidence.LOW, "GNSS speed is not IMU-derived")
+        val style = p.finish(end).style
+        for ((key, trait) in style.traits.byKey()) {
+            if (trait.score != null) assertEquals(Confidence.LOW, trait.confidence, "trait $key")
+        }
     }
 
     @Test

@@ -160,6 +160,11 @@ internal class RidePipeline(private val config: RideConfig) {
         private set
     var distanceAllM = 0.0
         private set
+    private var closedGapVarM2 = 0.0
+    private var openGapSdM = 0.0
+
+    /** Variance (m²) the GNSS gaps so far add to the moving distance. */
+    fun distanceGapVarianceM2(): Double = closedGapVarM2 + sq(openGapSdM)
 
     // Placement bookkeeping.
     var placementChanges = 0
@@ -174,6 +179,8 @@ internal class RidePipeline(private val config: RideConfig) {
         private set
     var obdBatteryMin = Double.NaN
         private set
+    /** Diagnostic trouble codes reported during the ride (RideProcessor.onDtcs). */
+    val dtcsSeen = LinkedHashSet<String>()
 
     var mockSeen = false
         private set
@@ -285,12 +292,23 @@ internal class RidePipeline(private val config: RideConfig) {
         advanceTicks(tNs)
         paused = true
         pausedAtNs = tNs
+        gnss.onPause(tNs)
+        rate.breakSpans()
     }
 
     fun resume(tNs: Long) {
         if (!paused) return
         paused = false
         userPausedS += (tNs - pausedAtNs) / 1e9
+        gnss.onResume(tNs)
+        restartTimeline(tNs)
+    }
+
+    /**
+     * Restart the tick clock at [tNs] after a break in the recording (a user pause, or a clock jump too large to
+     * bridge): signal chains and buffers are reset and the next tick is flagged [TickFlags.PAUSED_BEFORE].
+     */
+    private fun restartTimeline(tNs: Long) {
         lastTickEndNs = tNs
         nextTickEndNs = tNs + tickNs
         clearBlocks()
@@ -303,12 +321,15 @@ internal class RidePipeline(private val config: RideConfig) {
         prevCourseFix = null
         eskf.inflateTilt(0.1, 0.005)
         speed.inflateSpeedVariance(4.0)
+        rate.breakSpans()
         pauseBreakPending = true
     }
 
     fun finish(endNs: Long) {
         if (startNs == null) return
-        if (!paused) advanceTicks(endNs)
+        // A ride stopped while paused: the open pause counts as paused time, so endedAt − startedAt still equals
+        // elapsed + userPaused.
+        if (paused) userPausedS += ((endNs - pausedAtNs) / 1e9).coerceAtLeast(0.0) else advanceTicks(endNs)
         gnss.finish(endNs, motion.state == MotionState.MOVING)
     }
 
@@ -325,6 +346,12 @@ internal class RidePipeline(private val config: RideConfig) {
     }
 
     private fun advanceTicks(tNs: Long) {
+        // More than an hour without a single sample is not a gap to bridge tick by tick (it would mean ≥ 72 000
+        // empty ticks, or ~10¹⁰ after a clock mix-up): the recording restarts there instead.
+        if (tNs - lastTickEndNs > MAX_TICK_JUMP_NS) {
+            restartTimeline(tNs)
+            return
+        }
         while (nextTickEndNs <= tNs) {
             runTick(nextTickEndNs)
             lastTickEndNs = nextTickEndNs
@@ -586,8 +613,16 @@ internal class RidePipeline(private val config: RideConfig) {
         }
         if (lastSpeedAcceptNs != Long.MIN_VALUE && endNs - lastSpeedAcceptNs <= 1_500_000_000L) flags = flags or TickFlags.GNSS_FRESH
         if (axisValid) flags = flags or TickFlags.AXIS_VALID
-        val gnssGap = gnss.lastFix?.let { endNs - it.tNs > 3_000_000_000L } ?: true
+        val gnssGap = gnss.activeFixAgeNs(endNs)?.let { it > 3_000_000_000L } ?: true
         if (gnssGap) flags = flags or TickFlags.GNSS_GAP
+        // Distance dead-reckoned across a GNSS gap: its errors are correlated within the gap, so the gap adds
+        // (∑ σ_v·dt)² to the distance variance — the same rule as the post-ride analysis.
+        if (gnssGap) {
+            if (moving && !v.isNaN()) openGapSdM += vSd * dt
+        } else if (openGapSdM > 0) {
+            closedGapVarM2 += sq(openGapSdM)
+            openGapSdM = 0.0
+        }
         if (mockSeen) flags = flags or TickFlags.MOCK
 
         // 12. Placement classification and step changes.
@@ -620,8 +655,11 @@ internal class RidePipeline(private val config: RideConfig) {
         val gnssFresh = flags and TickFlags.GNSS_FRESH != 0
         corners.onTick(dt, if (v.isNaN()) 0.0 else v, if (yawRate.isNaN()) 0.0 else yawRate, if (aLat.isNaN()) 0.0 else aLat)
         braking.onTick(dt, longAccel.takeIf { it.isFinite() })
-        val leanForMax = if (placementNow == Placement.MOUNTED && !leanAtt.isNaN()) leanAtt else leanKin
-        val leanSdForMax = if (placementNow == Placement.MOUNTED && !leanAtt.isNaN()) leanAttSd else leanKinSd
+        val attitudeLean = placementNow == Placement.MOUNTED && !leanAtt.isNaN()
+        val leanForMax = if (attitudeLean) leanAtt else leanKin
+        val leanSdForMax = if (attitudeLean) leanAttSd else leanKinSd
+        val imuCap = TickFlags.cap(flags)
+        val leanCap = if (attitudeLean && config.mountIsHandlebar && !v.isNaN() && v < 8.0) imuCap.cap(Confidence.MEDIUM) else imuCap
         extremes.onTick(
             speed = v, speedSd = vSd, speedEligible = gnssFresh && vSd <= 1.0 && !mockSeen,
             lean = leanForMax, leanSd = leanSdForMax,
@@ -629,6 +667,7 @@ internal class RidePipeline(private val config: RideConfig) {
                 leanSdForMax <= 0.087 && !bodyYaw,
             longAccel = longAccel, longSd = longSd, latAccel = aLat, latSd = aLatSd,
             accelEligible = moving && !v.isNaN(),
+            speedCap = TickFlags.cap(flags, imu = false), leanCap = leanCap, imuCap = imuCap,
         )
 
         // 14. Crash state machine (speed: fresh GNSS Doppler when available).
@@ -970,8 +1009,8 @@ internal class RidePipeline(private val config: RideConfig) {
 
     // ---------------------------------------------------------------- quality summaries
 
-    fun accelRateHz(): Double = rate.accelRate(accelCount)
-    fun gyroRateHz(): Double = rate.gyroRate(gyroCount)
+    fun accelRateHz(): Double = rate.accelRate()
+    fun gyroRateHz(): Double = rate.gyroRate()
     fun currentLowRate(): Boolean = rate.lowRate()
 
     fun notes(): Set<DataQualityNote> {
@@ -1007,6 +1046,7 @@ internal class RidePipeline(private val config: RideConfig) {
     companion object {
         const val IMU_GAP_S = 0.05
         const val MAX_GAP_BRIDGE_S = 1.0
+        const val MAX_TICK_JUMP_NS = 3_600_000_000_000L
         const val CRASH_QUIET_RATE = 0.3 // rad/s, 0.5 s low-passed: the phone is lying still enough to read its rest attitude
         const val MAX_ACCEL_HOLD_S = 1.0
         const val HELD_ACCEL_NOISE_FACTOR = 3.0
@@ -1161,29 +1201,55 @@ internal class YawNoiseEstimator {
 /**
  * IMU sampling-rate monitor. The current rate of each stream is 1 / median inter-sample interval over the last 5 s:
  * a median ignores delivery gaps (reported separately as `imuGapS`) and batching jitter, so it measures the rate the
- * sensor actually samples at. Whole-ride averages (samples / span) are reported in data quality.
+ * sensor actually samples at. Whole-ride averages (sample intervals / recording span) are reported in data quality;
+ * the span excludes user pauses ([breakSpans]), during which no sample is recorded.
  */
 internal class RateMonitor {
     private val accelTimes = ArrayDeque<Long>()
     private val gyroTimes = ArrayDeque<Long>()
+    private val accelSpan = ActiveSpan()
+    private val gyroSpan = ActiveSpan()
     private var firstNs = Long.MIN_VALUE
-    private var lastNs = Long.MIN_VALUE
     private var lastEvaluationNs = Long.MIN_VALUE
     private var low = false
 
+    /** Sum of inter-sample intervals of one stream, not bridging pauses. */
+    private class ActiveSpan {
+        private var lastNs = Long.MIN_VALUE
+        private var spanNs = 0L
+        private var intervals = 0L
+
+        fun add(t: Long) {
+            if (lastNs != Long.MIN_VALUE && t > lastNs) {
+                spanNs += t - lastNs
+                intervals++
+            }
+            lastNs = t
+        }
+
+        fun breakHere() {
+            lastNs = Long.MIN_VALUE
+        }
+
+        fun rateHz(): Double = if (spanNs <= 0L) 0.0 else intervals / (spanNs / 1e9)
+    }
+
     fun onAccel(t: Long) {
         accelTimes.addLast(t)
-        mark(t)
+        accelSpan.add(t)
+        if (firstNs == Long.MIN_VALUE) firstNs = t
     }
 
     fun onGyro(t: Long) {
         gyroTimes.addLast(t)
-        mark(t)
+        gyroSpan.add(t)
+        if (firstNs == Long.MIN_VALUE) firstNs = t
     }
 
-    private fun mark(t: Long) {
-        if (firstNs == Long.MIN_VALUE) firstNs = t
-        lastNs = t
+    /** A user pause: the time until the next sample is not recording time. */
+    fun breakSpans() {
+        accelSpan.breakHere()
+        gyroSpan.breakHere()
     }
 
     fun onTick(t: Long) {
@@ -1208,13 +1274,8 @@ internal class RateMonitor {
     /** True when the accel or gyro sampling rate in the last 5 s is below 50 Hz (CONTRACTS §3.2 cap). */
     fun lowRate(): Boolean = low
 
-    fun accelRate(count: Long): Double = averageRate(count)
-    fun gyroRate(count: Long): Double = averageRate(count)
-
-    private fun averageRate(count: Long): Double {
-        if (firstNs == Long.MIN_VALUE || lastNs <= firstNs) return 0.0
-        return count / ((lastNs - firstNs) / 1e9)
-    }
+    fun accelRate(): Double = accelSpan.rateHz()
+    fun gyroRate(): Double = gyroSpan.rateHz()
 
     companion object {
         const val WINDOW_NS = 5_000_000_000L

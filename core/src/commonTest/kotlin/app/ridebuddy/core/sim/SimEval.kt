@@ -72,6 +72,27 @@ data class CornerMatch(val truth: TruthCorner, val detected: Corner) {
     val patternOk get() = truth.expectedPattern == null || truth.expectedPattern == detected.braking.pattern
 }
 
+/** Per-corner value errors collected by [SimEval.cornerValues] (lean in rad, speed in m/s, radius relative). */
+class CornerValueErrors {
+    val apexLean = ArrayList<Double>()
+    val apexLeanSd = ArrayList<Double>()
+    val maxLean = ArrayList<Double>()
+    val maxLeanSd = ArrayList<Double>()
+    val apexSpeed = ArrayList<Double>()
+    val radiusRel = ArrayList<Double>()
+    val radiusWithin2Sd = ArrayList<Boolean>()
+
+    fun addAll(o: CornerValueErrors) {
+        apexLean.addAll(o.apexLean); apexLeanSd.addAll(o.apexLeanSd); maxLean.addAll(o.maxLean)
+        maxLeanSd.addAll(o.maxLeanSd); apexSpeed.addAll(o.apexSpeed); radiusRel.addAll(o.radiusRel)
+        radiusWithin2Sd.addAll(o.radiusWithin2Sd)
+    }
+
+    /** Share of errors beyond twice their stated sd. */
+    fun outside2Sd(errors: List<Double>, sds: List<Double>): Double =
+        errors.indices.count { abs(errors[it]) > 2 * sds[it] }.toDouble() / errors.size
+}
+
 data class CornerEval(val matches: List<CornerMatch>, val missed: List<TruthCorner>, val extra: List<Corner>)
 
 /**
@@ -106,6 +127,52 @@ class SimEval(private val run: SimRun) {
             hi.add(series.leanConfidence[k] == Confidence.HIGH)
         }
         return ErrorStats.of(e, sd, hi, LEAN_HIGH)
+    }
+
+    /**
+     * Offline lean error over every moving tick at ≥ 6 m/s (after [fromS]): straights, roll-in and roll-out included,
+     * not only the steady parts of corners.
+     */
+    fun movingLeanOffline(fromS: Double = 0.0): ErrorStats {
+        val e = ArrayList<Double>(); val sd = ArrayList<Double>(); val hi = ArrayList<Boolean>()
+        for (k in series.tNs.indices) {
+            val ts = truth.sAt(series.tNs[k])
+            if (ts < fromS || ts > truth.tS.last() || series.lean[k].isNaN() || !series.moving[k]) continue
+            val i = truth.indexAt(ts)
+            if (truth.speed[i] < 6.0) continue
+            e.add(series.lean[k] - truthLean(i, series.leanMethod))
+            sd.add(series.leanSd[k])
+            hi.add(series.leanConfidence[k] == Confidence.HIGH)
+        }
+        return ErrorStats.of(e, sd, hi, LEAN_HIGH)
+    }
+
+    /**
+     * Per-corner errors of the reported corner values against the truth (matched corners only). Lean errors are signed
+     * so that positive means "more lean than the truth" on either side.
+     */
+    fun cornerValues(): CornerValueErrors {
+        val out = CornerValueErrors()
+        for (m in corners().matches) {
+            val c = m.detected
+            val side = if (c.direction == TurnDirection.RIGHT) 1.0 else -1.0
+            val i0 = truth.indexAt(m.truth.entryS)
+            val i1 = truth.indexAt(m.truth.exitS)
+            c.apex.leanRad.value?.let {
+                out.apexLean.add(side * (it - truthLean(truth.indexAt(c.apex.offsetS), series.leanMethod)))
+                out.apexLeanSd.add(c.apex.leanRad.sd ?: 0.0)
+            }
+            c.maxLeanRad.value?.let {
+                out.maxLean.add(it - (i0..i1).maxOf { k -> side * truthLean(k, series.leanMethod) })
+                out.maxLeanSd.add(c.maxLeanRad.sd ?: 0.0)
+            }
+            c.apex.speedMps.value?.let { out.apexSpeed.add(it - truth.at(truth.speed, c.apex.offsetS)) }
+            c.apex.radiusM.value?.let {
+                out.radiusRel.add((it - m.truth.radiusM) / m.truth.radiusM)
+                out.radiusWithin2Sd.add(abs(it - m.truth.radiusM) <= 2 * (c.apex.radiusM.sd ?: 0.0))
+            }
+        }
+        return out
     }
 
     /** Live lean error in steady corners (only samples after [fromS] seconds). */

@@ -1,6 +1,7 @@
 package app.ridebuddy.core.analysis
 
 import app.ridebuddy.core.model.BrakingPattern
+import app.ridebuddy.core.model.Confidence
 import app.ridebuddy.core.model.TurnDirection
 
 /** Per-corner values the style profile and fatigue analysis need (all dynamics, speed only as a stratifier). */
@@ -19,6 +20,8 @@ data class CornerStat(
     val score: Double,
     val lowSpeed: Boolean,
     val pattern: BrakingPattern,
+    /** The strictest CONTRACTS §3.2 cap over the corner's ticks (IMU unreliable or slow, placement unsettled, mock…). */
+    val cap: Confidence = Confidence.HIGH,
 ) {
     /** Radius bucket of CONTRACTS §5.3: < 30 m, 30–80 m, 80–200 m, > 200 m. */
     val radiusBucket: Int
@@ -40,6 +43,8 @@ data class EventStat(
     val onsetJerk: Double,
     val releaseJerk: Double,
     val score: Double,
+    /** The strictest CONTRACTS §3.2 cap over the event's ticks. */
+    val cap: Confidence = Confidence.HIGH,
 )
 
 /** Speed band used only to stratify fatigue comparisons (city vs highway), never as a score input. */

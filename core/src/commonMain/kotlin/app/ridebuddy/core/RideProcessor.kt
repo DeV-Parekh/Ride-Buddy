@@ -2,6 +2,7 @@ package app.ridebuddy.core
 
 import app.ridebuddy.core.analysis.RideAnalyzer
 import app.ridebuddy.core.analysis.TickFlags
+import app.ridebuddy.core.estimation.GnssSanitizer
 import app.ridebuddy.core.estimation.LeanModel
 import app.ridebuddy.core.estimation.RidePipeline
 import app.ridebuddy.core.estimation.StreamMerger
@@ -29,6 +30,7 @@ import app.ridebuddy.core.sensor.GyroSample
 import app.ridebuddy.core.sensor.MagSample
 import app.ridebuddy.core.sensor.ObdSample
 import app.ridebuddy.core.sensor.ObdSignal
+import app.ridebuddy.core.sensor.SampleStatus
 import app.ridebuddy.core.sensor.SensorAccuracyEvent
 import app.ridebuddy.core.sensor.SensorKind
 import kotlin.math.roundToLong
@@ -69,12 +71,45 @@ class RideProcessor(val config: RideConfig) {
         private set
     private var paused = false
     private var serviceRestarts = 0
+    private var invalidFixes = 0L
+    private var sosSent = false
 
-    fun onAccel(s: AccelSample) = ingest(SensorKind.ACCEL, s)
-    fun onGyro(s: GyroSample) = ingest(SensorKind.GYRO, s)
-    fun onGnss(f: GnssFix) = ingest(SensorKind.GNSS, f)
-    fun onBaro(s: BaroSample) = ingest(SensorKind.BARO, s)
-    fun onObd(s: ObdSample) = ingest(SensorKind.OBD, s)
+    // Each returns what happened to the sample; the engine logs LATE and IMPLAUSIBLE_TIME drops to the .rbr file
+    // (RbrWriter.addRejection) so that a replay drops the same samples.
+    fun onAccel(s: AccelSample): SampleStatus = ingest(SensorKind.ACCEL, s)
+    fun onGyro(s: GyroSample): SampleStatus = ingest(SensorKind.GYRO, s)
+    fun onGnss(f: GnssFix): SampleStatus {
+        val clean = GnssSanitizer.sanitize(f)
+        if (clean == null) {
+            if (result == null) invalidFixes++
+            return SampleStatus.INVALID
+        }
+        return ingest(SensorKind.GNSS, clean)
+    }
+    fun onBaro(s: BaroSample): SampleStatus = ingest(SensorKind.BARO, s)
+    fun onObd(s: ObdSample): SampleStatus = ingest(SensorKind.OBD, s)
+
+    /**
+     * Diagnostic trouble codes read from the bike (OBD mode 03, e.g. "P0123"), reported in `RideSummary.obd.dtcsSeen`.
+     * Codes that are not of the SAE J2012 form [PCBU][0-3][0-9A-F]{3} are ignored.
+     */
+    fun onDtcs(codes: List<String>) {
+        if (result != null) return
+        codes.map { it.trim().uppercase() }.filter { DTC_FORMAT.matches(it) }.forEach { pipeline.dtcsSeen.add(it) }
+    }
+
+    /** The engine sent an SOS for this ride (after a crash alert or a manual SOS): `RideSummary.events.sosSent`. */
+    fun noteSosSent() {
+        if (result == null) sosSent = true
+    }
+
+    /**
+     * Replay only: a sample the device dropped as [SampleStatus.LATE] or [SampleStatus.IMPLAUSIBLE_TIME] (logged in the
+     * `.rbr` file) is counted the same way instead of being processed.
+     */
+    internal fun replayDroppedSample(status: SampleStatus) {
+        if (result == null) merger.count(status)
+    }
 
     /**
      * Magnetometer: accepted for API completeness and recorded by the engine, but not used by core — heading is not
@@ -118,6 +153,7 @@ class RideProcessor(val config: RideConfig) {
     fun resume(tNs: Long) {
         if (result != null || !paused) return
         paused = false
+        merger.noteResume(tNs)
         controls.addLast(Control(tNs, ControlKind.RESUME))
         drainAvailable()
     }
@@ -172,10 +208,11 @@ class RideProcessor(val config: RideConfig) {
         val countdownRemainingS: Double?,
     )
 
-    private fun ingest(kind: SensorKind, sample: Any) {
-        if (result != null) return
-        merger.add(kind, sample)
+    private fun ingest(kind: SensorKind, sample: Any): SampleStatus {
+        if (result != null) return SampleStatus.LATE // the ride is finished: everything is too late
+        val status = merger.add(kind, sample)
         drainAvailable()
+        return status
     }
 
     private fun dispatch(kind: SensorKind, s: Any) {
@@ -189,8 +226,8 @@ class RideProcessor(val config: RideConfig) {
         }
     }
 
-    /** Samples dropped because they arrived too late or were exact duplicates. */
-    fun droppedSamples(): Long = merger.lateDropped + merger.duplicatesDropped
+    /** Samples dropped because they arrived too late, were exact duplicates, or (GNSS) had no usable position. */
+    fun droppedSamples(): Long = merger.lateDropped + merger.duplicatesDropped + merger.futureDropped + invalidFixes
 
     /** Latest live snapshot (cheap; the engine polls at 10 Hz). */
     fun liveMetrics(): LiveMetrics {
@@ -216,7 +253,7 @@ class RideProcessor(val config: RideConfig) {
 
         val speed = mv(s.speedMps, s.speedSd, ConfidenceRules.speed(s.speedSd).cap(gnssCap), mock)
         val distance = pipeline.distanceMovingM + if (moving && s.speedMps.isFinite()) s.speedMps * headExtraS else 0.0
-        val distanceSd = 0.003 * distance + (if (speedFresh) 0.0 else s.speedSd.takeIf { it.isFinite() } ?: 0.0) * 3.0
+        val distanceSd = kotlin.math.sqrt(sq(RideAnalyzer.DISTANCE_SCALE_SD * distance) + pipeline.distanceGapVarianceM2())
         val distanceMv = if (gnssFix == null && distance == 0.0) MeasuredValue.UNAVAILABLE else {
             mv(distance, distanceSd, ConfidenceRules.distance(distanceSd, distance), mock)
         }
@@ -266,7 +303,7 @@ class RideProcessor(val config: RideConfig) {
             },
             courseRad = gnssFix?.courseRad,
             speedMps = speed,
-            maxSpeedMps = mv(ex.speed.max, ex.speed.sdAtMax, ConfidenceRules.speed(ex.speed.sdAtMax), mock),
+            maxSpeedMps = mv(ex.speed.max, ex.speed.sdAtMax, ConfidenceRules.speed(ex.speed.sdAtMax).cap(ex.speed.capAtMax), mock),
             avgSpeedMps = avg(elapsed),
             movingAvgSpeedMps = avg(movingS),
             distanceM = distanceMv,
@@ -275,15 +312,15 @@ class RideProcessor(val config: RideConfig) {
             elevationSource = pipeline.elevation.liveSource(),
             leanRad = lean,
             leanMethod = if (useAttitude) LeanMethod.ATTITUDE else LeanMethod.KINEMATIC,
-            maxLeanLeftRad = mv(ex.leanLeft.max, ex.leanLeft.sdAtMax, ConfidenceRules.lean(ex.leanLeft.sdAtMax), mock),
-            maxLeanRightRad = mv(ex.leanRight.max, ex.leanRight.sdAtMax, ConfidenceRules.lean(ex.leanRight.sdAtMax), mock),
+            maxLeanLeftRad = mv(ex.leanLeft.max, ex.leanLeft.sdAtMax, ConfidenceRules.lean(ex.leanLeft.sdAtMax).cap(ex.leanLeft.capAtMax), mock),
+            maxLeanRightRad = mv(ex.leanRight.max, ex.leanRight.sdAtMax, ConfidenceRules.lean(ex.leanRight.sdAtMax).cap(ex.leanRight.capAtMax), mock),
             longAccelMps2 = mv(s.longAccel, s.longAccelSd, ConfidenceRules.acceleration(s.longAccelSd).cap(imuCap), mock),
             latAccelMps2 = mv(s.latAccel, s.latAccelSd, ConfidenceRules.acceleration(s.latAccelSd).cap(imuCap), mock),
             yawRateRadps = s.yawRate.takeIf { it.isFinite() }?.let(::round4),
             longJerkMps3 = committed.jerk.takeIf { it.isFinite() }?.let(::round3),
-            maxBrakingMps2 = mv(ex.braking.max, ex.braking.sdAtMax, ConfidenceRules.acceleration(ex.braking.sdAtMax), mock),
-            maxAccelMps2 = mv(ex.accel.max, ex.accel.sdAtMax, ConfidenceRules.acceleration(ex.accel.sdAtMax), mock),
-            maxLatAccelMps2 = mv(ex.lat.max, ex.lat.sdAtMax, ConfidenceRules.acceleration(ex.lat.sdAtMax), mock),
+            maxBrakingMps2 = mv(ex.braking.max, ex.braking.sdAtMax, ConfidenceRules.acceleration(ex.braking.sdAtMax).cap(ex.braking.capAtMax), mock),
+            maxAccelMps2 = mv(ex.accel.max, ex.accel.sdAtMax, ConfidenceRules.acceleration(ex.accel.sdAtMax).cap(ex.accel.capAtMax), mock),
+            maxLatAccelMps2 = mv(ex.lat.max, ex.lat.sdAtMax, ConfidenceRules.acceleration(ex.lat.sdAtMax).cap(ex.lat.capAtMax), mock),
             corner = pipeline.corners.current,
             cornerCount = pipeline.corners.completedCount,
             braking = LiveBraking(pipeline.braking.active, pipeline.braking.active && pipeline.corners.inCorner),
@@ -300,13 +337,19 @@ class RideProcessor(val config: RideConfig) {
         )
     }
 
-    /** Finalise the ride and run the post-ride analysis. Idempotent: later calls return the same result. */
-    fun finish(endTNs: Long): RideResult {
+    /**
+     * Finalise the ride and run the post-ride analysis. [rawSegmentCount] is the number of `.rbr` segments the engine
+     * wrote (`RideSummary.rawSegments.count`). Idempotent: later calls return the same result.
+     */
+    fun finish(endTNs: Long, rawSegmentCount: Int = 0): RideResult {
         result?.let { return it }
         drainAvailable(Long.MAX_VALUE) { timeOf(it) <= endTNs }
         val end = maxOf(endTNs, pipeline.startNs ?: endTNs)
         pipeline.finish(end)
-        val analyzer = RideAnalyzer(config, pipeline, end, serviceRestarts, merger.lateDropped)
+        val analyzer = RideAnalyzer(
+            config, pipeline, end, serviceRestarts, merger.lateDropped, merger.futureDropped,
+            rawSegmentCount = rawSegmentCount, sosSent = sosSent,
+        )
         val r = analyzer.analyze()
         analysisSeries = analyzer.series
         result = r
@@ -352,6 +395,7 @@ class RideProcessor(val config: RideConfig) {
         else -> error("unsupported sample type ${s::class}")
     }
 
+    private fun sq(x: Double) = x * x
     private fun round1(x: Double) = kotlin.math.round(x * 10) / 10
     private fun round3(x: Double) = kotlin.math.round(x * 1000) / 1000
     private fun round4(x: Double) = kotlin.math.round(x * 10000) / 10000
@@ -360,5 +404,6 @@ class RideProcessor(val config: RideConfig) {
 
     companion object {
         const val IMU_LATENESS_NS = 200_000_000L
+        private val DTC_FORMAT = Regex("[PCBU][0-3][0-9A-F]{3}")
     }
 }

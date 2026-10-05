@@ -50,6 +50,30 @@ class GnssTracker(initialBootToUtcNs: Long?) {
     private var distanceAtLastAccepted = 0.0
     private var consecutiveRejections = 0
 
+    // User pauses are not GNSS gaps: paused time since the last fix is excluded from the gap measurement.
+    private var pausedAtNs = Long.MIN_VALUE
+    private var pausedNsSinceLastFix = 0L
+
+    fun onPause(tNs: Long) {
+        if (pausedAtNs == Long.MIN_VALUE) pausedAtNs = tNs
+    }
+
+    fun onResume(tNs: Long) {
+        if (pausedAtNs == Long.MIN_VALUE) return
+        if (lastFix != null) pausedNsSinceLastFix += (tNs - pausedAtNs).coerceAtLeast(0L)
+        pausedAtNs = Long.MIN_VALUE
+    }
+
+    /**
+     * Recording time (ns) since the last fix at [nowNs], excluding user pauses; null before the first fix. This is
+     * the age that decides a GNSS gap (CONTRACTS §3.2 cap), whereas [fixAgeS] is the plain age of the last fix.
+     */
+    fun activeFixAgeNs(nowNs: Long): Long? {
+        val last = lastFix ?: return null
+        val end = if (pausedAtNs != Long.MIN_VALUE) minOf(nowNs, pausedAtNs) else nowNs
+        return end - last.tNs - pausedNsSinceLastFix
+    }
+
     fun bootToUtcNs(): Long? {
         if (utcOffsets.isEmpty()) return configOffset
         return utcOffsets.sorted()[utcOffsets.size / 2]
@@ -63,15 +87,9 @@ class GnssTracker(initialBootToUtcNs: Long?) {
         if (fix.isMock) mock = true
         utcOffsets.addLast(fix.utcMs * 1_000_000L - fix.tNs)
         if (utcOffsets.size > 30) utcOffsets.removeFirst()
-        lastFix?.let { prev ->
-            val gap = (fix.tNs - prev.tNs) / 1e9
-            if (gap > GAP_S) {
-                gapS += gap
-                gapCount++
-                if (moving && gap > longestGapWhileMovingS) longestGapWhileMovingS = gap
-            }
-        }
+        activeFixAgeNs(fix.tNs)?.let { recordGap(it / 1e9, moving) }
         lastFix = fix
+        pausedNsSinceLastFix = 0L
         fixCount++
         val accepted = positionPlausible(fix, travelledM)
         val record = FixRecord(fix.tNs, fix.lat, fix.lon, fix.hAccM, fix.speedMps, fix.speedAccMps, speedAccepted, fix.courseRad, accepted)
@@ -83,15 +101,16 @@ class GnssTracker(initialBootToUtcNs: Long?) {
         return record
     }
 
-    /** Close the ride: a trailing gap after the last fix also counts. */
+    /** Close the ride: a trailing gap after the last fix also counts (a pause at the end does not). */
     fun finish(endNs: Long, moving: Boolean) {
-        val prev = lastFix ?: return
-        val gap = (endNs - prev.tNs) / 1e9
-        if (gap > GAP_S) {
-            gapS += gap
-            gapCount++
-            if (moving && gap > longestGapWhileMovingS) longestGapWhileMovingS = gap
-        }
+        activeFixAgeNs(endNs)?.let { recordGap(it / 1e9, moving) }
+    }
+
+    private fun recordGap(gap: Double, moving: Boolean) {
+        if (gap <= GAP_S) return
+        gapS += gap
+        gapCount++
+        if (moving && gap > longestGapWhileMovingS) longestGapWhileMovingS = gap
     }
 
     fun fixAgeS(nowNs: Long): Double? = lastFix?.let { (nowNs - it.tNs) / 1e9 }

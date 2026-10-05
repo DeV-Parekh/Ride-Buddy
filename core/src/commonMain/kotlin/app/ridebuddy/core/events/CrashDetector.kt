@@ -12,6 +12,13 @@ import kotlin.math.acos
  * collapsed and the event was severe) → COUNTDOWN (no riding motion for 15 s; `crashCandidate` = true) → ALERT
  * (countdown expired). The rider can cancel at any time from CANDIDATE on.
  *
+ * Resumed riding also cancels: in POST_EVENT any riding motion does; in COUNTDOWN and ALERT the phone must move at
+ * riding speed (≥ 15 km/h) for [RESUME_SUSTAIN_NS] — a rider who picked the bike up and rode off without hearing the
+ * alarm must not trigger an SOS, while a bystander walking or jogging with the phone, or a single Doppler spike,
+ * must not silence one. The detector then goes to CANCELLED (a [RejectReason.RIDING_RESUMED] rejection is recorded)
+ * and re-arms like after a manual cancel. From ALERT this does not retract an SOS that was already sent — the
+ * engine decides what to tell the contacts ("the phone is moving again"; it may also be in an ambulance).
+ *
  * Triggers (any of):
  *  - IMPACT: |f| ≥ 4 g₀ for ≥ 3 samples, or the accelerometer clipping (≥ 95 % of its range);
  *  - TUMBLE: ≥ 1.5 rad (86°) of rotation accumulated within 1.5 s at ≥ 2 rad/s (riding roll rates stay < 1 rad/s, a
@@ -88,6 +95,7 @@ class CrashDetector(
     private var restDown: Vec3? = null
     private var restQuietS = 0.0
     private var lastTickNs = Long.MIN_VALUE
+    private var movingAgainSinceNs = Long.MIN_VALUE
 
     /** Down vectors of the last few seconds of riding (tick rate), to know the orientation *before* an event. */
     private val ridingDowns = ArrayDeque<Pair<Long, Vec3>>()
@@ -201,12 +209,31 @@ class CrashDetector(
                 if (tNs - collapseNs >= NO_RIDING_NS) {
                     state = State.COUNTDOWN
                     countdownStartNs = tNs
+                    movingAgainSinceNs = Long.MIN_VALUE
                     confirmedCount++
                 }
             }
-            State.COUNTDOWN -> if (tNs - countdownStartNs >= (countdownS * 1e9).toLong()) state = State.ALERT
-            State.ALERT -> Unit
+            State.COUNTDOWN, State.ALERT -> {
+                if (movingAgain(tNs, speedMps)) {
+                    rejections.add(Rejection(tNs, trigger ?: Trigger.IMPACT, RejectReason.RIDING_RESUMED))
+                    state = State.CANCELLED
+                    armSinceNs = Long.MIN_VALUE
+                    clearTriggers()
+                    return
+                }
+                if (state == State.COUNTDOWN && tNs - countdownStartNs >= (countdownS * 1e9).toLong()) state = State.ALERT
+            }
         }
+    }
+
+    /** Riding speed held for [RESUME_SUSTAIN_NS] (see the class comment for why it must be sustained). */
+    private fun movingAgain(tNs: Long, speedMps: Double): Boolean {
+        if (speedMps < ARM_SPEED) {
+            movingAgainSinceNs = Long.MIN_VALUE
+            return false
+        }
+        if (movingAgainSinceNs == Long.MIN_VALUE) movingAgainSinceNs = tNs
+        return tNs - movingAgainSinceNs >= RESUME_SUSTAIN_NS
     }
 
     private fun startCandidate(tNs: Long, t: Trigger, peakMag: Double, sat: Boolean) {
@@ -268,6 +295,10 @@ class CrashDetector(
     private fun reject(tNs: Long, reason: RejectReason) {
         rejections.add(Rejection(tNs, trigger ?: Trigger.IMPACT, reason))
         state = if (tNs - lastFastNs <= DISARM_AFTER_NS) State.ARMED else State.IDLE
+        clearTriggers()
+    }
+
+    private fun clearTriggers() {
         trigger = null
         highGRun = 0
         freeFallStartNs = Long.MIN_VALUE
@@ -302,5 +333,6 @@ class CrashDetector(
         const val REST_SMOOTHING = 0.2
         const val NO_RIDING_NS = 15_000_000_000L
         const val RESUME_SPEED = 2.0
+        const val RESUME_SUSTAIN_NS = 5_000_000_000L
     }
 }

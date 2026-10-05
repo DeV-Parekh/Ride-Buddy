@@ -9,6 +9,7 @@ import app.ridebuddy.core.model.Fatigue
 import app.ridebuddy.core.model.Insight
 import app.ridebuddy.core.model.InsightKey
 import app.ridebuddy.core.model.LeanUsage
+import app.ridebuddy.core.model.Placement
 import app.ridebuddy.core.model.RidingStyleProfile
 import app.ridebuddy.core.model.StyleBasis
 import app.ridebuddy.core.model.StyleScope
@@ -186,6 +187,42 @@ class ScoringTest {
     }
 
     @Test
+    fun traitConfidenceIsCappedByTheQualityOfItsEvents() {
+        // CONTRACTS §3.2: confidence is the minimum of the score rule and every applicable cap (audit finding:
+        // traits were capped by their basis count only).
+        fun corner(i: Int, cap: Confidence) = CornerStat(
+            10.0 * i, 10.0 * i, if (i % 2 == 0) TurnDirection.LEFT else TurnDirection.RIGHT, 50.0, 12.0 + 0.1 * (i % 3), 11.0,
+            0.4 + 0.01 * (i % 3), 0.2, 2.0, 80.0, false, BrakingPattern.NONE, cap,
+        )
+        fun event(i: Int, cap: Confidence) = EventStat(10.0 * i, 10.0 * i, 10.0, 3.0, 3.0, 80.0, cap)
+        fun input(lowShare: Double, mock: Boolean = false, placement: Placement? = Placement.BODY) = StyleProfileBuilder.Input(
+            rideId = "r", computedAt = "2026-10-05T00:00:00.000Z", movingTimeS = 1800.0, distanceM = 20_000.0,
+            corners = (0 until 40).map { corner(it, if (it < lowShare * 40) Confidence.LOW else Confidence.HIGH) },
+            braking = (0 until 40).map { event(it, if (it < lowShare * 40) Confidence.LOW else Confidence.HIGH) },
+            acceleration = (0 until 40).map { event(it, Confidence.HIGH) },
+            leanUsage = StyleProfileBuilder.leanUsage(emptyList(), null, null), hardBrakingCount = 0, baseline = null,
+            mockLocation = mock, dominantPlacement = placement,
+        )
+        val clean = StyleProfileBuilder.traits(input(0.0))
+        assertEquals(Confidence.HIGH, clean.corneringSmoothness.confidence)
+        assertEquals(Confidence.HIGH, clean.brakingSmoothness.confidence)
+        val few = StyleProfileBuilder.traits(input(0.2))
+        assertEquals(Confidence.HIGH, few.corneringSmoothness.confidence, "a few capped events do not sink the trait")
+        val many = StyleProfileBuilder.traits(input(0.5))
+        assertEquals(Confidence.LOW, many.corneringSmoothness.confidence, "half the corners had an unreliable IMU")
+        assertEquals(Confidence.LOW, many.brakingSmoothness.confidence)
+        assertEquals(Confidence.LOW, many.cornerConsistency.confidence)
+        assertEquals(Confidence.HIGH, many.accelerationSmoothness.confidence)
+        assertEquals(Confidence.LOW, many.overallSmoothness.confidence, "overall is capped by its weakest part")
+        val mock = StyleProfileBuilder.traits(input(0.0, mock = true))
+        assertTrue(mock.byKey().values.all { it.confidence == Confidence.LOW }, "mock location: everything LOW")
+        val bag = StyleProfileBuilder.traits(input(0.0, placement = Placement.BAG))
+        assertEquals(Confidence.LOW, bag.corneringSmoothness.confidence, "bag lean is not the bike's")
+        assertEquals(Confidence.LOW, bag.cornerConsistency.confidence)
+        assertEquals(Confidence.MEDIUM, bag.brakingSmoothness.confidence)
+    }
+
+    @Test
     fun leanBalanceFollowsTheContractFormula() {
         val u = StyleProfileBuilder.leanUsage(listOf(0.1, 0.2, 0.3), maxLeft = 0.5, maxRight = 0.4)
         assertEquals((0.4 - 0.5) / 0.5, u.leftRightBalance!!, 1e-9)
@@ -229,6 +266,44 @@ class FatigueAnalyzerTest {
         val f = FatigueAnalyzer.analyze(corners(120, 7200.0) { t -> 70.0 + 5 * sin(t / 300) }, emptyList(), 7200.0)
         assertTrue(f.evaluated)
         assertFalse(f.detected, "$f")
+        // Scores drawn from the same distribution in every third: 40 corners per third support "steady".
+        val same = FatigueAnalyzer.analyze(corners(120, 7200.0) { t -> 70.0 + (t / 60).toInt() % 7 }, emptyList(), 7200.0)
+        assertFalse(same.detected, "$same")
+        assertTrue(same.confidence!! >= Confidence.MEDIUM, "$same")
+    }
+
+    /** [n] corners per third (first and last) of one class with the given entry speeds and smoothness scores. */
+    private fun thirds(firstSpeeds: List<Double>, lastSpeeds: List<Double>, firstScore: (Int) -> Double, lastScore: (Int) -> Double): List<CornerStat> {
+        fun c(t: Double, v: Double, score: Double) =
+            CornerStat(t, t, TurnDirection.LEFT, 50.0, v, v, 0.4, 0.2, 2.0, score, false, BrakingPattern.NONE)
+        val first = firstSpeeds.mapIndexed { i, v -> c(10.0 + 30.0 * i, v, firstScore(i)) }
+        val last = lastSpeeds.mapIndexed { i, v -> c(5000.0 + 30.0 * i, v, lastScore(i)) }
+        return first + last
+    }
+
+    @Test
+    fun aNoisySmallSampleConsistencyChangeIsNotFatigue() {
+        // Audit finding: a −2.5 % smoothness change (significant only because of the event count) plus a consistency
+        // "decline" from 3 vs 3 corners was reported as fatigue at HIGH confidence.
+        // Only 3 + 3 corners have a usable entry speed (the others have none), so the consistency comparison rests on
+        // a CV change of 0.050 → 0.059 between two triples: pure sampling noise.
+        val firstSpeeds = (0 until 30).map { if (it < 3) listOf(10.0, 10.5, 11.0)[it] else Double.NaN }
+        val lastSpeeds = (0 until 30).map { if (it < 3) listOf(10.0, 10.6, 11.2)[it] else Double.NaN }
+        val corners = thirds(firstSpeeds, lastSpeeds, { 80.0 + (it % 3) * 0.1 }, { 78.0 + (it % 3) * 0.1 })
+        val f = FatigueAnalyzer.analyze(corners, emptyList(), 7200.0)
+        assertTrue(f.evaluated)
+        assertFalse(f.detected, "$f")
+    }
+
+    @Test
+    fun aSignificantConsistencyDeclineIsFatigueOnItsOwn() {
+        val r = app.ridebuddy.core.math.DeterministicRandom(5)
+        val firstSpeeds = (0 until 30).map { 12.0 * (1 + 0.03 * r.gaussian(1.0)) }
+        val lastSpeeds = (0 until 30).map { 12.0 * (1 + 0.15 * r.gaussian(1.0)) }
+        val f = FatigueAnalyzer.analyze(thirds(firstSpeeds, lastSpeeds, { 75.0 + (it % 5) }, { 75.0 + (it % 5) }), emptyList(), 7200.0)
+        assertTrue(f.detected, "$f")
+        assertTrue(f.consistencyDeltaPct!! <= -10.0, "$f")
+        assertTrue(f.confidence!! >= Confidence.MEDIUM, "$f")
     }
 }
 
@@ -264,6 +339,50 @@ class StyleAggregatorTest {
         assertTrue(p.insights.any { it.key == InsightKey.IMPROVED_VS_BASELINE })
         val all = StyleAggregator.allTime(history, now, "2026-10-05T00:00:00.000Z")!!
         assertEquals(3, all.basis.rideCount)
+    }
+
+    @Test
+    fun onlyRidesOfTheNewestCoreVersionAreCombined() {
+        // Audit finding: scores of different core versions (different calibration) were averaged together.
+        val now = 100 * day
+        val old = ride(40, 30).copy(coreVersion = "0.0.9")
+        val history = listOf(
+            StyleAggregator.RideEntry(now - 40 * day, ride(60, 20).copy(coreVersion = "0.0.9")),
+            StyleAggregator.RideEntry(now - 45 * day, ride(55, 20)),
+            StyleAggregator.RideEntry(now - 5 * day, old),
+            StyleAggregator.RideEntry(now - 2 * day, ride(80, 30)),
+        )
+        val p = StyleAggregator.rolling30d(history, now, "2026-10-05T00:00:00.000Z")!!
+        assertEquals(1, p.basis.rideCount)
+        assertEquals(80, p.traits.brakingSmoothness.score)
+        assertEquals(CORE_VERSION, p.coreVersion)
+        assertEquals(1, p.progress!!.previousWindowRideCount, "the previous window is filtered the same way")
+        assertTrue(StyleAggregator.compareVersions("0.10.0", "0.9.1") > 0)
+    }
+
+    @Test
+    fun ridesCappedForDataQualityKeepTheirCapWhenCombined() {
+        val now = 100 * day
+        fun capped(score: Int) = ride(score, 30).let { r ->
+            r.copy(traits = r.traits.copy(brakingSmoothness = Trait.of(score.toDouble(), 30, emptyMap(), Confidence.LOW)))
+        }
+        val history = (1..5).map { StyleAggregator.RideEntry(now - it * day, capped(70)) } +
+            StyleAggregator.RideEntry(now - 6 * day, ride(70, 30))
+        val p = StyleAggregator.rolling30d(history, now, "x")!!
+        assertEquals(Confidence.LOW, p.traits.brakingSmoothness.confidence, "5 of 6 rides were LOW for data quality")
+        assertEquals(Confidence.HIGH, p.traits.accelerationSmoothness.confidence)
+    }
+
+    @Test
+    fun rollingInsightsNeedATrustedTrait() {
+        val now = 100 * day
+        val history = listOf(
+            StyleAggregator.RideEntry(now - 45 * day, ride(60, 3)),
+            StyleAggregator.RideEntry(now - 2 * day, ride(80, 3)), // 3 braking events: LOW confidence
+        )
+        val p = StyleAggregator.rolling30d(history, now, "x")!!
+        assertEquals(20.0, p.progress!!.traitDeltas[TraitKey.brakingSmoothness])
+        assertTrue(p.insights.none { it.key == InsightKey.IMPROVED_VS_BASELINE }, "${p.insights}")
     }
 
     @Test

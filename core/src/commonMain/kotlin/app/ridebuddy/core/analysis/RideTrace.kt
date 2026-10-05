@@ -1,5 +1,7 @@
 package app.ridebuddy.core.analysis
 
+import app.ridebuddy.core.model.Confidence
+
 import app.ridebuddy.core.model.Placement
 
 /** Growable primitive column (amortised O(1) append). */
@@ -61,6 +63,20 @@ object TickFlags {
     const val PAUSED_BEFORE = 4096 // a user pause or long gap precedes this tick (RTS chain break)
     const val SPEED_VALID = 8192 // the speed filter was initialised at this tick
     const val IMU_UNRELIABLE = 16384 // the OS reports the accelerometer or gyroscope accuracy as UNRELIABLE
+
+    /**
+     * The CONTRACTS §3.2 caps that apply to a tick with these [flags]: placement unsettled → MEDIUM; IMU rate below
+     * 50 Hz or an UNRELIABLE IMU → LOW (for [imu]-derived metrics); a GNSS gap over 3 s → LOW (for [gnss]-dependent
+     * metrics); mock location → LOW for everything.
+     */
+    fun cap(flags: Int, imu: Boolean = true, gnss: Boolean = true): Confidence {
+        var c = Confidence.HIGH
+        if (imu && flags and PLACEMENT_UNSETTLED != 0) c = c.cap(Confidence.MEDIUM)
+        if (imu && flags and (LOW_IMU_RATE or IMU_UNRELIABLE) != 0) c = c.cap(Confidence.LOW)
+        if (gnss && flags and GNSS_GAP != 0) c = c.cap(Confidence.LOW)
+        if (flags and MOCK != 0) c = Confidence.LOW
+        return c
+    }
 }
 
 /**

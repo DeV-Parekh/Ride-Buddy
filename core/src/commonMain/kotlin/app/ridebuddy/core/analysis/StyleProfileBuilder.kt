@@ -4,6 +4,8 @@ import app.ridebuddy.core.CORE_VERSION
 import app.ridebuddy.core.math.Stats
 import app.ridebuddy.core.model.BrakingPattern
 import app.ridebuddy.core.model.BrakingTiming
+import app.ridebuddy.core.model.Confidence
+import app.ridebuddy.core.model.Placement
 import app.ridebuddy.core.model.LeanUsage
 import app.ridebuddy.core.model.RidingStyleProfile
 import app.ridebuddy.core.model.StyleBasis
@@ -24,6 +26,11 @@ import kotlin.math.max
  *  - cornerConsistency: within classes of the same direction and radius bucket (n ≥ 3), the CV of entry speed and
  *    of apex lean; count-weighted median CV per input → geometric mean of s(CV/0.15).
  *  - overallSmoothness: basis-weighted mean of the three smoothness scores.
+ *
+ * Confidence (CONTRACTS §3.2: the minimum of the score rule and every applicable cap): the basis-count rule, capped
+ * by the data quality of the events behind the trait — the cap that at least 75 % of them reach (IMU unreliable or
+ * below 50 Hz → LOW, placement unsettled → MEDIUM; [eventCap]) — by mock location (LOW), and by placement: a bag
+ * swings like a pendulum, so lean-based traits are LOW and the others at most MEDIUM.
  */
 object StyleProfileBuilder {
     data class Input(
@@ -37,6 +44,9 @@ object StyleProfileBuilder {
         val leanUsage: LeanUsage,
         val hardBrakingCount: Int,
         val baseline: RidingStyleProfile?,
+        val mockLocation: Boolean = false,
+        /** Dominant placement of the ride; null when not known (no placement cap). */
+        val dominantPlacement: Placement? = null,
     )
 
     fun build(input: Input): RidingStyleProfile {
@@ -78,7 +88,13 @@ object StyleProfileBuilder {
     }
 
     fun traits(input: Input): StyleTraits {
+        fun capFor(caps: List<Confidence>, leanBased: Boolean): Confidence {
+            var c = eventCap(caps).cap(placementCap(input.dominantPlacement, leanBased))
+            if (input.mockLocation) c = Confidence.LOW
+            return c
+        }
         val braking = input.braking.filter { it.onsetJerk.isFinite() || it.releaseJerk.isFinite() }
+        val brakingCap = capFor(input.braking.map { it.cap }, leanBased = false)
         val onsetP50 = Stats.median(braking.mapNotNull { it.onsetJerk.takeIf(Double::isFinite) })
         val releaseP50 = Stats.median(braking.mapNotNull { it.releaseJerk.takeIf(Double::isFinite) })
         val brakingTrait = Trait.of(
@@ -87,39 +103,48 @@ object StyleProfileBuilder {
             ).takeIf { it.isFinite() },
             input.braking.size,
             mapOf("onsetJerkP50Mps3" to round2(onsetP50), "releaseJerkP50Mps3" to round2(releaseP50)),
+            brakingCap,
         )
 
         val accel = input.acceleration.mapNotNull { it.onsetJerk.takeIf(Double::isFinite) }
         val accelP50 = Stats.median(accel)
+        val accelCap = capFor(input.acceleration.map { it.cap }, leanBased = false)
         val accelTrait = Trait.of(
             if (accel.isEmpty()) null else Scoring.map(accelP50, Scoring.ACCEL_JERK_50).takeIf { it.isFinite() },
             input.acceleration.size,
             mapOf("onsetJerkP50Mps3" to round2(accelP50)),
+            accelCap,
         )
 
         val usable = input.corners.filter { !it.lowSpeed && it.leanRateRms.isFinite() && it.latJerkRms.isFinite() }
+        val corneringCap = capFor(usable.map { it.cap }, leanBased = true)
         val leanRateP50 = Stats.median(usable.map { it.leanRateRms })
         val latJerkP50 = Stats.median(usable.map { it.latJerkRms })
         val corneringTrait = Trait.of(
             if (usable.isEmpty()) null else Scoring.cornerScore(leanRateP50, latJerkP50).takeIf { it.isFinite() },
             usable.size,
             mapOf("leanRateRmsP50Radps" to round3(leanRateP50), "latJerkRmsP50Mps3" to round2(latJerkP50)),
+            corneringCap,
         )
 
-        val consistency = consistency(input.corners)
+        val consistency = consistency(input.corners) { capFor(it, leanBased = true) }
 
-        val parts = listOf(brakingTrait, accelTrait, corneringTrait).filter { it.score != null && it.basisCount > 0 }
+        val partsWithCaps = listOf(brakingTrait to brakingCap, accelTrait to accelCap, corneringTrait to corneringCap)
+            .filter { it.first.score != null && it.first.basisCount > 0 }
+        val parts = partsWithCaps.map { it.first }
         val basis = parts.sumOf { it.basisCount }
         val overall = if (parts.isEmpty()) null else parts.sumOf { it.score!!.toDouble() * it.basisCount } / basis
-        val overallTrait = Trait.of(overall, input.braking.size + input.acceleration.size + usable.size, emptyMap())
+        val overallCap = partsWithCaps.minOfOrNull { it.second } ?: Confidence.HIGH
+        val overallTrait = Trait.of(overall, input.braking.size + input.acceleration.size + usable.size, emptyMap(), overallCap)
         return StyleTraits(brakingTrait, accelTrait, corneringTrait, consistency, overallTrait)
     }
 
-    private fun consistency(corners: List<CornerStat>): Trait {
+    private fun consistency(corners: List<CornerStat>, capFor: (List<Confidence>) -> Confidence): Trait {
         val usable = corners.filter { !it.lowSpeed && it.entrySpeedMps.isFinite() && it.apexLeanAbsRad.isFinite() }
         val speedCvs = ArrayList<Double>()
         val leanCvs = ArrayList<Double>()
         val weights = ArrayList<Double>()
+        val caps = ArrayList<Confidence>()
         var basis = 0
         for (cls in usable.map { it.cornerClass }.distinct().sortedBy { it.first.ordinal * 10 + it.second }) {
             val members = usable.filter { it.cornerClass == cls }
@@ -130,6 +155,7 @@ object StyleProfileBuilder {
             speedCvs.add(cvSpeed)
             leanCvs.add(cvLean)
             weights.add(members.size.toDouble())
+            members.forEach { caps.add(it.cap) }
             basis += members.size
         }
         if (speedCvs.isEmpty()) return Trait.of(null, 0, emptyMap())
@@ -138,7 +164,28 @@ object StyleProfileBuilder {
         return Trait.of(
             Scoring.consistencyScore(speedCv, leanCv), basis,
             mapOf("entrySpeedCvP50" to round3(speedCv), "apexLeanCvP50" to round3(leanCv)),
+            capFor(caps),
         )
+    }
+
+    /** Share of a trait's events that must reach a confidence level for the trait to keep it. */
+    const val TRUSTED_SHARE = 0.75
+
+    /** The highest cap that at least [TRUSTED_SHARE] of the events reach (HIGH when there are none). */
+    fun eventCap(caps: List<Confidence>): Confidence {
+        if (caps.isEmpty()) return Confidence.HIGH
+        val sorted = caps.sorted()
+        return sorted[((1 - TRUSTED_SHARE) * sorted.size).toInt()]
+    }
+
+    /**
+     * Placement cap: a bag swings like a pendulum, so its kinematic lean is wrong by 7–14° (README §5) — lean-based
+     * traits are LOW; longitudinal ones at most MEDIUM. A placement never recognised is at most MEDIUM.
+     */
+    private fun placementCap(placement: Placement?, leanBased: Boolean): Confidence = when (placement) {
+        Placement.BAG -> if (leanBased) Confidence.LOW else Confidence.MEDIUM
+        Placement.UNKNOWN -> Confidence.MEDIUM
+        else -> Confidence.HIGH
     }
 
     fun brakingTiming(corners: List<CornerStat>): BrakingTiming {

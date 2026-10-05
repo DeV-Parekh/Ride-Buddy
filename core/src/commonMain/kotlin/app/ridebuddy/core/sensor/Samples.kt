@@ -78,4 +78,22 @@ enum class SensorKind { ACCEL, GYRO, MAG, BARO, ATTITUDE, GNSS, OBD }
 
 enum class SensorAccuracy { UNRELIABLE, LOW, MEDIUM, HIGH }
 
+/**
+ * What core did with a sample passed to a `RideProcessor.on…` method. Everything but [ACCEPTED] was dropped.
+ * [LATE] and [IMPLAUSIBLE_TIME] depend on the order the samples *arrived* in, which a replay of the `.rbr` file does not
+ * know: the engine logs them as `sample_rejected` events so the replay drops the same samples
+ * ([app.ridebuddy.core.rbr.RbrFormat.mustLogRejection]).
+ */
+enum class SampleStatus {
+    ACCEPTED,
+    /** Same stream and `tNs` as a sample already received. */
+    DUPLICATE,
+    /** Older than samples already processed (beyond the stream's lateness bound). */
+    LATE,
+    /** Implausibly far ahead of every other stream (a clock mix-up); see `StreamMerger`. */
+    IMPLAUSIBLE_TIME,
+    /** Unusable values (a GNSS fix without a valid position). */
+    INVALID,
+}
+
 data class SensorAccuracyEvent(val tNs: Long, val sensor: SensorKind, val accuracy: SensorAccuracy)

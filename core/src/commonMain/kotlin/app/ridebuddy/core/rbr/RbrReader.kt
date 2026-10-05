@@ -76,7 +76,7 @@ object RbrReader {
             val rawLen = c.u32()
             val storedLen = c.u32()
             val crc = c.u32()
-            if (storedLen > c.remaining || rawLen > Int.MAX_VALUE || count > Int.MAX_VALUE) {
+            if (storedLen > c.remaining || !plausibleHeader(codec, count, rawLen, storedLen)) {
                 truncated = true
                 break
             }
@@ -157,6 +157,16 @@ object RbrReader {
 
     private val KNOWN_STREAMS = setOf("accel", "gyro", "mag", "gnss", "baro", "attitude", "obd")
 
+    /** Record-header sanity before allocating anything (see [RbrFormat.MAX_RECORD_RAW_BYTES]). */
+    private fun plausibleHeader(codec: Int, count: Long, rawLen: Long, storedLen: Long): Boolean {
+        if (count > RbrFormat.MAX_RECORD_COUNT || rawLen > RbrFormat.MAX_RECORD_RAW_BYTES) return false
+        return when (codec) {
+            RbrFormat.CODEC_NONE -> rawLen == storedLen
+            RbrFormat.CODEC_DEFLATE -> rawLen <= storedLen * RbrFormat.MAX_DEFLATE_RATIO + 1024
+            else -> true // unknown codec: the record is skipped without decoding
+        }
+    }
+
     private fun readHeader(bytes: ByteArray, c: ByteCursor): RbrHeader {
         try {
             val magic = c.bytes(RbrFormat.MAGIC.size)
@@ -193,6 +203,10 @@ object RbrReader {
     }
 
     private fun decodeColumns(raw: ByteArray, spec: RbrStream, count: Int): Columns {
+        // Every present value takes at least one varint byte and every nullable column a presence bitmap, so a
+        // count the payload cannot hold is corrupt — checked before the column arrays are allocated.
+        val required = spec.columns.sumOf { if (it.nullable) (count + 7L) / 8 else count.toLong() }
+        if (required > raw.size) throw IllegalArgumentException("stream ${spec.name}: $count rows cannot fit in ${raw.size} bytes")
         val c = ByteCursor(raw)
         val q = Array(spec.columns.size) { LongArray(count) }
         val present = Array(spec.columns.size) { BooleanArray(count) { true } }

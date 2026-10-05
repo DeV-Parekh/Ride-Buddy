@@ -1,5 +1,6 @@
 package app.ridebuddy.core.estimation
 
+import app.ridebuddy.core.model.Confidence
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -7,26 +8,35 @@ import kotlin.math.roundToInt
  * A running maximum of a *sustained* value: at each tick the candidate is the minimum over the last [windowTicks]
  * ticks (so the value must hold for the whole window), and only windows where every tick was eligible count.
  * This is what keeps single-sample spikes out of max speed, max lean and peak accelerations.
+ *
+ * [capAtMax] is the strictest CONTRACTS §3.2 cap over the window that set the maximum, so a maximum recorded while
+ * the IMU was unreliable stays LOW even after the IMU recovers.
  */
 class SustainedMax(private val windowTicks: Int) {
     private val values = ArrayDeque<Double>()
     private val sds = ArrayDeque<Double>()
+    private val caps = ArrayDeque<Confidence>()
     var max = Double.NaN
         private set
     var sdAtMax = Double.NaN
         private set
+    var capAtMax = Confidence.HIGH
+        private set
 
-    fun add(value: Double, sd: Double, eligible: Boolean) {
+    fun add(value: Double, sd: Double, eligible: Boolean, cap: Confidence = Confidence.HIGH) {
         if (!eligible || value.isNaN()) {
             values.clear()
             sds.clear()
+            caps.clear()
             return
         }
         values.addLast(value)
         sds.addLast(sd)
+        caps.addLast(cap)
         while (values.size > windowTicks) {
             values.removeFirst()
             sds.removeFirst()
+            caps.removeFirst()
         }
         if (values.size < windowTicks) return
         var minV = Double.POSITIVE_INFINITY
@@ -37,7 +47,8 @@ class SustainedMax(private val windowTicks: Int) {
         }
         if (minV > 0 && (max.isNaN() || minV > max)) {
             max = minV
-            sdAt.let { sdAtMax = it }
+            sdAtMax = sdAt
+            capAtMax = caps.min()
         }
     }
 }
@@ -51,17 +62,19 @@ class LiveExtremes(tickHz: Double) {
     val accel = SustainedMax(ticks(0.2, tickHz))
     val lat = SustainedMax(ticks(0.2, tickHz))
 
+    /** [speedCap] applies to the speed maximum, [leanCap] to the lean maxima, [imuCap] to the accelerations. */
     fun onTick(
         speed: Double, speedSd: Double, speedEligible: Boolean,
         lean: Double, leanSd: Double, leanEligible: Boolean,
         longAccel: Double, longSd: Double, latAccel: Double, latSd: Double, accelEligible: Boolean,
+        speedCap: Confidence = Confidence.HIGH, leanCap: Confidence = Confidence.HIGH, imuCap: Confidence = Confidence.HIGH,
     ) {
-        this.speed.add(speed, speedSd, speedEligible)
-        leanRight.add(lean, leanSd, leanEligible && lean > 0)
-        leanLeft.add(-lean, leanSd, leanEligible && lean < 0)
-        braking.add(-longAccel, longSd, accelEligible && longAccel < 0)
-        accel.add(longAccel, longSd, accelEligible && longAccel > 0)
-        lat.add(abs(latAccel), latSd, accelEligible && !latAccel.isNaN())
+        this.speed.add(speed, speedSd, speedEligible, speedCap)
+        leanRight.add(lean, leanSd, leanEligible && lean > 0, leanCap)
+        leanLeft.add(-lean, leanSd, leanEligible && lean < 0, leanCap)
+        braking.add(-longAccel, longSd, accelEligible && longAccel < 0, imuCap)
+        accel.add(longAccel, longSd, accelEligible && longAccel > 0, imuCap)
+        lat.add(abs(latAccel), latSd, accelEligible && !latAccel.isNaN(), imuCap)
     }
 
     companion object {

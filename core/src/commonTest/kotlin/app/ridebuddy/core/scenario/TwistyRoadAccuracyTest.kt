@@ -3,6 +3,7 @@ package app.ridebuddy.core.scenario
 import app.ridebuddy.core.model.Confidence
 import app.ridebuddy.core.model.LeanMethod
 import app.ridebuddy.core.model.Placement
+import app.ridebuddy.core.sim.CornerValueErrors
 import app.ridebuddy.core.sim.SimEval
 import app.ridebuddy.core.sim.SimEval.Companion.deg
 import app.ridebuddy.core.sim.SimPlacement
@@ -73,6 +74,54 @@ class TwistyRoadAccuracyTest {
         assertTrue(abs(deg(stats.bias)) <= 1.0, "$p/$s lean bias ${deg(stats.bias)}°")
         val expectedMethod = if (p == SimPlacement.MOUNTED) LeanMethod.ATTITUDE else LeanMethod.KINEMATIC
         assertEquals(expectedMethod, run.result.summary.lean.method, "$p/$s lean method")
+    }
+
+    @Test
+    fun leanOverAllMovingTicksIsReported() = forAll { p, s, ev ->
+        // The steady-corner figures above exclude roll-in, roll-out and straights; this bounds the error everywhere
+        // the bike moves at ≥ 6 m/s (README §4.1 quotes both).
+        val stats = ev.movingLeanOffline(fromS = 60.0)
+        val limitDeg = when (p) {
+            SimPlacement.MOUNTED -> 1.0
+            SimPlacement.THIGH -> 3.0
+            else -> 3.5
+        }
+        println("TWISTY moving-lean $p/$s rms=${deg(stats.rms)}° bias=${deg(stats.bias)}°")
+        assertTrue(deg(stats.rms) <= limitDeg, "$p/$s all-moving lean RMS ${deg(stats.rms)}° > $limitDeg°: $stats")
+        assertTrue(stats.within2Sd >= 0.9, "$p/$s all-moving lean |error| ≤ 2 sd for only ${stats.within2Sd}: $stats")
+    }
+
+    @Test
+    fun perCornerValuesAreUnbiasedAndHonest() {
+        for (p in placements) {
+            val all = CornerValueErrors()
+            for (s in seeds) all.addAll(SimEval(SimRuns.twisty(p, s)).cornerValues())
+            val leanLimitDeg = when (p) {
+                SimPlacement.MOUNTED -> 1.0
+                SimPlacement.THIGH -> 2.0
+                else -> 3.0
+            }
+            val apexBias = deg(all.apexLean.average())
+            val maxBias = deg(all.maxLean.average())
+            println(
+                "TWISTY corners $p apexLean bias=$apexBias° rms=${deg(SimEval.rms(all.apexLean))}° " +
+                    "maxLean bias=$maxBias° rms=${deg(SimEval.rms(all.maxLean))}° apexSpeed rms=${SimEval.rms(all.apexSpeed)} " +
+                    "radius rms=${SimEval.rms(all.radiusRel)}",
+            )
+            // Selecting the apex or the maximum on noisy lean biased these upward by ≈ 3° in a pocket (audit finding).
+            assertTrue(abs(apexBias) <= 1.0, "$p apex lean bias $apexBias°")
+            assertTrue(abs(maxBias) <= 1.0, "$p max lean bias $maxBias°")
+            assertTrue(deg(SimEval.rms(all.apexLean)) <= leanLimitDeg, "$p apex lean RMS ${deg(SimEval.rms(all.apexLean))}°")
+            assertTrue(deg(SimEval.rms(all.maxLean)) <= leanLimitDeg, "$p max lean RMS ${deg(SimEval.rms(all.maxLean))}°")
+            val apexOut = all.outside2Sd(all.apexLean, all.apexLeanSd)
+            val maxOut = all.outside2Sd(all.maxLean, all.maxLeanSd)
+            assertTrue(apexOut <= 0.08, "$p apex lean beyond 2 sd for ${apexOut * 100}% of corners")
+            assertTrue(maxOut <= 0.08, "$p max lean beyond 2 sd for ${maxOut * 100}% of corners")
+            assertTrue(SimEval.rms(all.apexSpeed) <= 0.3, "$p apex speed RMS ${SimEval.rms(all.apexSpeed)} m/s")
+            assertTrue(SimEval.rms(all.radiusRel) <= 0.10, "$p apex radius relative RMS ${SimEval.rms(all.radiusRel)}")
+            val radiusIn = all.radiusWithin2Sd.count { it }.toDouble() / all.radiusWithin2Sd.size
+            assertTrue(radiusIn >= 0.9, "$p apex radius within 2 sd for only ${radiusIn * 100}% of corners")
+        }
     }
 
     @Test

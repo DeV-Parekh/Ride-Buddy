@@ -6,6 +6,7 @@ import app.ridebuddy.core.math.Mat3
 import app.ridebuddy.core.math.Quaternion
 import app.ridebuddy.core.math.Vec3
 import app.ridebuddy.core.model.MotionState
+import app.ridebuddy.core.sensor.SampleStatus
 import app.ridebuddy.core.sensor.SensorKind
 import kotlin.math.PI
 import kotlin.math.abs
@@ -49,14 +50,35 @@ class StreamMergerTest {
         val m = merger()
         val out = ArrayList<String>()
         m.add(SensorKind.ACCEL, S(100, "a1"))
-        assertFalse(m.add(SensorKind.ACCEL, S(100, "dup")))
+        assertEquals(SampleStatus.DUPLICATE, m.add(SensorKind.ACCEL, S(100, "dup")))
         m.add(SensorKind.ACCEL, S(300, "a3"))
         m.add(SensorKind.ACCEL, S(200, "a2")) // out of order within the stream: sorted
         m.drain(Long.MAX_VALUE) { _, s -> out.add(s.id) }
         assertEquals(listOf("a1", "a2", "a3"), out)
-        assertFalse(m.add(SensorKind.ACCEL, S(150, "late")))
+        assertEquals(SampleStatus.LATE, m.add(SensorKind.ACCEL, S(150, "late")))
         assertEquals(1L, m.duplicatesDropped)
         assertEquals(1L, m.lateDropped)
+    }
+
+    @Test
+    fun aFarFutureSampleNeedsConfirmationFromAnotherStream() {
+        val m = merger()
+        val second = 1_000_000_000L
+        for (k in 1..50) assertEquals(SampleStatus.ACCEPTED, m.add(SensorKind.ACCEL, S(k * 100_000_000L, "a$k")))
+        // One OBD sample an hour ahead: dropped, and the watermark does not move.
+        assertEquals(SampleStatus.IMPLAUSIBLE_TIME, m.add(SensorKind.OBD, S(3600 * second, "obd")))
+        assertTrue(m.watermarkNs() < 6 * second, "watermark ${m.watermarkNs()}")
+        // Repeating it while other streams keep delivering does not confirm it.
+        m.add(SensorKind.ACCEL, S(5_100_000_000L, "a51"))
+        assertEquals(SampleStatus.IMPLAUSIBLE_TIME, m.add(SensorKind.OBD, S(3601 * second, "obd2")))
+        // A real discontinuity: every stream continues 2 minutes later. The second stream confirms the jump.
+        assertEquals(SampleStatus.IMPLAUSIBLE_TIME, m.add(SensorKind.ACCEL, S(125 * second, "a-jump")))
+        assertEquals(SampleStatus.ACCEPTED, m.add(SensorKind.GYRO, S(125 * second + 5_000_000L, "g-jump")))
+        assertEquals(SampleStatus.ACCEPTED, m.add(SensorKind.ACCEL, S(125 * second + 10_000_000L, "a-after")))
+        assertEquals(3L, m.futureDropped)
+        // After a user resume, samples continue from the resume time without confirmation.
+        m.noteResume(900 * second)
+        assertEquals(SampleStatus.ACCEPTED, m.add(SensorKind.GNSS, S(901 * second, "g-resume")))
     }
 }
 

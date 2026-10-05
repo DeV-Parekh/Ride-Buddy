@@ -47,12 +47,14 @@ import app.ridebuddy.core.model.SpeedSummary
 import app.ridebuddy.core.model.StyleProfileRef
 import app.ridebuddy.core.model.StyleScope
 import app.ridebuddy.core.model.TurnDirection
+import app.ridebuddy.core.rbr.RbrFormat
 import app.ridebuddy.core.sensor.ObdSignal
 import kotlin.math.abs
 import kotlin.math.atan
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 import kotlin.math.sqrt
 
 /** Post-ride per-tick series (internal test/diagnostic seam; not part of any contract). */
@@ -89,6 +91,11 @@ internal class RideAnalyzer(
     private val serviceRestarts: Int,
     /** Samples dropped because they arrived after their time had been processed (more than 2.5 s late). */
     private val lateSamplesDropped: Long = 0,
+    /** Samples dropped because their timestamp was implausibly far ahead of every other stream. */
+    private val futureSamplesDropped: Long = 0,
+    /** Number of `.rbr` segments written by the engine. */
+    private val rawSegmentCount: Int = 0,
+    private val sosSent: Boolean = false,
 ) {
     private val tr = p.trace
     private val n = tr.size
@@ -118,6 +125,7 @@ internal class RideAnalyzer(
     fun analyze(): RideResult {
         notes.addAll(p.notes())
         if (lateSamplesDropped > 0) notes.add(DataQualityNote.LATE_SAMPLES_DROPPED)
+        if (futureSamplesDropped > 0) notes.add(DataQualityNote.IMPLAUSIBLE_TIMESTAMPS_DROPPED)
         prepareSignals()
         val durations = Durations(
             elapsedS = round3(p.motion.movingTimeS + p.motion.stoppedTimeS),
@@ -161,6 +169,8 @@ internal class RideAnalyzer(
                 ),
                 hardBrakingCount = accelSummary.hardBrakingEventCount,
                 baseline = config.baseline,
+                mockLocation = p.mockSeen,
+                dominantPlacement = dominantPlacement(),
             ),
         )
 
@@ -185,8 +195,8 @@ internal class RideAnalyzer(
             elevation = ElevationSummary(
                 gainM = MeasuredValue.of(elevation.gainM?.let(::round1), mockCap(elevation.confidence), elevation.sdM?.let(::round1)),
                 lossM = MeasuredValue.of(elevation.lossM?.let(::round1), mockCap(elevation.confidence), elevation.sdM?.let(::round1)),
-                minAltM = elevation.minAltM?.let(::round1),
-                maxAltM = elevation.maxAltM?.let(::round1),
+                minAltM = elevation.minAltM?.takeIf { it.isFinite() }?.let(::round1),
+                maxAltM = elevation.maxAltM?.takeIf { it.isFinite() }?.let(::round1),
                 altRef = elevation.altRef,
                 source = elevation.source,
             ),
@@ -210,9 +220,9 @@ internal class RideAnalyzer(
                 notes = (notes + if (serviceRestarts > 0) setOf(DataQualityNote.SERVICE_RESTART) else emptySet())
                     .sortedBy { it.ordinal },
             ),
-            events = RideEvents(p.crash.confirmedCount, false),
+            events = RideEvents(p.crash.confirmedCount, sosSent),
             obd = obdSummary(),
-            rawSegments = RawSegments(0, "1.0"),
+            rawSegments = RawSegments(rawSegmentCount, RbrFormat.FORMAT_VERSION),
         )
         val extras = RideExtras(
             leanHistogramLeftS = histogram(left = true),
@@ -362,12 +372,12 @@ internal class RideAnalyzer(
     // ------------------------------------------------------------------ caps and helpers
 
     /** CONTRACTS §3.2 caps for an IMU+GNSS metric at tick i. */
-    private fun cap(i: Int, imu: Boolean = true, gnss: Boolean = true): Confidence {
+    private fun cap(i: Int, imu: Boolean = true, gnss: Boolean = true): Confidence = TickFlags.cap(tr.flags[i], imu, gnss)
+
+    /** The strictest cap over ticks [from]..[to] (the evaluation window of an event or corner). */
+    private fun capOver(from: Int, to: Int): Confidence {
         var c = Confidence.HIGH
-        if (imu && tr.has(i, TickFlags.PLACEMENT_UNSETTLED)) c = c.cap(Confidence.MEDIUM)
-        if (imu && (tr.has(i, TickFlags.LOW_IMU_RATE) || tr.has(i, TickFlags.IMU_UNRELIABLE))) c = c.cap(Confidence.LOW)
-        if (gnss && tr.has(i, TickFlags.GNSS_GAP)) c = c.cap(Confidence.LOW)
-        if (tr.has(i, TickFlags.MOCK)) c = Confidence.LOW
+        for (i in from..to) c = c.cap(cap(i))
         return c
     }
 
@@ -453,7 +463,7 @@ internal class RideAnalyzer(
             }
             val meanSd = if (dur > 0) sdSum / dur else 0.0
             if (dur > 60.0 || meanSd > 1.5) {
-                val chord = chordAcross(tr.tNs[i], tr.tNs[min(j, n - 1)])
+                val chord = chordAcross(tr.tNs[i], tr.tNs[min(j, n - 1)], recordingStartNs(i))
                 if (chord != null && chord > gapD) gapD = chord
             }
             d += gapD
@@ -472,10 +482,22 @@ internal class RideAnalyzer(
         return MeasuredValue.of(round1(d), c, round1(sd))
     }
 
-    private fun chordAcross(fromNs: Long, toNs: Long): Double? {
-        val before = positions.lastOrNull { it.tNs <= fromNs } ?: return null
+    /**
+     * Straight-line distance between the fixes around a gap. The fix before the gap must belong to the same recording
+     * stretch ([notBeforeNs]): across a user pause the bike may have been moved, so no chord is drawn.
+     */
+    private fun chordAcross(fromNs: Long, toNs: Long, notBeforeNs: Long): Double? {
+        val before = positions.lastOrNull { it.tNs <= fromNs }?.takeIf { it.tNs >= notBeforeNs } ?: return null
         val after = positions.firstOrNull { it.tNs >= toNs } ?: return null
         return Wgs84.stepDistance(before.lat, before.lon, after.lat, after.lon)
+    }
+
+    /** Start of the recording stretch containing tick [i]: the last resume at or before it (or the ride start). */
+    private fun recordingStartNs(i: Int): Long {
+        for (k in i downTo 0) {
+            if (tr.has(k, TickFlags.PAUSED_BEFORE)) return tr.tNs[k] - (tr.dtS[k] * 1e9).roundToLong()
+        }
+        return Long.MIN_VALUE
     }
 
     /**
@@ -630,6 +652,7 @@ internal class RideAnalyzer(
         onsetJerk = e.onsetJerkMps3,
         releaseJerk = e.releaseJerkMps3,
         score = e.score,
+        cap = capOver(e.startIdx, e.endIdx),
     )
 
     private fun eventInfo(e: LongitudinalEvent, corners: List<CornerSegment>) = EventInfo(
@@ -744,6 +767,7 @@ internal class RideAnalyzer(
                     score = score,
                     lowSpeed = lowSpeed,
                     pattern = braked.pattern,
+                    cap = capOver(s.entryIdx, s.exitIdx),
                 ),
             )
         }
@@ -817,7 +841,9 @@ internal class RideAnalyzer(
         val vMean = vSum / count
         val yawMean = yawSum / count
         val radius = min(vMean / yawMean, MAX_RADIUS_M)
-        val sd = radius * sqrt(sq(vSdSum / count / max(vMean, 0.5)) + sq(yawSdSum / count / max(yawMean, 1e-3)))
+        val sd = radius * sqrt(
+            sq(vSdSum / count / max(vMean, 0.5)) + sq(yawSdSum / count / max(yawMean, 1e-3)) + sq(RADIUS_MODEL_REL_SD),
+        )
         return Pair(radius, sd)
     }
 
@@ -896,12 +922,12 @@ internal class RideAnalyzer(
     }
 
     private fun obdSummary(): ObdSummary? {
-        if (p.obdLatest.isEmpty()) return null
+        if (p.obdLatest.isEmpty() && p.dtcsSeen.isEmpty()) return null
         return ObdSummary(
             signalsRecorded = p.obdLatest.keys.sortedBy(ObdSignal::id),
             coolantMaxC = p.obdCoolantMax.takeIf { it.isFinite() },
             batteryMinV = p.obdBatteryMin.takeIf { it.isFinite() },
-            dtcsSeen = emptyList(),
+            dtcsSeen = p.dtcsSeen.sorted(),
         )
     }
 
@@ -912,6 +938,8 @@ internal class RideAnalyzer(
         const val MAX_INTERPOLATED_BODY_YAW_S = 2.5
         const val DISTANCE_SCALE_SD = 0.003 // Doppler scale/latency/grade residual (research §4.3, estimate)
         const val MAX_RADIUS_M = 2000.0
+        /** The path radius is not constant over the apex region (κ ≥ 0.8·κ_max): ≈ 2 % model error (simulation). */
+        const val RADIUS_MODEL_REL_SD = 0.02
         const val LEAN_SUSTAIN_HALF_S = 0.35 // ± 7 ticks at 20 Hz: a 0.75 s window
         const val HIST_BIN_DEG = 5.0
         const val HIST_BINS = 13

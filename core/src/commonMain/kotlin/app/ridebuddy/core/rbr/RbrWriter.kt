@@ -98,10 +98,6 @@ class RbrWriter(val header: RbrHeader, private val sink: (ByteArray) -> Unit) {
     }
 
     /**
-     * Append an event line `{"t": µs since t0BootNs, "type": …, …fields}` (CONTRACTS §6.3, e.g. `user_pause`,
-     * `placement_changed`, `crash_candidate`).
-     */
-    /**
      * Records an OS sensor-accuracy change as a `sensor_accuracy` event and returns it with its time quantised to the
      * stored microsecond, which is what the engine passes to [app.ridebuddy.core.RideProcessor.onAccuracy] so a replay
      * applies it at the same place.
@@ -111,6 +107,26 @@ class RbrWriter(val header: RbrHeader, private val sink: (ByteArray) -> Unit) {
         return e.copy(tNs = header.t0BootNs + micros(e.tNs) * 1000)
     }
 
+    /**
+     * Logs a sample the processor dropped with [status] (when [RbrFormat.mustLogRejection]); [sampleTNs] is the
+     * *stored* sample's time, as returned by `add…`. Other statuses are not logged: a replay reproduces them itself.
+     */
+    fun addRejection(stream: SensorKind, sampleTNs: Long, status: SampleStatus) {
+        if (!RbrFormat.mustLogRejection(status)) return
+        addEvent(
+            sampleTNs, RbrFormat.EVENT_SAMPLE_REJECTED,
+            mapOf("stream" to JsonPrimitive(stream.name), "sampleT" to JsonPrimitive(micros(sampleTNs)), "reason" to JsonPrimitive(status.name)),
+        )
+    }
+
+    /** Logs OBD diagnostic trouble codes (also passed to `RideProcessor.onDtcs`). */
+    fun addDtcs(tNs: Long, codes: List<String>) =
+        addEvent(tNs, RbrFormat.EVENT_OBD_DTCS, mapOf("codes" to JsonArray(codes.map { JsonPrimitive(it) })))
+
+    /**
+     * Append an event line `{"t": µs since t0BootNs, "type": …, …fields}` (CONTRACTS §6.3, e.g. `user_pause`,
+     * `placement_changed`, `crash_candidate`).
+     */
     fun addEvent(tNs: Long, type: String, fields: Map<String, JsonElement> = emptyMap()) {
         check(!closed) { "segment closed" }
         val obj = JsonObject(linkedMapOf<String, JsonElement>("t" to JsonPrimitive(micros(tNs)), "type" to JsonPrimitive(type)) + fields)

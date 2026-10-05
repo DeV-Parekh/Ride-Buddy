@@ -168,6 +168,31 @@ class RbrRoundTripTest {
     }
 
     @Test
+    fun aCorruptRecordHeaderNeverAllocatesWhatItClaims() {
+        // Audit finding: the CRC covers only the payload, so count = rawLen = 0x7FFFFFFF in a record header made the
+        // reader allocate gigabytes (OutOfMemoryError) instead of reporting a truncated file.
+        val bytes = writeAll().bytes
+        val headerLen = (bytes[12].toInt() and 0xFF) or ((bytes[13].toInt() and 0xFF) shl 8) or ((bytes[14].toInt() and 0xFF) shl 16)
+        val record = 16 + headerLen + 4 // magic 8, version 4, length 4, header JSON, header CRC 4
+        val reference = RbrReader.read(bytes)
+        fun withU32(offset: Int, value: Long) = bytes.copyOf().also { b ->
+            for (k in 0 until 4) b[offset + k] = (value shr (8 * k)).toByte()
+        }
+        val cases = mapOf(
+            "count = 2³¹−1" to withU32(record + 4, 0x7FFFFFFFL),
+            "count = 2³²−1" to withU32(record + 4, 0xFFFFFFFFL),
+            "count = 60 000 (fits the limit, not the payload)" to withU32(record + 4, 60_000L),
+            "rawLen = 2³¹−1" to withU32(record + 8, 0x7FFFFFFFL),
+            "rawLen = 30 MiB (beyond the DEFLATE ratio)" to withU32(record + 8, 30L * 1024 * 1024),
+        )
+        for ((name, corrupt) in cases) {
+            val seg = RbrReader.read(corrupt)
+            assertTrue(seg.truncated, "$name: reported as truncated")
+            assertTrue(seg.accel.size < reference.accel.size, "$name")
+        }
+    }
+
+    @Test
     fun unknownStreamsAreSkipped() {
         val extra = RbrStream(9, "wheel_speed", listOf(RbrColumn("t", 1.0, "us"), RbrColumn("rpm", 1.0, "rpm")))
         val out = ByteBuilder()

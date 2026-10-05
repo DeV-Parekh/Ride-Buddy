@@ -3,6 +3,8 @@ package app.ridebuddy.core.analysis
 import app.ridebuddy.core.math.Stats
 import app.ridebuddy.core.model.Confidence
 import app.ridebuddy.core.model.Fatigue
+import kotlin.math.abs
+import kotlin.math.ln
 import kotlin.math.min
 
 /**
@@ -14,10 +16,15 @@ import kotlin.math.min
  * a stratifier, never a score input.
  *
  *  - δ_smooth = Σ_strata w·(median_last − median_first)/median_first, w = min(n_first, n_last).
- *  - Significance: one-sided Mann–Whitney U on the stratum-normalised scores (last < first).
- *    medium when p < 0.05 and ≥ 8 events per third; high when p < 0.01 and ≥ 20.
- *  - δ_consistency compares the entry-speed CV within corner classes (a rising CV is a decline).
- *  - detected when either delta ≤ −10 % with confidence ≥ medium.
+ *    Its significance: one-sided Mann–Whitney U on the stratum-normalised scores (last < first).
+ *  - δ_consistency compares the entry-speed CV within corner classes with ≥ 5 corners in each third (a rising CV is a
+ *    decline). Its own significance: a one-sided Mann–Whitney U on the absolute deviations of ln(entry speed) from
+ *    each class-third median (a scale test in the spirit of Brown–Forsythe: last-third deviations larger). A CV from
+ *    3 corners has a ≈ 50 % relative standard error, so without its own test sampling noise alone could flag fatigue.
+ *  - Each delta's confidence: medium when p < 0.05 with ≥ 8 observations per third; high when p < 0.01 with ≥ 20.
+ *  - detected when a delta ≤ −10 % is itself significant at ≥ medium; `confidence` is then that delta's confidence.
+ *    When nothing is detected, `confidence` says how well "steady" is supported: by the amount of data (≥ 8 events
+ *    per third: medium, ≥ 20: high), and low when a smaller decline (< 10 %) is nevertheless significant.
  *  - onset: first lower-CUSUM alarm (k = 0.5σ, h = 4σ) on the standardised per-event series.
  *
  * The UI must word this as "smoothness dropped late in the ride", not as a medical statement.
@@ -64,16 +71,22 @@ object FatigueAnalyzer {
         }
         if (weightSum <= 0 || firstNorm.size < 8 || lastNorm.size < 8) return notEvaluated()
         val smoothDelta = weighted / weightSum
-        val p = Stats.mannWhitneyLessP(firstNorm, lastNorm)
-        val nMin = min(firstNorm.size, lastNorm.size)
+        val smoothP = Stats.mannWhitneyLessP(firstNorm, lastNorm)
+        val smoothConfidence = significance(smoothP, min(firstNorm.size, lastNorm.size))
+        val consistency = consistencyChange(corners, third)
+        val smoothDeclined = smoothDelta <= -DECLINE && smoothConfidence >= Confidence.MEDIUM
+        val consistencyDeclined = consistency != null && consistency.delta <= -DECLINE && consistency.confidence >= Confidence.MEDIUM
+        val detected = smoothDeclined || consistencyDeclined
         val confidence = when {
-            p < 0.01 && nMin >= 20 -> Confidence.HIGH
-            p < 0.05 && nMin >= 8 -> Confidence.MEDIUM
-            else -> Confidence.LOW
+            smoothDeclined && consistencyDeclined -> maxOf(smoothConfidence, consistency!!.confidence)
+            smoothDeclined -> smoothConfidence
+            consistencyDeclined -> consistency!!.confidence
+            // Not detected: how well is "steady" supported? Not at all when some decline is significant (but < 10 %)
+            // or large (but not significant).
+            smoothConfidence >= Confidence.MEDIUM || (consistency?.confidence ?: Confidence.LOW) >= Confidence.MEDIUM ||
+                smoothDelta <= -DECLINE || (consistency?.delta ?: 0.0) <= -DECLINE -> Confidence.LOW
+            else -> dataConfidence(min(firstNorm.size, lastNorm.size))
         }
-        val consistencyDelta = consistencyDelta(corners, third)
-        val declined = smoothDelta <= -0.10 || (consistencyDelta != null && consistencyDelta <= -0.10)
-        val detected = declined && confidence >= Confidence.MEDIUM
         val onset = if (detected) cusumOnset(obs, strataMedians, firstNorm) else null
         return Fatigue(
             evaluated = true,
@@ -81,26 +94,54 @@ object FatigueAnalyzer {
             confidence = confidence,
             onsetOffsetS = onset,
             smoothnessDeltaPct = round1(smoothDelta * 100),
-            consistencyDeltaPct = consistencyDelta?.let { round1(it * 100) },
+            consistencyDeltaPct = consistency?.let { round1(it.delta * 100) },
         )
     }
 
-    private fun consistencyDelta(corners: List<CornerStat>, third: Double): Double? {
-        val usable = corners.filter { !it.lowSpeed && it.entrySpeedMps.isFinite() }
+    private fun significance(p: Double, nMin: Int): Confidence = when {
+        p < 0.01 && nMin >= 20 -> Confidence.HIGH
+        p < 0.05 && nMin >= 8 -> Confidence.MEDIUM
+        else -> Confidence.LOW
+    }
+
+    private fun dataConfidence(nMin: Int): Confidence = when {
+        nMin >= 20 -> Confidence.HIGH
+        nMin >= 8 -> Confidence.MEDIUM
+        else -> Confidence.LOW
+    }
+
+    private class ConsistencyChange(val delta: Double, val confidence: Confidence)
+
+    private fun consistencyChange(corners: List<CornerStat>, third: Double): ConsistencyChange? {
+        val usable = corners.filter { !it.lowSpeed && it.entrySpeedMps.isFinite() && it.entrySpeedMps > 0 }
         var weighted = 0.0
         var weightSum = 0.0
-        for (cls in usable.map { it.cornerClass }.distinct()) {
+        val firstDev = ArrayList<Double>()
+        val lastDev = ArrayList<Double>()
+        for (cls in usable.map { it.cornerClass }.distinct().sortedBy { it.first.ordinal * 10 + it.second }) {
             val f = usable.filter { it.cornerClass == cls && it.movingOffsetS < third }.map { it.entrySpeedMps }
             val l = usable.filter { it.cornerClass == cls && it.movingOffsetS >= 2 * third }.map { it.entrySpeedMps }
-            if (f.size < 3 || l.size < 3) continue
+            if (f.size < MIN_CLASS_PER_THIRD || l.size < MIN_CLASS_PER_THIRD) continue
             val cvF = Stats.cv(f)
             val cvL = Stats.cv(l)
             if (!cvF.isFinite() || !cvL.isFinite() || cvF <= 1e-6) continue
             val w = min(f.size, l.size).toDouble()
             weighted += w * -(cvL - cvF) / cvF
             weightSum += w
+            firstDev.addAll(logDeviations(f))
+            lastDev.addAll(logDeviations(l))
         }
-        return if (weightSum > 0) weighted / weightSum else null
+        if (weightSum <= 0) return null
+        // Last-third deviations stochastically larger = first-third deviations smaller.
+        val p = Stats.mannWhitneyLessP(lastDev, firstDev)
+        return ConsistencyChange(weighted / weightSum, significance(p, min(firstDev.size, lastDev.size)))
+    }
+
+    /** |ln x − median ln x|: a scale measure that is relative (CV-like), so classes can be pooled. */
+    private fun logDeviations(x: List<Double>): List<Double> {
+        val logs = x.map { ln(it) }
+        val m = Stats.median(logs)
+        return logs.map { abs(it - m) }
     }
 
     /** Lower CUSUM on standardised normalised scores; returns the offset where the alarming run began. */
@@ -126,4 +167,6 @@ object FatigueAnalyzer {
 
     private const val K = 0.5
     private const val H = 4.0
+    private const val DECLINE = 0.10
+    private const val MIN_CLASS_PER_THIRD = 5
 }
