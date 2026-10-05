@@ -23,6 +23,8 @@ data class ErrorStats(
     val highViolations: Double,
     val highShare: Double,
     val medianSd: Double,
+    /** Fraction of samples with |error| above [tailThreshold] (set by the caller of [of]; NaN when not requested). */
+    val tailShare: Double = Double.NaN,
 ) {
     override fun toString(): String =
         "n=$count bias=${f(bias)} rms=${f(rms)} max=${f(maxAbs)} in1sd=${f(within1Sd)} in2sd=${f(within2Sd)} high=${f(highShare)} highViol=${f(highViolations)} medSd=${f(medianSd)}"
@@ -30,7 +32,7 @@ data class ErrorStats(
     private fun f(x: Double) = ((x * 10000).toLong() / 10000.0).toString()
 
     companion object {
-        fun of(errors: List<Double>, sds: List<Double>, high: List<Boolean>, highThreshold: Double): ErrorStats {
+        fun of(errors: List<Double>, sds: List<Double>, high: List<Boolean>, highThreshold: Double, tailThreshold: Double = Double.NaN): ErrorStats {
             if (errors.isEmpty()) return ErrorStats(0, Double.NaN, Double.NaN, Double.NaN, Double.NaN, Double.NaN, Double.NaN, Double.NaN, Double.NaN)
             val n = errors.size
             var in1 = 0
@@ -51,6 +53,7 @@ data class ErrorStats(
                 n, errors.average(), sqrt(errors.sumOf { it * it } / n), errors.maxOf { abs(it) },
                 in1.toDouble() / n, in2.toDouble() / n, if (hi == 0) 0.0 else hiViol.toDouble() / hi, hi.toDouble() / n,
                 sds.filter { it.isFinite() }.sorted().let { if (it.isEmpty()) Double.NaN else it[it.size / 2] },
+                if (tailThreshold.isNaN()) Double.NaN else errors.count { abs(it) > tailThreshold }.toDouble() / n,
             )
         }
     }
@@ -160,7 +163,7 @@ class SimEval(private val run: SimRun) {
     }
 
     /** Attitude-filter tilt error (rad): angle between the estimated and the true down vector in the phone frame. */
-    fun tiltError(fromS: Double = 0.0): ErrorStats {
+    fun tiltError(fromS: Double = 0.0, tailThresholdRad: Double = 6.0 * kotlin.math.PI / 180): ErrorStats {
         val trace = run.processor.pipelineForTest.trace
         val e = ArrayList<Double>(); val sd = ArrayList<Double>(); val hi = ArrayList<Boolean>()
         for (k in 0 until trace.size) {
@@ -171,7 +174,7 @@ class SimEval(private val run: SimRun) {
             sd.add(trace.tiltSd[k])
             hi.add(false)
         }
-        return ErrorStats.of(e, sd, hi, 0.0)
+        return ErrorStats.of(e, sd, hi, 0.0, tailThresholdRad)
     }
 
     fun distanceRelError(): Double {

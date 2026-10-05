@@ -1,5 +1,6 @@
 package app.ridebuddy.core.estimation
 
+import app.ridebuddy.core.math.Quaternion
 import app.ridebuddy.core.math.Vec3
 import app.ridebuddy.core.model.Confidence
 import app.ridebuddy.core.model.Placement
@@ -177,11 +178,48 @@ class PlacementDetector(declared: Placement?) {
 }
 
 /**
- * Detects a step change of the phone's placement (research §3.2): the down vector in the phone frame, measured in
- * "reference" states where the bike is upright (straight and steady, or stopped), jumps by more than 25° between
- * two reference states. Leaning in corners rotates d̂ too, so corners are never compared directly.
+ * Detects a change of the phone's placement (research §3.2) with two independent criteria:
+ *
+ *  - rotation: the phone's rotation *relative to the bike* — the gyro rate minus the bike's yaw about the vertical
+ *    and its roll about the forward axis — composed over the last 3 s exceeds 40° and stays above it for 0.5 s.
+ *    Moving the phone between pockets or onto a mount turns it by tens of degrees; pocket sway is a few degrees and a
+ *    head check returns within ≈ 0.6 s;
+ *  - orientation: the down vector in the phone frame, measured in "reference" states where the bike is upright
+ *    (straight and steady, or stopped), jumps by more than 25° between two reference states. Leaning in corners
+ *    rotates d̂ too, so corners are never compared directly. This catches changes the gyro missed (e.g. during an
+ *    IMU gap).
  */
 class PlacementChangeDetector {
+    private val window = ArrayDeque<Pair<Double, Quaternion>>()
+    private var windowS = 0.0
+    private var aboveS = 0.0
+
+    /**
+     * Feed the rotation of the phone relative to the bike over one tick: [residualRadps] = ω − ψ̇·d̂ − φ̇·x̂ (phone frame).
+     * Returns true when a placement change is detected.
+     */
+    fun onRotation(dtS: Double, residualRadps: Vec3): Boolean {
+        window.addLast(Pair(dtS, Quaternion.exp(residualRadps * dtS)))
+        windowS += dtS
+        while (windowS > ROTATION_WINDOW_S && window.size > 1) windowS -= window.removeFirst().first
+        var q = Quaternion.IDENTITY
+        for ((_, step) in window) q = q * step
+        aboveS = if (q.normalized().angle() > ROTATION_THRESHOLD_RAD) aboveS + dtS else 0.0
+        if (aboveS < ROTATION_HOLD_S) return false
+        resetRotation()
+        reference = null
+        smoothed = null
+        stableS = 0.0
+        changes++
+        return true
+    }
+
+    private fun resetRotation() {
+        window.clear()
+        windowS = 0.0
+        aboveS = 0.0
+    }
+
     private var reference: Vec3? = null
     private var smoothed: Vec3? = null
     private var stableS = 0.0
@@ -221,10 +259,14 @@ class PlacementChangeDetector {
         reference = null
         smoothed = null
         stableS = 0.0
+        resetRotation()
     }
 
     companion object {
         val THRESHOLD_RAD = 25.0 * kotlin.math.PI / 180
+        const val ROTATION_WINDOW_S = 3.0
+        val ROTATION_THRESHOLD_RAD = 40.0 * kotlin.math.PI / 180
+        const val ROTATION_HOLD_S = 0.5
         private const val STABLE_S = 0.5
         private const val SMOOTH = 0.2
         private const val FOLLOW = 0.01

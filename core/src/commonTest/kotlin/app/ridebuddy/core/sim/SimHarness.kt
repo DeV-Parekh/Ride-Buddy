@@ -23,6 +23,7 @@ object SimHarness {
         declaredPlacement: Placement? = null,
         configure: (RideConfig) -> RideConfig = { it },
         transform: ((Any) -> Any?)? = null,
+        onStart: (RideProcessor) -> Unit = {},
     ): SimRun {
         val config = configure(
             RideConfig(
@@ -33,6 +34,7 @@ object SimHarness {
             ),
         )
         val processor = RideProcessor(config)
+        onStart(processor)
         val live = ArrayList<LiveMetrics>()
         val pollNs = if (livePollHz > 0) (1e9 / livePollHz).toLong() else Long.MAX_VALUE
         var nextPoll = options.t0Ns + pollNs

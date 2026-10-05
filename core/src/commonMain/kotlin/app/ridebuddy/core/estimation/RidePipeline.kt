@@ -146,6 +146,7 @@ internal class RidePipeline(private val config: RideConfig) {
     // Stillness.
     private var gyroMagLpf = OnePole(0.5)
     private var hMagLpf = OnePole(1.0)
+    private var hSlow: Vec3? = null
     private var stillS = 0.0
     private var zeroRateOmegaSum = Vec3.ZERO
     private var zeroRateTicks = 0
@@ -435,7 +436,11 @@ internal class RidePipeline(private val config: RideConfig) {
         // 8. Stillness, ZUPT and zero-rate updates.
         val gnssRecentlyMoving = lastGnssFastNs != Long.MIN_VALUE && endNs - lastGnssFastNs < 3_000_000_000L
         if (omega != null) gyroMagLpf.update(omega.norm(), dt)
-        if (h != null) hMagLpf.update(h.norm(), dt)
+        if (h != null) {
+            hMagLpf.update(h.norm(), dt)
+            val a = (dt / H_SLOW_TAU_S).coerceAtMost(1.0)
+            hSlow = hSlow?.let { it + (h - it) * a } ?: h
+        }
         val stillNow = omega != null && gyroMagLpf.value < 0.05 && hMagLpf.value < 0.3 && !gnssRecentlyMoving
         stillS = if (stillNow) stillS + dt else 0.0
         val still = stillS >= 2.0
@@ -567,7 +572,13 @@ internal class RidePipeline(private val config: RideConfig) {
             placementDetector.onRidingTick(dt, withinVar, residual, down, straightRoad)
         }
         val upright = down != null && (steadyStraight || still)
-        if (down != null && changeDetector.onTick(dt, down, upright)) onPlacementStepChange(endNs)
+        var placementChanged = down != null && changeDetector.onTick(dt, down, upright)
+        // Rotation relative to the bike: needs the forward axis to remove the bike's own roll.
+        if (!placementChanged && omega != null && down != null && xHat != null && !yawRate.isNaN()) {
+            val residual = omega - down * yawRate - xHat * leanRate
+            placementChanged = changeDetector.onRotation(dt, residual)
+        }
+        if (placementChanged) onPlacementStepChange(endNs)
         if (placementDetector.placement != lastPlacement) {
             if (lastPlacement != Placement.UNKNOWN) placementChanges++
             lastPlacement = placementDetector.placement
@@ -777,14 +788,15 @@ internal class RidePipeline(private val config: RideConfig) {
         val gnssAccelFresh = !gnssAccel.isNaN() && lastTickEndNs - gnssAccelStampNs < 2_500_000_000L
         if (xHat == null) {
             // Bootstrap: accept only straight, steady motion where the vehicle acceleration is ≈ 0.
-            // GNSS acceleration is a 1 s difference of lagged Doppler speeds, so it reports a pull-away 1–2 s late.
-            // |f| ≈ g₀ even at 2 m/s². The current horizontal specific force must therefore also be small: a real
-            // acceleration shows in |h| at once (pocket sway at rest or cruise stays below ≈ 0.5 m/s² after the 1 s
-            // low-pass). Without a fresh GNSS acceleration only a standstill is accepted.
+            // GNSS acceleration is a 1 s difference of lagged Doppler speeds, so it reports a pull-away 1–2 s late,
+            // and |f| ≈ g₀ even at 2 m/s². A real acceleration shows at once as a *change* of the horizontal specific
+            // force h, whereas a tilt error is a constant offset of h (which is exactly what these updates must be
+            // free to correct), so h must stay close to its slow mean. Without a fresh GNSS acceleration only a
+            // standstill is accepted.
             val fix = gnss.lastFix
             val gnssSlow = fix?.speedMps?.let { it < 0.5 } == true && lastTickEndNs - fix.tNs < 1_500_000_000L
-            val calmH = !hMagLpf.value.isNaN() && hMagLpf.value < BOOTSTRAP_MAX_H &&
-                f.rejectFrom(down).norm() < BOOTSTRAP_MAX_H_BLOCK
+            val hBlock = f.rejectFrom(down)
+            val calmH = hSlow?.let { (hBlock - it).norm() < BOOTSTRAP_MAX_H_CHANGE } ?: false
             val stationary = (stillS >= 1.0 || gnssSlow) && max(0.0, speed.v) < 0.5
             val steady = calmH && !yaw.isNaN() && abs(yaw) < 0.05 && abs(f.norm() - G0) < 0.5 &&
                 (if (gnssAccelFresh) abs(gnssAccel) < 0.3 else stationary)
@@ -844,6 +856,8 @@ internal class RidePipeline(private val config: RideConfig) {
         val ll = longLpf.copyState()
         var lastYaw = lastYawForLpf
         var prevALat = prevALatRaw
+        var holdUntilNs = bodyYawUntilNs
+        var holdRunS = bodyYawRunS
         var aSum = accSum
         var aN = accN
         var gSum = gyroSum
@@ -871,9 +885,14 @@ internal class RidePipeline(private val config: RideConfig) {
                     sp.predict(dt, aImu, params.speedAccelPsd)
                     val v = max(0.0, sp.v)
                     val aLatRaw = v * yawRaw
-                    val implausible = !prevALat.isNaN() && v > 3.0 && abs(aLatRaw - prevALat) / dt > BODY_YAW_SLEW
+                    // Same body-motion hold as the committed pipeline (head checks must not reach the live lean).
+                    if (!prevALat.isNaN() && v > 3.0 && abs(aLatRaw - prevALat) / dt > BODY_YAW_SLEW) {
+                        holdUntilNs = tickEnd + BODY_YAW_HOLD_NS
+                    }
                     prevALat = aLatRaw
-                    if (!implausible) lastYaw = yawRaw
+                    val bodyYawNow = tickEnd <= holdUntilNs
+                    holdRunS = if (bodyYawNow) holdRunS + dt else 0.0
+                    if (!(bodyYawNow && holdRunS <= MAX_BODY_YAW_HOLD_S)) lastYaw = yawRaw
                     val yawRate = yl.filter(lastYaw)
                     val aLat = v * yawRate
                     val leanKin = if (v >= LeanModel.MIN_SPEED_MPS) atan(aLat / G0) else Double.NaN
@@ -888,7 +907,9 @@ internal class RidePipeline(private val config: RideConfig) {
                         leanAtt = atan2(d dot (ref cross xv), d dot ref)
                     }
                     val headSpeedSd = sqrt(sq(sp.speedSd) + sq(0.5 * lag.uncertaintyS * abs(longAccel)))
+                    val headFlags = if (bodyYawNow) out.flags or TickFlags.BODY_YAW else out.flags and TickFlags.BODY_YAW.inv()
                     out = out.copy(
+                        flags = headFlags,
                         tNs = tickEnd, speedMps = v, speedSd = headSpeedSd, yawRate = yawRate, latAccel = aLat,
                         latAccelSd = LeanModel.latAccelSd(v, yawRate, sp.speedSd, out.yawSd.takeIf { it.isFinite() } ?: 0.02),
                         leanKin = leanKin, leanKinSd = leanKinSd,
@@ -961,8 +982,8 @@ internal class RidePipeline(private val config: RideConfig) {
         const val CRASH_QUIET_RATE = 0.3 // rad/s, 0.5 s low-passed: the phone is lying still enough to read its rest attitude
         const val MAX_ACCEL_HOLD_S = 1.0
         const val HELD_ACCEL_NOISE_FACTOR = 3.0
-        const val BOOTSTRAP_MAX_H = 0.8 // m/s², 1 s low-passed |h| (pocket sway stays below ≈ 0.5)
-        const val BOOTSTRAP_MAX_H_BLOCK = 1.0 // m/s², |h| of the 0.1 s update block (reacts to a pull-away at once)
+        const val BOOTSTRAP_MAX_H_CHANGE = 0.8 // m/s², |h_block − h_slow| (pocket sway stays below ≈ 0.5)
+        const val H_SLOW_TAU_S = 4.0
         const val GAP_RATE_SD_MOUNTED = 0.05 // rad/s of unmeasured rotation during a gap (estimate)
         const val GAP_RATE_SD_BODY = 0.2 // rad/s: thigh/torso sway (research §11: ±3–5° at 0.5–2 Hz)
         const val NO_GYRO_AFTER_NS = 2_000_000_000L
@@ -1106,24 +1127,26 @@ internal class YawNoiseEstimator {
     }
 }
 
-/** Delivered IMU rate over a sliding 5 s window plus whole-ride averages. */
+/**
+ * IMU sampling-rate monitor. The current rate of each stream is 1 / median inter-sample interval over the last 5 s:
+ * a median ignores delivery gaps (reported separately as `imuGapS`) and batching jitter, so it measures the rate the
+ * sensor actually samples at. Whole-ride averages (samples / span) are reported in data quality.
+ */
 internal class RateMonitor {
     private val accelTimes = ArrayDeque<Long>()
     private val gyroTimes = ArrayDeque<Long>()
     private var firstNs = Long.MIN_VALUE
     private var lastNs = Long.MIN_VALUE
-    private var accelSeen = false
-    private var gyroSeen = false
+    private var lastEvaluationNs = Long.MIN_VALUE
+    private var low = false
 
     fun onAccel(t: Long) {
         accelTimes.addLast(t)
-        accelSeen = true
         mark(t)
     }
 
     fun onGyro(t: Long) {
         gyroTimes.addLast(t)
-        gyroSeen = true
         mark(t)
     }
 
@@ -1136,19 +1159,23 @@ internal class RateMonitor {
         val cut = t - WINDOW_NS
         while (accelTimes.isNotEmpty() && accelTimes.first() < cut) accelTimes.removeFirst()
         while (gyroTimes.isNotEmpty() && gyroTimes.first() < cut) gyroTimes.removeFirst()
-        window = minOf(t - firstNs, WINDOW_NS)
+        if (lastEvaluationNs != Long.MIN_VALUE && t - lastEvaluationNs < EVALUATE_EVERY_NS) return
+        lastEvaluationNs = t
+        low = firstNs != Long.MIN_VALUE && t - firstNs >= WINDOW_NS &&
+            (isLow(accelTimes) || isLow(gyroTimes))
     }
 
-    private var window = 0L
-
-    /** True when the delivered accel or gyro rate in the last 5 s is below 50 Hz (after the first 5 s). */
-    fun lowRate(): Boolean {
-        if (window < WINDOW_NS) return false
-        val s = window / 1e9
-        val a = accelTimes.size / s
-        val g = gyroTimes.size / s
-        return accelSeen && a < 50.0 || gyroSeen && g < 50.0
+    /** A stream with no sample in the window is a gap, not a low rate; with samples, the median interval decides. */
+    private fun isLow(times: ArrayDeque<Long>): Boolean {
+        if (times.size < 3) return false
+        val intervals = LongArray(times.size - 1) { times[it + 1] - times[it] }
+        intervals.sort()
+        val median = intervals[intervals.size / 2]
+        return median > LOW_RATE_INTERVAL_NS
     }
+
+    /** True when the accel or gyro sampling rate in the last 5 s is below 50 Hz (CONTRACTS §3.2 cap). */
+    fun lowRate(): Boolean = low
 
     fun accelRate(count: Long): Double = averageRate(count)
     fun gyroRate(count: Long): Double = averageRate(count)
@@ -1160,6 +1187,8 @@ internal class RateMonitor {
 
     companion object {
         const val WINDOW_NS = 5_000_000_000L
+        const val EVALUATE_EVERY_NS = 1_000_000_000L
+        const val LOW_RATE_INTERVAL_NS = 20_000_000L // 50 Hz
     }
 }
 
