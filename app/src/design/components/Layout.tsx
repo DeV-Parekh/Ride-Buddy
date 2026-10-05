@@ -240,7 +240,7 @@ export function EmptyState({ icon, title, body, action }: { icon: IconName; titl
 }
 
 /** Horizontal 0..1 bar with an accessible value. */
-export function Bar({ ratio, color, height = 10, label }: { ratio: number; color?: string; height?: number; label?: string }) {
+export function Bar({ ratio, color, height = 10, label }: { ratio: number; color?: string | undefined; height?: number; label?: string | undefined }) {
   const { colors } = useTheme();
   const r = Math.max(0, Math.min(1, Number.isFinite(ratio) ? ratio : 0));
   return (

@@ -15,7 +15,7 @@ val coreVersion = "0.1.0"
 val engineSrc = file("../android/src/main/java")
 val engineTestSrc = file("../android/src/test/java")
 val coreSimSrc = file("../../../../core/src/commonTest/kotlin/app/ridebuddy/core/sim")
-val androidAll = "org.robolectric:android-all-instrumented:15-robolectric-13954326-i7"
+val androidAll = "org.robolectric:android-all:15-robolectric-13954326"
 
 val purePackages = listOf(
     "app/ridebuddy/engine/logic/**",
@@ -63,6 +63,14 @@ sourceSets {
         java.setSrcDirs(emptyList<File>())
         compileClasspath += sourceSets.main.get().output + sourceSets["android"].output
     }
+    // minSdk floor check: the same Android sources against API 29 (Android 10). Errors here must all be behind
+    // `Build.VERSION.SDK_INT` guards; `gradle apiFloorReport` lists them (it does not fail the build).
+    create("api29") {
+        kotlin.setSrcDirs(listOf(engineSrc))
+        kotlin.exclude(purePackages + expoFiles)
+        java.setSrcDirs(emptyList<File>())
+        compileClasspath += sourceSets.main.get().output
+    }
     create("replay") {
         kotlin.setSrcDirs(listOf(file("src/replay/kotlin")))
         java.setSrcDirs(emptyList<File>())
@@ -84,6 +92,11 @@ dependencies {
     "androidImplementation"("app.ridebuddy:ridebuddy-core-jvm:$coreVersion")
     "androidImplementation"("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
     "androidImplementation"("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
+
+    "api29CompileOnly"("org.robolectric:android-all:10-robolectric-5803371")
+    "api29Implementation"("app.ridebuddy:ridebuddy-core-jvm:$coreVersion")
+    "api29Implementation"("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
+    "api29Implementation"("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
 
     "expoCompileOnly"(androidAll)
     "expoImplementation"("app.ridebuddy:ridebuddy-core-jvm:$coreVersion")
@@ -113,6 +126,19 @@ val typecheckAndroid by tasks.registering {
 }
 
 tasks.check { dependsOn(typecheckAndroid) }
+
+tasks.register("apiFloorReport") {
+    group = "verification"
+    description = "Compiles the Android code against API 29 and lists what is missing there (review: each must be version-guarded)."
+    doLast {
+        val result = project.providers.exec {
+            commandLine(File(gradle.gradleHomeDir, "bin/gradle").path, "-p", projectDir.path, "compileApi29Kotlin", "--console=plain", "--continue")
+            isIgnoreExitValue = true
+        }
+        val errors = result.standardOutput.asText.get().lines().filter { it.startsWith("e: ") }
+        println(errors.joinToString("\n").ifEmpty { "no API-29 compile errors" })
+    }
+}
 
 tasks.register<JavaExec>("replay") {
     group = "verification"

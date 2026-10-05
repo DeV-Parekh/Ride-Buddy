@@ -1,0 +1,62 @@
+import { Stack } from 'expo-router';
+import * as SplashScreen from 'expo-splash-screen';
+import { useEffect } from 'react';
+
+import { useSettings } from '@/data/hooks';
+import { ONBOARDING_VERSION } from '@/data/settings';
+import { palettes } from '@/design/tokens';
+
+import { EngineBridgeHost } from './EngineBridgeHost';
+
+const SETTINGS_SCREENS = ['units', 'display', 'placement', 'bikes', 'bike/[id]', 'battery', 'reliability', 'privacy', 'debug', 'flags', 'about'] as const;
+
+/**
+ * The root stack with the onboarding gate (`Stack.Protected`): until onboarding is finished only the onboarding
+ * group is reachable; afterwards it is not. Flipping the setting re-routes automatically.
+ */
+export function RootNavigator() {
+  const settings = useSettings();
+  const ready = settings.data !== undefined;
+  const onboarded = (settings.data?.onboardingCompletedVersion ?? 0) >= ONBOARDING_VERSION;
+
+  useEffect(() => {
+    if (ready) void SplashScreen.hideAsync().catch(() => undefined);
+  }, [ready]);
+
+  if (!ready) return null;
+  const c = palettes.dark;
+  return (
+    <>
+      <Stack
+        screenOptions={{
+          headerStyle: { backgroundColor: c.bg },
+          headerTintColor: c.text,
+          headerTitleStyle: { fontFamily: 'Inter', fontWeight: '600' },
+          contentStyle: { backgroundColor: c.bg },
+          headerShadowVisible: false,
+          animation: 'fade_from_bottom',
+        }}
+      >
+        <Stack.Protected guard={!onboarded}>
+          <Stack.Screen name="(onboarding)" options={{ headerShown: false }} />
+        </Stack.Protected>
+        <Stack.Protected guard={onboarded}>
+          <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
+          <Stack.Screen name="ride/start" options={{ title: 'Start ride', presentation: 'modal' }} />
+          <Stack.Screen name="ride/live" options={{ headerShown: false, gestureEnabled: false }} />
+          <Stack.Screen name="ride/recover" options={{ title: 'Unfinished ride' }} />
+          <Stack.Screen name="ride/[rideId]/index" options={{ title: 'Ride summary' }} />
+          <Stack.Screen name="ride/[rideId]/analysis" options={{ title: 'Bike Riding Analysis' }} />
+          <Stack.Screen name="ride/[rideId]/corners" options={{ title: 'Corners' }} />
+          <Stack.Screen name="ride/[rideId]/corner/[index]" options={{ title: 'Corner' }} />
+          <Stack.Screen name="ride/[rideId]/map" options={{ title: 'Route' }} />
+          <Stack.Screen name="self-test" options={{ title: 'Battery self-check' }} />
+          {SETTINGS_SCREENS.map((name) => (
+            <Stack.Screen key={name} name={`settings/${name}`} />
+          ))}
+        </Stack.Protected>
+      </Stack>
+      <EngineBridgeHost enabled={onboarded} />
+    </>
+  );
+}

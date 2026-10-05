@@ -1,0 +1,13 @@
+import { createRideEngine } from './createRideEngine';
+import type { RideEngineApi } from './RideEngine.types';
+
+export * from './RideEngine.types';
+export * from './contracts';
+export { createRideEngine, unavailableRideEngine, type CreateRideEngineOptions, type ValidationMode } from './createRideEngine';
+export { EngineError, engineErrorCode, isEngineError, toEngineError } from './errors';
+export { loadNativeModule, type NativeEvent, type NativeEventName, type NativeRideEngineModule } from './native';
+export { FakeRideEngineNative, fakeRideId, type FakeCall } from './mock/FakeRideEngineNative';
+export { sampleLiveMetrics, sampleRideResult, sampleStyleProfile } from './mock/samples';
+
+/** The app-wide engine: the native module on Android, the "unavailable" engine elsewhere (PHASE2_PLAN §1.1). */
+export const RideEngine: RideEngineApi = createRideEngine();

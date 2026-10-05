@@ -1,0 +1,283 @@
+/**
+ * The engine ⇄ JS API (PHASE2_PLAN §1.2–§1.4, normative). Payload shapes come from `./contracts` (zod schemas that
+ * mirror core). Additions made by the engine build, recorded in PHASE2_PLAN §1.2/§1.3:
+ * `RideResult.selfTest`, warning codes `low_memory` / `engine_lag` / `engine_disconnected`, `WarningEvent.rideId`
+ * nullable (engine_disconnected), and `details.cleared` on the clear edge of a condition warning.
+ */
+import type { LiveMetrics, Placement, RideResult, RidingStyleProfile } from './contracts';
+
+
+export type EngineState = 'IDLE' | 'STARTING' | 'RECORDING' | 'PAUSED' | 'STOPPING' | 'FINALIZING' | 'RECOVERING';
+
+export type RomFamily = 'HYPEROS' | 'MIUI' | 'COLOROS' | 'FUNTOUCH' | 'ONEUI' | 'OTHER';
+
+export interface SensorCapability {
+  name: string;
+  vendor: string;
+  maxRateHz: number;
+  fifoMaxEventCount: number;
+  maxRange: number;
+  resolution: number;
+}
+
+export interface Capabilities {
+  platform: 'android';
+  sdkInt: number;
+  manufacturer: string;
+  model: string;
+  osVersion: string;
+  rom: { family: RomFamily; name: string | null; version: string | null };
+  sensors: Record<'accel' | 'gyro' | 'baro' | 'gameRotation' | 'mag', SensorCapability | null>;
+  gnss: { present: boolean; hardwareModel: string | null; yearOfHardware: number | null };
+  ble: { present: boolean };
+  engineVersion: string;
+  coreVersion: string;
+}
+
+export type PermissionKind = 'location' | 'backgroundLocation' | 'notifications' | 'bluetooth';
+/** `blocked` = "don't ask again": only the app settings screen can change it. */
+export type PermissionStatus = 'granted' | 'denied' | 'blocked' | 'undetermined';
+
+export interface PermissionsState {
+  /** FINE (+COARSE requested together); 'denied' if only approximate location was granted. */
+  location: PermissionStatus;
+  backgroundLocation: PermissionStatus;
+  /** POST_NOTIFICATIONS (API 33+); below 33 reflects whether the app's notifications are enabled. */
+  notifications: PermissionStatus;
+  /** BLUETOOTH_SCAN + BLUETOOTH_CONNECT; only meaningful with obd_bike_health. */
+  bluetooth: PermissionStatus;
+  locationServicesEnabled: boolean;
+  gpsProviderEnabled: boolean;
+}
+
+export interface PowerStatus {
+  ignoringBatteryOptimizations: boolean;
+  backgroundRestricted: boolean;
+  powerSaveMode: boolean;
+  batteryPct: number | null;
+  charging: boolean;
+  rom: Capabilities['rom'];
+}
+
+export type PowerSettingsTarget =
+  | 'REQUEST_IGNORE_OPTIMIZATIONS'
+  | 'BATTERY_OPTIMIZATION_LIST'
+  | 'OEM_AUTOSTART'
+  | 'OEM_BATTERY'
+  | 'APP_DETAILS'
+  | 'LOCATION_SOURCE'
+  | 'NOTIFICATION_SETTINGS';
+
+export interface EngineFeatureFlags {
+  obd_bike_health: boolean;
+  crash_detection: boolean;
+}
+
+export type LiveRateHz = 1 | 2 | 5;
+
+export interface StartRideOptions {
+  bikeId: string | null;
+  /** RideConfig.declaredPlacement (a prior), null = automatic. */
+  declaredPlacement: Exclude<Placement, 'UNKNOWN'> | null;
+  /** Only used with MOUNTED. */
+  mountIsHandlebar: boolean;
+  /** The rider's ROLLING_30D profile (JSON) → RideConfig.baseline. */
+  baselineProfileJson: string | null;
+  /** Battery self-check run: recorded and analysed, not meant for history. */
+  selfTest: boolean;
+  featureFlags: EngineFeatureFlags;
+  /** Default 5 (CONTRACTS §4: ≤ 5 Hz). */
+  liveRateHz?: LiveRateHz | undefined;
+}
+
+export interface ActiveRide {
+  rideId: string;
+  state: Exclude<EngineState, 'IDLE'>;
+  startedAtUtcMs: number;
+  segmentCount: number;
+  serviceRestarts: number;
+  options: StartRideOptions;
+  lastLive: LiveMetrics | null;
+}
+
+/** The journal says RECORDING/PAUSED (or the analysis was interrupted) but no live service owns the ride. */
+export interface UnfinishedRide {
+  rideId: string;
+  startedAtUtcMs: number;
+  lastSampleUtcMs: number | null;
+  recordedS: number;
+  segmentCount: number;
+  totalBytes: number;
+  /** false after a reboot (CLOCK_BOOTTIME reset), a gap > 30 min, or a ride that was already stopping. */
+  canResume: boolean;
+  reason: 'PROCESS_DIED' | 'REBOOTED' | 'RESTART_NOT_ALLOWED' | 'UNKNOWN';
+}
+
+export interface RawRideInfo {
+  rideId: string;
+  startedAtUtcMs: number;
+  totalBytes: number;
+  finalized: boolean;
+  segments: { index: number; sizeBytes: number; closed: boolean; endReason: string | null }[];
+}
+
+export type EngineErrorCode =
+  | 'PERMISSION_DENIED'
+  | 'LOCATION_DISABLED'
+  | 'ALREADY_RECORDING'
+  | 'NOT_RECORDING'
+  | 'NOT_FOUND'
+  | 'FGS_START_NOT_ALLOWED'
+  | 'SENSOR_UNAVAILABLE'
+  | 'STORAGE_LOW'
+  | 'INVALID_ARGUMENT'
+  | 'FEATURE_DISABLED'
+  | 'BLUETOOTH_UNAVAILABLE'
+  | 'OBD_NOT_CONNECTED'
+  | 'OBD_TIMEOUT'
+  | 'OBD_PROTOCOL_ERROR'
+  | 'EXPORT_FAILED'
+  | 'ENGINE_UNAVAILABLE'
+  | 'UNSUPPORTED_PLATFORM'
+  | 'INTERNAL';
+
+export const ENGINE_ERROR_CODES: readonly EngineErrorCode[] = [
+  'PERMISSION_DENIED',
+  'LOCATION_DISABLED',
+  'ALREADY_RECORDING',
+  'NOT_RECORDING',
+  'NOT_FOUND',
+  'FGS_START_NOT_ALLOWED',
+  'SENSOR_UNAVAILABLE',
+  'STORAGE_LOW',
+  'INVALID_ARGUMENT',
+  'FEATURE_DISABLED',
+  'BLUETOOTH_UNAVAILABLE',
+  'OBD_NOT_CONNECTED',
+  'OBD_TIMEOUT',
+  'OBD_PROTOCOL_ERROR',
+  'EXPORT_FAILED',
+  'ENGINE_UNAVAILABLE',
+  'UNSUPPORTED_PLATFORM',
+  'INTERNAL',
+];
+
+export interface ObdStatus {
+  state: 'DISABLED' | 'IDLE' | 'SCANNING' | 'CONNECTING' | 'INITIALIZING' | 'POLLING' | 'ERROR';
+  adapter: { name: string | null; elmVersion: string | null; isStn: boolean } | null;
+  /** ELM `ATDPN` protocol number, e.g. "6" (ISO 15765-4 CAN 11/500), "5" (ISO 14230-4 KWP fast init). */
+  protocol: string | null;
+  /** ObdSignal ids (CONTRACTS §6.4). */
+  supportedSignals: number[];
+  lastError: EngineErrorCode | null;
+}
+
+export type WarningCode =
+  | 'gnss_lost'
+  | 'gnss_regained'
+  | 'imu_gap'
+  | 'low_sensor_rate'
+  | 'killed_and_recovered'
+  | 'recording_interrupted'
+  | 'low_battery'
+  | 'power_save_on'
+  | 'location_disabled'
+  | 'permission_revoked'
+  | 'low_storage'
+  | 'thermal'
+  | 'mock_location'
+  | 'write_failed'
+  // engine additions (PHASE2_PLAN §1.3):
+  | 'low_memory'
+  | 'engine_lag'
+  | 'engine_disconnected';
+
+export type WarningSeverity = 'info' | 'warn' | 'critical';
+
+export interface RideStateEvent {
+  rideId: string | null;
+  state: EngineState;
+  previous: EngineState;
+  reason: 'USER' | 'RECOVERED' | 'ERROR' | 'LOW_STORAGE' | null;
+  atUtcMs: number;
+}
+
+export interface WarningEvent {
+  code: WarningCode;
+  severity: WarningSeverity;
+  /** null only for `engine_disconnected` (the main process lost the engine and does not know the ride). */
+  rideId: string | null;
+  atUtcMs: number;
+  /** Condition warnings send a raise and, when the condition ends, the same code with `cleared: true` (severity info). */
+  details: Record<string, number | string | boolean | null>;
+}
+
+export interface RideEngineEvents {
+  onLiveMetrics: LiveMetrics;
+  onRideState: RideStateEvent;
+  onWarning: WarningEvent;
+  onRideFinished: { rideId: string };
+  onObdStatus: ObdStatus;
+}
+
+export type RideEngineEventName = keyof RideEngineEvents;
+
+export interface Subscription {
+  remove(): void;
+}
+
+export interface RideEngineApi {
+  // capabilities & environment
+  getCapabilities(): Promise<Capabilities>;
+  checkPermissions(): Promise<PermissionsState>;
+  requestPermission(kind: PermissionKind): Promise<PermissionStatus>;
+  getPowerStatus(): Promise<PowerStatus>;
+  openPowerSettings(target: PowerSettingsTarget): Promise<{ opened: boolean; intentUsed: string | null }>;
+  openAppSettings(): Promise<void>;
+
+  // recording (start/resume MUST be called while the app is visible: FGS-from-foreground rule)
+  startRide(options: StartRideOptions): Promise<{ rideId: string }>;
+  pauseRide(): Promise<void>;
+  resumeRide(): Promise<void>;
+  stopRide(): Promise<RideResult>;
+  getActiveRide(): Promise<ActiveRide | null>;
+  getEngineState(): Promise<EngineState>;
+  setLiveRate(hz: LiveRateHz): Promise<void>;
+  setFeatureFlags(flags: EngineFeatureFlags): Promise<void>;
+
+  // results outbox (exactly-once hand-over to SQLite)
+  listPendingResults(): Promise<string[]>;
+  getRideResult(rideId: string): Promise<RideResult>;
+  acknowledgeRideResult(rideId: string): Promise<void>;
+
+  // recovery
+  listUnfinishedRides(): Promise<UnfinishedRide[]>;
+  resumeUnfinishedRide(rideId: string): Promise<void>;
+  finalizeUnfinishedRide(rideId: string): Promise<RideResult>;
+  discardUnfinishedRide(rideId: string): Promise<void>;
+
+  // analysis helpers (core on the JVM)
+  reanalyzeRide(rideId: string, baselineProfileJson: string | null): Promise<RideResult>;
+  aggregateStyleProfiles(
+    entries: { endedAtUtcMs: number; profileJson: string }[],
+    nowUtcMs: number,
+  ): Promise<{ rolling30d: RidingStyleProfile | null; allTime: RidingStyleProfile | null }>;
+
+  // raw data & diagnostics
+  listRawRides(): Promise<RawRideInfo[]>;
+  exportDebugBundle(rideId: string, opts: { notes: string; includeRaw: boolean }): Promise<{ sizeBytes: number }>;
+  deleteRawRide(rideId: string): Promise<void>;
+  getStorageUsage(): Promise<{ rawBytes: number; freeBytes: number; maxRawBytes: number }>;
+  setRawRetention(maxRawBytes: number): Promise<void>;
+  getDiagnostics(): Promise<{ lines: string[] }>;
+
+  // OBD — every call rejects FEATURE_DISABLED unless obd_bike_health is on (obdGetStatus reports DISABLED instead)
+  obdScan(timeoutMs: number): Promise<{ address: string; name: string | null; rssi: number }[]>;
+  obdConnect(address: string): Promise<void>;
+  obdDisconnect(): Promise<void>;
+  obdGetStatus(): Promise<ObdStatus>;
+  obdReadDtcs(): Promise<{ stored: string[]; pending: string[] }>;
+
+  // events
+  addListener<E extends RideEngineEventName>(event: E, cb: (p: RideEngineEvents[E]) => void): Subscription;
+}

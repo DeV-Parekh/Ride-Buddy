@@ -16,7 +16,7 @@ export interface SelfTestCheck {
  * The 3-minute screen-off check (PHASE2_PLAN §2.7): passes at accel and gyro ≥ 190 Hz, IMU gaps < 0.5 s and no
  * service restarts. A GPS fix is reported but not required (the test may run indoors).
  */
-export function evaluateSelfTest(r: RideResult): { passed: boolean; checks: SelfTestCheck[] } {
+export function evaluateSelfTest(r: Pick<RideResult, 'summary'>): { passed: boolean; checks: SelfTestCheck[] } {
   const dq = r.summary.dataQuality;
   const checks: SelfTestCheck[] = [
     {

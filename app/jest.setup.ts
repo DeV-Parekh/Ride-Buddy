@@ -15,3 +15,4 @@ jest.mock('expo-haptics', () => ({
   NotificationFeedbackType: { Success: 'success', Warning: 'warning', Error: 'error' },
   AndroidHaptics: { Confirm: 'confirm', Reject: 'reject', Long_Press: 'long-press', Segment_Tick: 'segment-tick', Virtual_Key: 'virtual-key' },
 }));
+jest.mock('react-native-safe-area-context', () => require('react-native-safe-area-context/jest/mock').default);
