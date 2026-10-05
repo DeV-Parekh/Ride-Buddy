@@ -34,6 +34,8 @@ create table public.crew_members (
   user_id    uuid not null references auth.users (id) on delete cascade,
   role       text not null default 'MEMBER' check (role in ('OWNER', 'ADMIN', 'MEMBER')),
   joined_at  timestamptz not null default now(),
+  -- Join order (rosters and ownership succession). joined_at alone ties within one transaction.
+  join_seq   bigint generated always as identity,
   primary key (crew_id, user_id)
 );
 create index crew_members_user_id_idx on public.crew_members (user_id);
@@ -85,7 +87,7 @@ begin
     select cm.user_id into v_successor
       from public.crew_members cm
      where cm.crew_id = old.crew_id
-     order by (cm.role = 'ADMIN') desc, cm.joined_at, cm.user_id
+     order by (cm.role = 'ADMIN') desc, cm.join_seq
      limit 1;
     update public.crew_members cm set role = 'OWNER'
      where cm.crew_id = old.crew_id and cm.user_id = v_successor;

@@ -204,8 +204,9 @@ class RideSimulator(private val route: Route, private val o: SimOptions, seed: L
                 val steer = if (placement == SimPlacement.MOUNTED) 1.4 * kappa else 0.0
                 val qRel = rider.rotation(t, kin.chassis) * Quaternion.fromAxisAngle(Vec3.Z, steer)
                 val h = 1e-4
-                val qRelA = rider.rotation(t - h, kin.chassis) * Quaternion.fromAxisAngle(Vec3.Z, steer)
-                val qRelB = rider.rotation(t + h, kin.chassis) * Quaternion.fromAxisAngle(Vec3.Z, steer)
+                // The rider's roll coupling follows the chassis lean, so the chassis must move with t as well.
+                val qRelA = rider.rotation(t - h, kin.chassis - kin.chassisRate * h) * Quaternion.fromAxisAngle(Vec3.Z, steer)
+                val qRelB = rider.rotation(t + h, kin.chassis + kin.chassisRate * h) * Quaternion.fromAxisAngle(Vec3.Z, steer)
                 val omegaRel = (qRelA.conjugate() * qRelB).log() / (2 * h)
                 val (rRel, rRelDot, rRelDdot) = rider.translation(t)
                 val r = RiderMotion.leverArm(placement) + rRel

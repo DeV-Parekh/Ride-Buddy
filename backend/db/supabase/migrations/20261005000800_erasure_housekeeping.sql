@@ -115,6 +115,28 @@ $$;
 revoke execute on function public.complete_r2_deletes(bigint[]) from public;
 grant execute on function public.complete_r2_deletes(bigint[]) to service_role;
 
+-- DPDP gate for live location sharing (ARCHITECTURE §6): before adding a rider to a group ride,
+-- the Worker checks the 18+ self-declaration and the latest group_location_sharing consent.
+-- The Worker has no grant on consents, so a definer function answers just these two booleans.
+create function private.group_ride_eligibility(p_user_id uuid) returns jsonb
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select pg_catalog.jsonb_build_object(
+    'adultConfirmed', coalesce((select p.adult_confirmed from public.profiles p where p.id = p_user_id), false),
+    'groupLocationSharingConsent', private.has_consent(p_user_id, 'group_location_sharing'))
+$$;
+revoke execute on function private.group_ride_eligibility(uuid) from public;
+grant execute on function private.group_ride_eligibility(uuid) to service_role;
+
+create function public.group_ride_eligibility(p_user_id uuid) returns jsonb
+language sql stable security invoker set search_path = ''
+as $$ select private.group_ride_eligibility(p_user_id) $$;
+revoke execute on function public.group_ride_eligibility(uuid) from public;
+grant execute on function public.group_ride_eligibility(uuid) to service_role;
+
 -- Retention: erasure log 365 days; archived group-ride events 365 days (they can hold SOS and
 -- last-known locations). Returns what was removed.
 create function private.purge_expired() returns jsonb
@@ -177,7 +199,7 @@ grant execute on function public.db_budget() to service_role;
 do $$
 begin
   if exists (select 1 from pg_catalog.pg_available_extensions where name = 'pg_cron') then
-    create extension if not exists pg_cron;
+    create extension if not exists pg_cron with schema pg_catalog;
     perform cron.schedule('ridebuddy_purge_expired', '17 3 * * *', 'select private.purge_expired()');
   end if;
 end

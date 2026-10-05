@@ -11,11 +11,24 @@
 
 \set ON_ERROR_STOP 1
 
-create role anon nologin noinherit;
-create role authenticated nologin noinherit;
-create role service_role nologin noinherit bypassrls;
--- Supabase also has `authenticator` (the PostgREST login role) that is granted the three roles.
-create role authenticator noinherit login;
+-- Roles are cluster-wide; the harness applies this shim to more than one database.
+do $$
+begin
+  if not exists (select 1 from pg_roles where rolname = 'anon') then
+    create role anon nologin noinherit;
+  end if;
+  if not exists (select 1 from pg_roles where rolname = 'authenticated') then
+    create role authenticated nologin noinherit;
+  end if;
+  if not exists (select 1 from pg_roles where rolname = 'service_role') then
+    create role service_role nologin noinherit bypassrls;
+  end if;
+  -- Supabase also has `authenticator` (the PostgREST login role) that is granted the three roles.
+  if not exists (select 1 from pg_roles where rolname = 'authenticator') then
+    create role authenticator noinherit login;
+  end if;
+end
+$$;
 grant anon, authenticated, service_role to authenticator;
 
 create schema auth;

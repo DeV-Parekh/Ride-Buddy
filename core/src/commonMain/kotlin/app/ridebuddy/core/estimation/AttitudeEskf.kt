@@ -22,6 +22,7 @@ import kotlin.math.sqrt
 class AttitudeEskf(
     private val gyroNoiseDensity: Double = 2.5e-4, // σ_g, rad/s/√Hz (Android CDD HiFi limit 0.014 °/s/√Hz)
     private val biasRandomWalk: Double = 2e-5, // σ_bw, rad/s²/√Hz (estimate)
+    private val scaleFactorSd: Double = 0.01, // gyro scale-factor error after OS calibration (research §11: 1–2 %)
 ) {
     var q: Quaternion = Quaternion.IDENTITY
         private set
@@ -71,17 +72,23 @@ class AttitudeEskf(
         if (pendingDtS >= COVARIANCE_BATCH_S) flushCovariance()
     }
 
-    /** Apply the batched covariance propagation: F = [[R(Δθ)ᵀ, −IΔt], [0, I]], Q = diag(σ_g²Δt·I, σ_bw²Δt·I). */
+    /**
+     * Apply the batched covariance propagation: F = [[R(Δθ)ᵀ, −IΔt], [0, I]],
+     * Q = diag((σ_g²Δt + (s·|Δθ|)²)·I, σ_bw²Δt·I). The (s·|Δθ|)² term is the gyro scale-factor error s on the
+     * rotation Δθ of the batch: without it the filter grows overconfident in a phone that rotates a lot (pocket sway,
+     * roll-in) and stops listening to the accelerometer.
+     */
     fun flushCovariance() {
         if (pendingDtS <= 0) return
         val dt = pendingDtS
+        val rotation = pendingRotation.normalized().angle()
         val rT = pendingRotation.normalized().toMatrix().transpose()
         val f = Matrix.identity(6)
         f[0, 0] = rT.m00; f[0, 1] = rT.m01; f[0, 2] = rT.m02
         f[1, 0] = rT.m10; f[1, 1] = rT.m11; f[1, 2] = rT.m12
         f[2, 0] = rT.m20; f[2, 1] = rT.m21; f[2, 2] = rT.m22
         f[0, 3] = -dt; f[1, 4] = -dt; f[2, 5] = -dt
-        val qg = gyroNoiseDensity * gyroNoiseDensity * dt
+        val qg = gyroNoiseDensity * gyroNoiseDensity * dt + (scaleFactorSd * rotation) * (scaleFactorSd * rotation)
         val qb = biasRandomWalk * biasRandomWalk * dt
         p = (f * p * f.transpose() + Matrix.diagonal(qg, qg, qg, qb, qb, qb)).symmetrize()
         pendingRotation = Quaternion.IDENTITY

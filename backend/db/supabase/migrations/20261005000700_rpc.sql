@@ -36,9 +36,15 @@ as $$
 $$;
 revoke execute on function private.is_measured(jsonb, boolean) from public;
 
--- Rounds every JSON number for storage: lat/lon (and bbox) keys to 1e-6 degrees (≈ 0.11 m), every
--- other number to 1e-4 in its SI unit (0.0001 rad = 0.006°, 0.0001 m/s, 0.1 ms) - far below sensor
--- error. Unrounded doubles more than double the stored size of corner arrays (db.md pitfall 3).
+-- Rounds every JSON number for storage, by the unit suffix of its key (CONTRACTS §1.1). A
+-- MeasuredValue's `value`/`sd` take the unit of the enclosing key ("speedMps": {"value": ...}).
+--   lat/lon (and bbox) degrees  1e-6  (≈ 0.11 m)
+--   ...Rad, ...Radps            1e-4  (0.006°)
+--   ...M, ...Mps, ...Mps2/3     1e-2
+--   ...S (durations, offsets)   1e-3  (1 ms)
+--   anything else (ratios ...)  1e-4
+-- All far below sensor error. Unrounded doubles more than double the stored size of corner
+-- arrays, because TOAST compresses repeated digit patterns poorly (db.md pitfall 3).
 create function private.round_json(p jsonb, p_key text default null) returns jsonb
 language plpgsql
 immutable
@@ -46,15 +52,21 @@ set search_path = ''
 as $$
 declare
   v_out jsonb;
+  v_scale integer;
 begin
   case pg_catalog.jsonb_typeof(p)
     when 'number' then
-      if p_key in ('lat', 'lon', 'minLat', 'minLon', 'maxLat', 'maxLon') then
-        return pg_catalog.to_jsonb(pg_catalog.trim_scale(round((p #>> '{}')::numeric, 6)));
-      end if;
-      return pg_catalog.to_jsonb(pg_catalog.trim_scale(round((p #>> '{}')::numeric, 4)));
+      v_scale := case
+        when p_key in ('lat', 'lon', 'minLat', 'minLon', 'maxLat', 'maxLon') then 6
+        when p_key ~ '(Rad|Radps)$' then 4
+        when p_key ~ '(M|Mps|Mps2|Mps3)$' then 2
+        when p_key ~ 'S$' then 3
+        else 4
+      end;
+      return pg_catalog.to_jsonb(pg_catalog.trim_scale(round((p #>> '{}')::numeric, v_scale)));
     when 'object' then
-      select coalesce(pg_catalog.jsonb_object_agg(e.key, private.round_json(e.value, e.key)), '{}'::jsonb)
+      select coalesce(pg_catalog.jsonb_object_agg(e.key, private.round_json(e.value,
+               case when e.key in ('value', 'sd') then p_key else e.key end)), '{}'::jsonb)
         into v_out from pg_catalog.jsonb_each(p) e;
       return v_out;
     when 'array' then
@@ -113,7 +125,9 @@ begin
   end if;
   v_geom := extensions.st_force2d(extensions.st_setsrid(extensions.st_geomfromgeojson(p_geojson::text), 4326));
   v_geom := extensions.st_removerepeatedpoints(v_geom);
-  if extensions.st_npoints(v_geom) < 2 then
+  -- ST_RemoveRepeatedPoints keeps both endpoints of a line, so a ride that never moved is a
+  -- zero-length 2-point line: detect it by length instead.
+  if extensions.st_npoints(v_geom) < 2 or extensions.st_length(v_geom) = 0 then
     return null;
   end if;
   if extensions.st_npoints(v_geom) > 2000 then
@@ -129,7 +143,7 @@ begin
     v_geom := v_simplified;
   end if;
   v_geom := extensions.st_removerepeatedpoints(extensions.st_quantizecoordinates(v_geom, 6));
-  if extensions.st_npoints(v_geom) < 2 then
+  if extensions.st_npoints(v_geom) < 2 or extensions.st_length(v_geom) = 0 then
     return null;
   end if;
   return v_geom::extensions.geography;
@@ -170,46 +184,46 @@ begin
     return array['summary'];
   end if;
 
-  if s -> 'schemaVersion' is distinct from '1'::jsonb then f := f || 'summary.schemaVersion'; end if;
+  if s -> 'schemaVersion' is distinct from '1'::jsonb then f := array_append(f, 'summary.schemaVersion'); end if;
 
   -- rideId: canonical lowercase UUIDv7 whose embedded time is not more than a day in the future.
   if not private.is_uuid_text(s -> 'rideId') then
-    f := f || 'summary.rideId';
+    f := array_append(f, 'summary.rideId');
   else
     v_id := s ->> 'rideId';
     v_ms := ('x' || lpad(replace(left(v_id, 13), '-', ''), 16, '0'))::bit(64)::bigint;
     if substr(v_id, 15, 1) <> '7' or substr(v_id, 20, 1) not in ('8', '9', 'a', 'b')
        or v_ms > (extract(epoch from now() + interval '1 day') * 1000)::bigint then
-      f := f || 'summary.rideId';
+      f := array_append(f, 'summary.rideId');
     end if;
   end if;
 
-  if not private.is_iso_timestamp(s -> 'startedAt') then f := f || 'summary.startedAt'; end if;
-  if not private.is_iso_timestamp(s -> 'endedAt') then f := f || 'summary.endedAt'; end if;
+  if not private.is_iso_timestamp(s -> 'startedAt') then f := array_append(f, 'summary.startedAt'); end if;
+  if not private.is_iso_timestamp(s -> 'endedAt') then f := array_append(f, 'summary.endedAt'); end if;
   if private.is_iso_timestamp(s -> 'startedAt') and private.is_iso_timestamp(s -> 'endedAt') then
     if (s ->> 'endedAt')::timestamptz < (s ->> 'startedAt')::timestamptz
        or (s ->> 'endedAt')::timestamptz - (s ->> 'startedAt')::timestamptz > interval '7 days' then
-      f := f || 'summary.endedAt';
+      f := array_append(f, 'summary.endedAt');
     end if;
-    if (s ->> 'startedAt')::timestamptz > now() + interval '1 day' then f := f || 'summary.startedAt'; end if;
+    if (s ->> 'startedAt')::timestamptz > now() + interval '1 day' then f := array_append(f, 'summary.startedAt'); end if;
   end if;
 
   v_tz := s ->> 'timezone';
   if pg_catalog.jsonb_typeof(s -> 'timezone') is distinct from 'string' or char_length(v_tz) not between 1 and 64 then
-    f := f || 'summary.timezone';
+    f := array_append(f, 'summary.timezone');
   else
     begin
       perform now() at time zone v_tz;
     exception when others then
-      f := f || 'summary.timezone';
+      f := array_append(f, 'summary.timezone');
     end;
   end if;
 
   if pg_catalog.jsonb_typeof(s -> 'groupRideId') is distinct from 'null' and not private.is_uuid_text(s -> 'groupRideId') then
-    f := f || 'summary.groupRideId';
+    f := array_append(f, 'summary.groupRideId');
   end if;
   if pg_catalog.jsonb_typeof(s -> 'bikeId') is distinct from 'null' and not private.is_uuid_text(s -> 'bikeId') then
-    f := f || 'summary.bikeId';
+    f := array_append(f, 'summary.bikeId');
   end if;
 
   if pg_catalog.jsonb_typeof(s -> 'device') is distinct from 'object'
@@ -219,40 +233,40 @@ begin
      or char_length(s #>> '{device,appVersion}') not between 1 and 40
      or char_length(s #>> '{device,engineVersion}') not between 1 and 40
      or char_length(s #>> '{device,coreVersion}') not between 1 and 40 then
-    f := f || 'summary.device';
+    f := array_append(f, 'summary.device');
   end if;
 
   if coalesce(s #>> '{placement,dominant}', '') not in ('MOUNTED', 'BODY', 'BAG', 'UNKNOWN') then
-    f := f || 'summary.placement.dominant';
+    f := array_append(f, 'summary.placement.dominant');
   end if;
-  if coalesce(private.num(s #> '{durations,elapsedS}'), -1) < 0 then f := f || 'summary.durations.elapsedS'; end if;
-  if coalesce(private.num(s #> '{durations,movingTimeS}'), -1) < 0 then f := f || 'summary.durations.movingTimeS'; end if;
-  if not private.is_measured(s -> 'distanceM', true) then f := f || 'summary.distanceM'; end if;
-  if not private.is_measured(s #> '{elevation,gainM}', true) then f := f || 'summary.elevation.gainM'; end if;
-  if coalesce(s #>> '{lean,method}', '') not in ('KINEMATIC', 'ATTITUDE', 'FUSED') then f := f || 'summary.lean.method'; end if;
-  if not private.is_measured(s #> '{lean,maxLeftRad}', true) then f := f || 'summary.lean.maxLeftRad'; end if;
-  if not private.is_measured(s #> '{lean,maxRightRad}', true) then f := f || 'summary.lean.maxRightRad'; end if;
+  if coalesce(private.num(s #> '{durations,elapsedS}'), -1) < 0 then f := array_append(f, 'summary.durations.elapsedS'); end if;
+  if coalesce(private.num(s #> '{durations,movingTimeS}'), -1) < 0 then f := array_append(f, 'summary.durations.movingTimeS'); end if;
+  if not private.is_measured(s -> 'distanceM', true) then f := array_append(f, 'summary.distanceM'); end if;
+  if not private.is_measured(s #> '{elevation,gainM}', true) then f := array_append(f, 'summary.elevation.gainM'); end if;
+  if coalesce(s #>> '{lean,method}', '') not in ('KINEMATIC', 'ATTITUDE', 'FUSED') then f := array_append(f, 'summary.lean.method'); end if;
+  if not private.is_measured(s #> '{lean,maxLeftRad}', true) then f := array_append(f, 'summary.lean.maxLeftRad'); end if;
+  if not private.is_measured(s #> '{lean,maxRightRad}', true) then f := array_append(f, 'summary.lean.maxRightRad'); end if;
   if coalesce(s #>> '{dataQuality,overallConfidence}', '') not in ('high', 'medium', 'low') then
-    f := f || 'summary.dataQuality.overallConfidence';
+    f := array_append(f, 'summary.dataQuality.overallConfidence');
   end if;
   if pg_catalog.jsonb_typeof(s #> '{corners,count}') is distinct from 'number'
      or (s #>> '{corners,count}') !~ '^[0-9]{1,5}$' then
-    f := f || 'summary.corners.count';
+    f := array_append(f, 'summary.corners.count');
   end if;
 
   -- corners: Corner[] in index order, as many as summary.corners.count.
   if pg_catalog.jsonb_typeof(v_corners) is distinct from 'array' or pg_catalog.jsonb_array_length(v_corners) > 2000 then
-    f := f || 'corners';
+    f := array_append(f, 'corners');
   else
     if (s #>> '{corners,count}') ~ '^[0-9]{1,5}$'
        and pg_catalog.jsonb_array_length(v_corners) <> (s #>> '{corners,count}')::integer then
-      f := f || 'corners';
+      f := array_append(f, 'corners');
     end if;
     for v_elem in select e from pg_catalog.jsonb_array_elements(v_corners) e loop
       if pg_catalog.jsonb_typeof(v_elem) <> 'object' or coalesce(v_elem ->> 'index', '') !~ '^[0-9]{1,5}$'
          or (v_elem ->> 'index')::integer <= v_prev
          or coalesce(v_elem ->> 'direction', '') not in ('LEFT', 'RIGHT') then
-        f := f || 'corners';
+        f := array_append(f, 'corners');
         exit;
       end if;
       v_prev := (v_elem ->> 'index')::integer;
@@ -269,7 +283,7 @@ begin
      or (v_style ? 'coreVersion' and pg_catalog.jsonb_typeof(v_style -> 'coreVersion') <> 'null'
          and (pg_catalog.jsonb_typeof(v_style -> 'coreVersion') <> 'string' or char_length(v_style ->> 'coreVersion') not between 1 and 40))
      or pg_column_size(v_style) > 65536 then
-    f := f || 'style';
+    f := array_append(f, 'style');
   end if;
 
   -- routeGeoJson: null, or a LineString of [lon, lat(, alt)] with lon/lat in range.
@@ -277,13 +291,13 @@ begin
     if pg_catalog.jsonb_typeof(v_route) <> 'object' or v_route ->> 'type' is distinct from 'LineString'
        or pg_catalog.jsonb_typeof(v_route -> 'coordinates') is distinct from 'array'
        or pg_catalog.jsonb_array_length(v_route -> 'coordinates') not between 2 and 20000 then
-      f := f || 'routeGeoJson';
+      f := array_append(f, 'routeGeoJson');
     else
       for v_coord in select c from pg_catalog.jsonb_array_elements(v_route -> 'coordinates') c loop
         if pg_catalog.jsonb_typeof(v_coord) <> 'array' or pg_catalog.jsonb_array_length(v_coord) not between 2 and 3
            or coalesce(private.num(v_coord -> 0), 999) not between -180 and 180
            or coalesce(private.num(v_coord -> 1), 999) not between -90 and 90 then
-          f := f || 'routeGeoJson';
+          f := array_append(f, 'routeGeoJson');
           exit;
         end if;
       end loop;
@@ -411,16 +425,16 @@ begin
   if pg_catalog.jsonb_typeof(p_profile) is distinct from 'object' then
     perform private.raise_api_error('VALIDATION_FAILED', 400, 'profile must be an object', '{"fields": ["profile"]}');
   end if;
-  if p_profile -> 'schemaVersion' is distinct from '1'::jsonb then v_fields := v_fields || 'schemaVersion'; end if;
-  if coalesce(p_profile ->> 'scope', '') not in ('ROLLING_30D', 'ALL_TIME') then v_fields := v_fields || 'scope'; end if;
-  if p_profile ? 'rideId' and pg_catalog.jsonb_typeof(p_profile -> 'rideId') <> 'null' then v_fields := v_fields || 'rideId'; end if;
-  if not private.is_iso_timestamp(p_profile -> 'computedAt') then v_fields := v_fields || 'computedAt'; end if;
-  if pg_catalog.jsonb_typeof(p_profile -> 'traits') is distinct from 'object' then v_fields := v_fields || 'traits'; end if;
+  if p_profile -> 'schemaVersion' is distinct from '1'::jsonb then v_fields := array_append(v_fields, 'schemaVersion'); end if;
+  if coalesce(p_profile ->> 'scope', '') not in ('ROLLING_30D', 'ALL_TIME') then v_fields := array_append(v_fields, 'scope'); end if;
+  if p_profile ? 'rideId' and pg_catalog.jsonb_typeof(p_profile -> 'rideId') <> 'null' then v_fields := array_append(v_fields, 'rideId'); end if;
+  if not private.is_iso_timestamp(p_profile -> 'computedAt') then v_fields := array_append(v_fields, 'computedAt'); end if;
+  if pg_catalog.jsonb_typeof(p_profile -> 'traits') is distinct from 'object' then v_fields := array_append(v_fields, 'traits'); end if;
   if p_profile ? 'coreVersion' and pg_catalog.jsonb_typeof(p_profile -> 'coreVersion') <> 'null'
      and (pg_catalog.jsonb_typeof(p_profile -> 'coreVersion') <> 'string' or char_length(p_profile ->> 'coreVersion') not between 1 and 40) then
-    v_fields := v_fields || 'coreVersion';
+    v_fields := array_append(v_fields, 'coreVersion');
   end if;
-  if pg_column_size(p_profile) > 65536 then v_fields := v_fields || 'profile'; end if;
+  if pg_column_size(p_profile) > 65536 then v_fields := array_append(v_fields, 'profile'); end if;
   if cardinality(v_fields) > 0 then
     perform private.raise_api_error('VALIDATION_FAILED', 400, 'invalid style profile',
       pg_catalog.jsonb_build_object('fields', pg_catalog.to_jsonb(v_fields)));
@@ -999,7 +1013,7 @@ begin
     from public.crew_members m
     left join public.profiles p on p.id = m.user_id
    where m.crew_id = p_crew_id
-   order by m.joined_at, m.user_id;
+   order by m.join_seq;
 end
 $$;
 revoke execute on function private.get_crew_members(uuid) from public;

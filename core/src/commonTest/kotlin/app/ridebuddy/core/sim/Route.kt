@@ -21,7 +21,11 @@ class Phase(
     fun grade(tau: Double) = gradeStart + (gradeEnd - gradeStart) * (tau / durationS).coerceIn(0.0, 1.0)
 }
 
-/** Ground-truth corner annotation (times in seconds from the ride program start). */
+/**
+ * Ground-truth corner annotation (times in seconds from the ride program start). On the constant-radius part
+ * [holdStartS, holdEndS] the path radius is at its minimum everywhere, so any instant there is a valid apex
+ * (CONTRACTS §5.2); [apexS] is its middle.
+ */
 data class TruthCorner(
     val entryS: Double,
     val apexS: Double,
@@ -29,6 +33,8 @@ data class TruthCorner(
     val sign: Int,
     val radiusM: Double,
     val expectedPattern: BrakingPattern?,
+    val holdStartS: Double,
+    val holdEndS: Double,
 )
 
 /** Ground-truth braking/acceleration manoeuvre with its exact jerk (linear ramps: jerk = A / ramp). */
@@ -162,8 +168,13 @@ class RouteBuilder(startSpeed: Double = 0.0) {
             hold = 0.0
         }
         val start = timeS
-        corners.add(TruthCorner(start, start + ramp + hold / 2, start + 2 * ramp + hold, if (right) 1 else -1, radiusM, expected))
-        return add(2 * ramp + hold, { 0.0 }, trapezoid(kMax, ramp, hold))
+        corners.add(
+            TruthCorner(
+                start, start + ramp + hold / 2, start + 2 * ramp + hold, if (right) 1 else -1, radiusM, expected,
+                start + ramp, start + ramp + hold,
+            ),
+        )
+        return add(2 * ramp + hold, { 0.0 }, smoothTrapezoid(kMax, ramp, hold))
     }
 
     /**
@@ -182,8 +193,13 @@ class RouteBuilder(startSpeed: Double = 0.0) {
         val total = turnIn + 2 * transitionS + hold
         val start = timeS
         val brakeProfile = trapezoid(peak, rampS, bHold)
-        val curve = trapezoid(kMax, transitionS, hold)
-        corners.add(TruthCorner(start + turnIn, start + turnIn + transitionS + hold / 2, start + total, if (right) 1 else -1, radiusM, BrakingPattern.TRAIL_BRAKING))
+        val curve = smoothTrapezoid(kMax, transitionS, hold)
+        corners.add(
+            TruthCorner(
+                start + turnIn, start + turnIn + transitionS + hold / 2, start + total, if (right) 1 else -1, radiusM,
+                BrakingPattern.TRAIL_BRAKING, start + turnIn + transitionS, start + turnIn + transitionS + hold,
+            ),
+        )
         longitudinal.add(TruthLongitudinal(start, start + brakeDur, abs(peak), rampS, true))
         add(total, { tau -> if (tau < brakeDur) brakeProfile(tau) else 0.0 }, { tau -> if (tau < turnIn) 0.0 else curve(tau - turnIn) })
         speed = apexSpeed
@@ -203,19 +219,28 @@ class RouteBuilder(startSpeed: Double = 0.0) {
         val brakeDur = 2 * rampS + bHold
         val start = timeS
         val brake = trapezoid(peak, rampS, bHold)
-        corners.add(TruthCorner(start, start + transitionS + hold / 2, start + total, if (right) 1 else -1, radiusM, BrakingPattern.MID_CORNER))
+        corners.add(
+            TruthCorner(
+                start, start + transitionS + hold / 2, start + total, if (right) 1 else -1, radiusM, BrakingPattern.MID_CORNER,
+                start + transitionS, start + transitionS + hold,
+            ),
+        )
         longitudinal.add(TruthLongitudinal(start + brakeStart, start + brakeStart + brakeDur, abs(peak), rampS, true))
-        add(total, { tau -> if (tau >= brakeStart && tau < brakeStart + brakeDur) brake(tau - brakeStart) else 0.0 }, trapezoid(kMax, transitionS, hold))
+        add(total, { tau -> if (tau >= brakeStart && tau < brakeStart + brakeDur) brake(tau - brakeStart) else 0.0 }, smoothTrapezoid(kMax, transitionS, hold))
         return this
     }
 
     /** Lane change: heading excursion well below 20°, must not be counted as a corner. */
     fun laneChange(lateralM: Double = 3.5, durationS: Double = 3.0): RouteBuilder {
         val v = speed
-        // κ(τ) = k·sin(2πτ/T): heading ψ = v·k·T/(2π)·(1 − cos 2πτ/T), lateral offset ≈ v²·k·T²/(2π), so
-        // k = 2π·offset/(v²T²); the peak heading is 2·offset/(v·T) (≈ 9° at 15 m/s, 3.5 m, 3 s).
-        val kPeak = lateralM * 2 * PI / (v * v * durationS * durationS)
-        return add(durationS, { 0.0 }, { tau -> kPeak * kotlin.math.sin(2 * PI * tau / durationS) })
+        // κ(τ) = k·sin(x)·(1 − cos x)/2 with x = 2πτ/T: zero curvature *and* zero curvature rate at both ends (so the
+        // roll rate is continuous), and ∫κ = 0, so the heading returns to its initial value. The lateral offset is
+        // v²·k·T²·3/(8π), so k = 8π·offset/(3v²T²); the peak heading is ≈ 1.3·offset/(v·T) (≈ 6° at 15 m/s, 3.5 m, 3 s).
+        val kPeak = lateralM * 8 * PI / (3 * v * v * durationS * durationS)
+        return add(durationS, { 0.0 }, { tau ->
+            val x = 2 * PI * tau / durationS
+            kPeak * kotlin.math.sin(x) * (1 - kotlin.math.cos(x)) / 2
+        })
     }
 
     fun event(type: SimEventType, magnitude: Double = 0.0, offsetS: Double = 0.0): RouteBuilder {
@@ -234,6 +259,21 @@ class RouteBuilder(startSpeed: Double = 0.0) {
             val a = sign(dv) * accelMag
             val hold = abs(dv) / accelMag - rampS
             return if (hold >= 0) Pair(a, hold) else Pair(dv / rampS, 0.0)
+        }
+
+        /**
+         * Trapezoid with raised-cosine ramps: the value *and* its slope are continuous. Used for path curvature, so
+         * the lean rate is continuous and the roll acceleration finite, as on a real motorcycle.
+         */
+        fun smoothTrapezoid(peak: Double, ramp: Double, hold: Double): (Double) -> Double = { tau ->
+            fun up(s: Double) = 0.5 - 0.5 * kotlin.math.cos(PI * s)
+            when {
+                tau < 0 -> 0.0
+                tau < ramp -> peak * up(tau / ramp)
+                tau < ramp + hold -> peak
+                tau < 2 * ramp + hold -> peak * up((2 * ramp + hold - tau) / ramp)
+                else -> 0.0
+            }
         }
 
         fun trapezoid(peak: Double, ramp: Double, hold: Double): (Double) -> Double = { tau ->

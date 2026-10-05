@@ -10,13 +10,24 @@ import kotlin.math.acos
  *
  * States: IDLE → ARMED (riding ≥ 15 km/h for 5 s) → CANDIDATE (impact, tumble or free fall) → POST_EVENT (speed
  * collapsed and the event was severe) → COUNTDOWN (no riding motion for 15 s; `crashCandidate` = true) → ALERT
- * (countdown expired). The rider can cancel at any time during POST_EVENT/COUNTDOWN/ALERT.
+ * (countdown expired). The rider can cancel at any time from CANDIDATE on.
  *
- * False-positive sources and their rejection: a pothole or speed breaker keeps the bike moving (no speed
- * collapse); a hard stop has no impact/tumble trigger; a phone dropped while parked happens when not armed; a
- * pothole followed by a normal stop fails the severity test (no tumble, no orientation change, and a braking
- * deceleration below 1.2 g). Known limits: a phone falling out of a pocket while riding looks like a crash from
+ * Triggers (any of):
+ *  - IMPACT: |f| ≥ 4 g₀ for ≥ 3 samples, or the accelerometer clipping (≥ 95 % of its range);
+ *  - TUMBLE: ≥ 1.5 rad (86°) of rotation accumulated within 1.5 s at ≥ 2 rad/s (riding roll rates stay < 1 rad/s, a
+ *    head check peaks at ≈ 1.6 rad/s, a pothole pitch spike lasts ≈ 0.1 s);
+ *  - FREE_FALL: |f| ≤ 0.3 g₀ for ≥ 0.15 s (rider thrown, highside).
+ *
+ * Confirmation (within 10 s): the speed collapses (< 1.5 m/s for 4 s, having been ≥ 15 km/h within 3 s before the
+ * trigger) **and** the event was severe: a tumble, or a free fall or strong impact (≥ 6 g₀ or clipped) followed by
+ * an orientation change ≥ 45° between riding and rest, or a strong impact with a stop harder than any brake (≥ 1.2 g).
+ * The rest orientation is the mean down vector while the phone is rotationally quiet after the event.
+ *
+ * False-positive sources and their rejection: a pothole or speed breaker keeps the bike moving (no speed collapse);
+ * a hard stop has no trigger; a phone dropped while parked happens when not armed; a pothole followed by a normal
+ * stop fails the severity test. Known limits: a phone falling out of a pocket while riding looks like a crash from
  * phone data alone (the countdown alarm is cancellable), and low-speed tip-overs below 15 km/h are not detected.
+ * Phone accelerometers clip at ±8 or ±16 g, so [CrashEvent.peakAccelMps2] is a lower bound when [CrashEvent.saturated].
  */
 class CrashDetector(
     private val accelMaxRangeMps2: Double? = null,
@@ -36,6 +47,7 @@ class CrashDetector(
         val saturated: Boolean,
         val speedBeforeMps: Double,
         val orientationChangeRad: Double?,
+        val tumbled: Boolean,
     )
 
     data class Rejection(val tNs: Long, val trigger: Trigger, val reason: RejectReason)
@@ -48,7 +60,6 @@ class CrashDetector(
     var confirmedCount = 0
         private set
 
-    private var lastTickNs = Long.MIN_VALUE
     private var armSinceNs = Long.MIN_VALUE
     private var lastFastNs = Long.MIN_VALUE
     private var lastFastSpeed = 0.0
@@ -59,7 +70,9 @@ class CrashDetector(
     private var saturatedInRun = false
     private var freeFallStartNs = Long.MIN_VALUE
     private var spinStartNs = Long.MIN_VALUE
-    private var spinDownAtStart: Vec3? = null
+    private var spinLastFastNs = Long.MIN_VALUE
+    private var spinAngle = 0.0
+    private var lastGyroNs = Long.MIN_VALUE
 
     // Candidate bookkeeping.
     private var trigger: Trigger? = null
@@ -70,13 +83,14 @@ class CrashDetector(
     private var downBefore: Vec3? = null
     private var tumbleSeen = false
     private var slowSinceNs = Long.MIN_VALUE
-    private var stillSinceNs = Long.MIN_VALUE
     private var countdownStartNs = 0L
     private var collapseNs = 0L
-
-    // Rolling mean of d̂ over the last ~1 s of riding, the "before" orientation.
-    private var ridingDown: Vec3? = null
     private var restDown: Vec3? = null
+    private var restQuietS = 0.0
+    private var lastTickNs = Long.MIN_VALUE
+
+    /** Down vectors of the last few seconds of riding (tick rate), to know the orientation *before* an event. */
+    private val ridingDowns = ArrayDeque<Pair<Long, Vec3>>()
 
     val crashCandidate: Boolean get() = state == State.COUNTDOWN || state == State.ALERT
 
@@ -88,23 +102,22 @@ class CrashDetector(
     fun cancel() {
         if (state == State.POST_EVENT || state == State.COUNTDOWN || state == State.ALERT || state == State.CANDIDATE) {
             state = State.CANCELLED
+            armSinceNs = Long.MIN_VALUE
         }
     }
 
-    /** Raw accelerometer sample (specific force magnitude matters; frame does not). */
+    /** Raw accelerometer sample (only the magnitude and clipping matter; the frame does not). */
     fun onAccel(tNs: Long, f: Vec3) {
         if (state != State.ARMED && state != State.CANDIDATE) return
         val mag = f.norm()
-        val satLimit = accelMaxRangeMps2?.let { it * 0.95 }
+        val satLimit = accelMaxRangeMps2?.let { it * SATURATION_FRACTION }
         val isSaturated = satLimit != null && f.maxAbs() >= satLimit
         if (mag >= IMPACT_G * G0 || isSaturated) {
             highGRun++
             if (mag > highGPeak) highGPeak = mag
             if (isSaturated) saturatedInRun = true
-            if (state == State.CANDIDATE && mag > peak) {
-                peak = mag
-                saturated = saturated || isSaturated
-            }
+            if (state == State.CANDIDATE && mag > peak) peak = mag
+            if (state == State.CANDIDATE && isSaturated) saturated = true
             if (state == State.ARMED && (highGRun >= IMPACT_SAMPLES || isSaturated)) {
                 startCandidate(tNs, Trigger.IMPACT, highGPeak, saturatedInRun)
             }
@@ -115,43 +128,40 @@ class CrashDetector(
         }
         if (mag <= FREE_FALL_G * G0) {
             if (freeFallStartNs == Long.MIN_VALUE) freeFallStartNs = tNs
-            if (state == State.ARMED && tNs - freeFallStartNs >= FREE_FALL_NS) {
-                startCandidate(tNs, Trigger.FREE_FALL, mag, false)
-            }
+            if (state == State.ARMED && tNs - freeFallStartNs >= FREE_FALL_NS) startCandidate(tNs, Trigger.FREE_FALL, mag, false)
         } else {
             freeFallStartNs = Long.MIN_VALUE
         }
     }
 
-    /** Raw gyro sample plus the current down vector (phone frame) for the tumble trigger. */
-    fun onGyro(tNs: Long, omega: Vec3, down: Vec3?) {
+    /** Raw gyro sample (bias-corrected rad/s); accumulates fast rotation for the tumble trigger. */
+    fun onGyro(tNs: Long, omega: Vec3) {
+        val prev = lastGyroNs
+        lastGyroNs = tNs
         if (state != State.ARMED && state != State.CANDIDATE) return
-        if (omega.norm() >= TUMBLE_RATE) {
-            if (spinStartNs == Long.MIN_VALUE) {
+        val dt = if (prev == Long.MIN_VALUE) 0.0 else ((tNs - prev) / 1e9).coerceIn(0.0, 0.05)
+        val rate = omega.norm()
+        if (rate >= TUMBLE_MIN_RATE) {
+            if (spinStartNs == Long.MIN_VALUE || tNs - spinLastFastNs > SPIN_PAUSE_NS) {
                 spinStartNs = tNs
-                spinDownAtStart = down
+                spinAngle = 0.0
             }
-            val spinS = (tNs - spinStartNs) / 1e9
-            val start = spinDownAtStart
-            if (spinS >= TUMBLE_MIN_S && down != null && start != null && angle(start, down) >= TUMBLE_ROTATION_RAD) {
+            spinLastFastNs = tNs
+            spinAngle += rate * dt
+            if (spinAngle >= TUMBLE_ANGLE_RAD && tNs - spinStartNs <= TUMBLE_WINDOW_NS) {
+                tumbleSeen = tumbleSeen || state == State.CANDIDATE
                 if (state == State.ARMED) startCandidate(tNs, Trigger.TUMBLE, 0.0, false)
-                tumbleSeen = true
             }
-        } else if (spinStartNs != Long.MIN_VALUE && (tNs - spinStartNs) > 1_000_000_000L) {
-            spinStartNs = Long.MIN_VALUE
-            spinDownAtStart = null
-        } else if (omega.norm() < TUMBLE_RATE * 0.5) {
-            spinStartNs = Long.MIN_VALUE
-            spinDownAtStart = null
         }
     }
 
     /**
-     * Tick-rate input. [speedMps] = best current speed (GNSS when fresh), [gnssFresh] whether it comes from a
-     * recent fix, [still] = IMU stillness evidence, [ridingMotion] = sustained riding-like motion, [down] = d̂,
-     * [mock] = mock location (detection disabled).
+     * Tick-rate input. [speedMps] = best current speed (GNSS Doppler when fresh), [still] = IMU stillness evidence,
+     * [quiet] = the phone is not rotating (lying somewhere), [ridingMotion] = sustained riding-like motion,
+     * [down] = d̂ in the phone frame, [mock] = mock location (detection disabled).
      */
-    fun onTick(tNs: Long, speedMps: Double, still: Boolean, ridingMotion: Boolean, down: Vec3?, mock: Boolean) {
+    fun onTick(tNs: Long, speedMps: Double, still: Boolean, quiet: Boolean, ridingMotion: Boolean, down: Vec3?, mock: Boolean) {
+        val dt = if (lastTickNs == Long.MIN_VALUE) 0.0 else (tNs - lastTickNs) / 1e9
         lastTickNs = tNs
         if (mock) {
             if (state == State.CANDIDATE || state == State.POST_EVENT) reject(tNs, RejectReason.MOCK_LOCATION)
@@ -173,15 +183,16 @@ class CrashDetector(
                 }
             }
             State.ARMED -> {
-                if (down != null && speedMps >= ARM_SPEED) {
-                    ridingDown = ridingDown?.let { (it * 0.95 + down * 0.05).normalized() } ?: down
+                if (down != null) {
+                    ridingDowns.addLast(Pair(tNs, down))
+                    while (ridingDowns.isNotEmpty() && tNs - ridingDowns.first().first > RIDING_DOWN_KEEP_NS) ridingDowns.removeFirst()
                 }
                 if (tNs - lastFastNs > DISARM_AFTER_NS) {
                     state = State.IDLE
                     armSinceNs = Long.MIN_VALUE
                 }
             }
-            State.CANDIDATE -> evaluateCandidate(tNs, speedMps, still, down)
+            State.CANDIDATE -> evaluateCandidate(tNs, dt, speedMps, still || quiet, down)
             State.POST_EVENT -> {
                 if (ridingMotion || speedMps > RESUME_SPEED) {
                     reject(tNs, RejectReason.RIDING_RESUMED)
@@ -193,9 +204,7 @@ class CrashDetector(
                     confirmedCount++
                 }
             }
-            State.COUNTDOWN -> {
-                if (tNs - countdownStartNs >= (countdownS * 1e9).toLong()) state = State.ALERT
-            }
+            State.COUNTDOWN -> if (tNs - countdownStartNs >= (countdownS * 1e9).toLong()) state = State.ALERT
             State.ALERT -> Unit
         }
     }
@@ -209,44 +218,51 @@ class CrashDetector(
         peak = peakMag
         saturated = sat
         speedBefore = lastFastSpeed
-        downBefore = ridingDown
+        // Orientation while still riding normally: the newest down vector at least 1 s before the trigger.
+        downBefore = ridingDowns.lastOrNull { tNs - it.first >= PRE_EVENT_NS }?.second ?: ridingDowns.firstOrNull()?.second
         tumbleSeen = t == Trigger.TUMBLE
         slowSinceNs = Long.MIN_VALUE
-        stillSinceNs = Long.MIN_VALUE
         restDown = null
+        restQuietS = 0.0
     }
 
-    private fun evaluateCandidate(tNs: Long, speedMps: Double, still: Boolean, down: Vec3?) {
+    private fun evaluateCandidate(tNs: Long, dt: Double, speedMps: Double, quiet: Boolean, down: Vec3?) {
         if (speedMps < COLLAPSE_SPEED) {
             if (slowSinceNs == Long.MIN_VALUE) slowSinceNs = tNs
         } else {
             slowSinceNs = Long.MIN_VALUE
         }
-        if (still && down != null) restDown = restDown?.let { (it * 0.9 + down * 0.1).normalized() } ?: down
+        if (quiet && down != null && tNs - triggerNs >= SETTLE_NS) {
+            restDown = restDown?.let { (it * (1 - REST_SMOOTHING) + down * REST_SMOOTHING).normalized() } ?: down
+            restQuietS += dt
+        }
         val collapsed = slowSinceNs != Long.MIN_VALUE && tNs - slowSinceNs >= COLLAPSE_SUSTAIN_NS
-        if (collapsed) {
+        val windowEnding = tNs - triggerNs >= CONFIRM_WINDOW_NS
+        if (collapsed && (restQuietS >= REST_MIN_S || tumbleSeen || windowEnding)) {
             val orientationChange = orientationChange()
             val timeToStopS = ((slowSinceNs - triggerNs) / 1e9).coerceAtLeast(0.05)
-            val impactDecelG = speedBefore / timeToStopS / G0
+            val stopDecelG = speedBefore / timeToStopS / G0
             val strongImpact = peak >= SEVERE_G * G0 || saturated
-            val severe = tumbleSeen || trigger == Trigger.FREE_FALL && (orientationChange ?: 0.0) >= ORIENTATION_CHANGE_RAD ||
-                strongImpact && ((orientationChange ?: 0.0) >= ORIENTATION_CHANGE_RAD || impactDecelG >= COLLISION_DECEL_G)
+            val turnedOver = (orientationChange ?: 0.0) >= ORIENTATION_CHANGE_RAD
+            val severe = tumbleSeen ||
+                trigger == Trigger.FREE_FALL && turnedOver ||
+                strongImpact && (turnedOver || stopDecelG >= COLLISION_DECEL_G)
             if (!severe) {
                 reject(tNs, RejectReason.NOT_SEVERE)
                 return
             }
             state = State.POST_EVENT
             collapseNs = tNs
-            event = CrashEvent(triggerNs, trigger!!, peak, saturated, speedBefore, orientationChange)
+            event = CrashEvent(triggerNs, trigger!!, peak, saturated, speedBefore, orientationChange, tumbleSeen)
             return
         }
-        if (tNs - triggerNs > CONFIRM_WINDOW_NS) reject(tNs, RejectReason.NO_SPEED_COLLAPSE)
+        if (windowEnding) reject(tNs, RejectReason.NO_SPEED_COLLAPSE)
     }
 
     private fun orientationChange(): Double? {
         val before = downBefore ?: return null
         val after = restDown ?: return null
-        return angle(before, after)
+        return acos((before.normalized() dot after.normalized()).coerceIn(-1.0, 1.0))
     }
 
     private fun reject(tNs: Long, reason: RejectReason) {
@@ -256,28 +272,34 @@ class CrashDetector(
         highGRun = 0
         freeFallStartNs = Long.MIN_VALUE
         spinStartNs = Long.MIN_VALUE
+        spinAngle = 0.0
     }
-
-    private fun angle(a: Vec3, b: Vec3) = acos((a.normalized() dot b.normalized()).coerceIn(-1.0, 1.0))
 
     companion object {
         const val ARM_SPEED = 4.2 // m/s (15 km/h)
         const val ARM_SUSTAIN_NS = 5_000_000_000L
         const val DISARM_AFTER_NS = 10_000_000_000L
         const val BEFORE_WINDOW_NS = 3_000_000_000L
+        const val PRE_EVENT_NS = 1_000_000_000L
+        const val RIDING_DOWN_KEEP_NS = 3_000_000_000L
         const val IMPACT_G = 4.0
         const val IMPACT_SAMPLES = 3
+        const val SATURATION_FRACTION = 0.95
         const val SEVERE_G = 6.0
         const val FREE_FALL_G = 0.3
         const val FREE_FALL_NS = 150_000_000L
-        const val TUMBLE_RATE = 4.0 // rad/s
-        const val TUMBLE_MIN_S = 0.3
-        val TUMBLE_ROTATION_RAD = 60.0 * kotlin.math.PI / 180
+        const val TUMBLE_MIN_RATE = 2.0 // rad/s
+        const val TUMBLE_ANGLE_RAD = 1.5 // rad (86°)
+        const val TUMBLE_WINDOW_NS = 1_500_000_000L
+        const val SPIN_PAUSE_NS = 200_000_000L
         val ORIENTATION_CHANGE_RAD = 45.0 * kotlin.math.PI / 180
         const val COLLISION_DECEL_G = 1.2
         const val COLLAPSE_SPEED = 1.5 // m/s
         const val COLLAPSE_SUSTAIN_NS = 4_000_000_000L
         const val CONFIRM_WINDOW_NS = 10_000_000_000L
+        const val SETTLE_NS = 1_000_000_000L
+        const val REST_MIN_S = 0.5
+        const val REST_SMOOTHING = 0.2
         const val NO_RIDING_NS = 15_000_000_000L
         const val RESUME_SPEED = 2.0
     }

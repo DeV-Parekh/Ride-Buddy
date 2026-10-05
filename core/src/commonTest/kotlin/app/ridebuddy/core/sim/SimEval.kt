@@ -22,15 +22,16 @@ data class ErrorStats(
      */
     val highViolations: Double,
     val highShare: Double,
+    val medianSd: Double,
 ) {
     override fun toString(): String =
-        "n=$count bias=${f(bias)} rms=${f(rms)} max=${f(maxAbs)} in1sd=${f(within1Sd)} in2sd=${f(within2Sd)} high=${f(highShare)} highViol=${f(highViolations)}"
+        "n=$count bias=${f(bias)} rms=${f(rms)} max=${f(maxAbs)} in1sd=${f(within1Sd)} in2sd=${f(within2Sd)} high=${f(highShare)} highViol=${f(highViolations)} medSd=${f(medianSd)}"
 
     private fun f(x: Double) = ((x * 10000).toLong() / 10000.0).toString()
 
     companion object {
         fun of(errors: List<Double>, sds: List<Double>, high: List<Boolean>, highThreshold: Double): ErrorStats {
-            if (errors.isEmpty()) return ErrorStats(0, Double.NaN, Double.NaN, Double.NaN, Double.NaN, Double.NaN, Double.NaN, Double.NaN)
+            if (errors.isEmpty()) return ErrorStats(0, Double.NaN, Double.NaN, Double.NaN, Double.NaN, Double.NaN, Double.NaN, Double.NaN, Double.NaN)
             val n = errors.size
             var in1 = 0
             var in2 = 0
@@ -49,6 +50,7 @@ data class ErrorStats(
             return ErrorStats(
                 n, errors.average(), sqrt(errors.sumOf { it * it } / n), errors.maxOf { abs(it) },
                 in1.toDouble() / n, in2.toDouble() / n, if (hi == 0) 0.0 else hiViol.toDouble() / hi, hi.toDouble() / n,
+                sds.filter { it.isFinite() }.sorted().let { if (it.isEmpty()) Double.NaN else it[it.size / 2] },
             )
         }
     }
@@ -59,6 +61,12 @@ data class CornerMatch(val truth: TruthCorner, val detected: Corner) {
     val entryErrS get() = detected.entry.offsetS - truth.entryS
     val apexErrS get() = detected.apex.offsetS - truth.apexS
     val exitErrS get() = detected.exit.offsetS - truth.exitS
+
+    /** Detected apex lies on the constant-radius section (± [slackS]), where every point has the minimum radius. */
+    fun apexOnArc(slackS: Double = 0.5) = detected.apex.offsetS in (truth.holdStartS - slackS)..(truth.holdEndS + slackS)
+
+    /** Braking pattern matches the program (S-bend second halves have no defined expectation). */
+    val patternOk get() = truth.expectedPattern == null || truth.expectedPattern == detected.braking.pattern
 }
 
 data class CornerEval(val matches: List<CornerMatch>, val missed: List<TruthCorner>, val extra: List<Corner>)
@@ -149,6 +157,21 @@ class SimEval(private val run: SimRun) {
             hi.add(false)
         }
         return ErrorStats.of(e, sd, hi, 0.3)
+    }
+
+    /** Attitude-filter tilt error (rad): angle between the estimated and the true down vector in the phone frame. */
+    fun tiltError(fromS: Double = 0.0): ErrorStats {
+        val trace = run.processor.pipelineForTest.trace
+        val e = ArrayList<Double>(); val sd = ArrayList<Double>(); val hi = ArrayList<Boolean>()
+        for (k in 0 until trace.size) {
+            val ts = truth.sAt(trace.tNs[k])
+            if (ts < fromS || ts > truth.tS.last() || trace.downX[k].isNaN() || trace.tiltSd[k].isNaN()) continue
+            val d = app.ridebuddy.core.math.Vec3(trace.downX[k], trace.downY[k], trace.downZ[k])
+            e.add(kotlin.math.acos((d dot truth.downPhone[truth.indexAt(ts)]).coerceIn(-1.0, 1.0)))
+            sd.add(trace.tiltSd[k])
+            hi.add(false)
+        }
+        return ErrorStats.of(e, sd, hi, 0.0)
     }
 
     fun distanceRelError(): Double {

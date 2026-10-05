@@ -14,8 +14,11 @@
 alter default privileges for role postgres in schema public revoke all on tables from anon, authenticated, service_role;
 alter default privileges for role postgres in schema public revoke all on sequences from anon, authenticated, service_role;
 alter default privileges for role postgres in schema public revoke execute on functions from anon, authenticated, service_role;
--- Postgres itself grants EXECUTE on every new function to PUBLIC; remove that default too.
-alter default privileges for role postgres revoke execute on functions from public;
+-- Postgres itself also grants EXECUTE on every new function to PUBLIC. That built-in default
+-- can only be removed globally (not per schema), which would also strip PUBLIC EXECUTE from
+-- extensions created later (PostGIS, pgTAP) and break them for the API roles. So instead every
+-- function below and in later migrations carries an explicit `revoke execute ... from public`,
+-- and tests/database/010_schema_guards.test.sql fails if one is missing.
 
 -- ---------------------------------------------------------------------------------------------
 -- Extensions (never in `public`: spatial_ref_sys would be exposed through the API).

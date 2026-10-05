@@ -10,7 +10,6 @@ class SimSurvey {
     @Test
     fun survey() {
         val which = System.getenv("RB_SURVEY") ?: return
-        app.ridebuddy.core.estimation.RidePipeline.DEBUG = System.getenv("RB_DEBUG") != null
         val seeds = (System.getenv("RB_SEEDS") ?: "3").toInt()
         val placements = (System.getenv("RB_PLACEMENTS") ?: "MOUNTED,THIGH,JACKET,BAG").split(",").map { SimPlacement.valueOf(it) }
         for (scenario in which.split(",")) for (p in placements) for (seed in 1..seeds.toLong()) {
@@ -24,19 +23,29 @@ class SimSurvey {
             val ms = (System.nanoTime() - t0) / 1_000_000
             val ev = SimEval(run)
             val s = run.result.summary
-            println("== $scenario $p seed=$seed (${ms} ms, ride ${route.durationS.toInt()} s) placement=${s.placement.dominant} lean=${s.lean.method}")
+            if (System.getenv("RB_BRIEF") != null) {
+                val c = ev.corners()
+                println("== $scenario $p seed=$seed ${s.placement.dominant} lean=${ev.steadyLeanOffline(fromS = 60.0)}")
+                println("   speedOff=${ev.speedOffline()}")
+                println("   speedLive=${ev.speedLive()}")
+                println("   dist=${ev.distanceRelError()} corners ${c.matches.size}/${c.missed.size}/${c.extra.size} apexOnArc=${c.matches.count { it.apexOnArc() }} pat=${c.matches.count { it.patternOk }} bad=${c.matches.filter { !it.patternOk }.map { "${it.truth.expectedPattern}->${it.detected.braking.pattern}" }} entryRms=${SimEval.rms(c.matches.map { it.entryErrS })} exitRms=${SimEval.rms(c.matches.map { it.exitErrS })}")
+                continue
+            }
+            println("== $scenario $p seed=$seed (${ms} ms, ride ${route.durationS.toInt()} s) placement=${s.placement} lean=${s.lean.method} notes=${s.dataQuality.notes}")
             println("  leanOff  ${ev.steadyLeanOffline(fromS = 60.0)}")
             println("  leanLive ${ev.steadyLeanLive(fromS = 60.0)}")
             println("  speedOff ${ev.speedOffline()}")
             println("  speedLiv ${ev.speedLive()}")
             println("  longAcc  ${ev.longAccelOffline()}")
+            println("  tilt     ${ev.tiltError(fromS = 20.0)}")
             println("  dist rel err ${ev.distanceRelError()}  lag est=${run.result.extras.gnssSpeedLagS} true=${run.truth.params.gnssLagS}")
             val c = ev.corners()
-            val pat = c.matches.count { it.truth.expectedPattern == null || it.truth.expectedPattern == it.detected.braking.pattern }
+            val pat = c.matches.count { it.patternOk }
             println(
                 "  corners matched=${c.matches.size} missed=${c.missed.size} extra=${c.extra.size} " +
                     "entryRms=${SimEval.rms(c.matches.map { it.entryErrS })} apexRms=${SimEval.rms(c.matches.map { it.apexErrS })} " +
-                    "exitRms=${SimEval.rms(c.matches.map { it.exitErrS })} patternOk=$pat/${c.matches.size}",
+                    "exitRms=${SimEval.rms(c.matches.map { it.exitErrS })} apexOnArc=${c.matches.count { it.apexOnArc() }} patternOk=$pat/${c.matches.size} " +
+                    "bad=${c.matches.filter { !it.patternOk }.map { "${it.truth.expectedPattern}->${it.detected.braking.pattern}" }}",
             )
             if (System.getenv("RB_LEANERR") != null) {
                 val tr = run.truth

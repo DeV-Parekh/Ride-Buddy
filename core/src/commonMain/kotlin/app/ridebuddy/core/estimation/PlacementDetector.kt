@@ -9,11 +9,15 @@ import kotlin.math.sqrt
 /**
  * Classifies where the phone is (research §3.2) from 10 s windows of riding (v ≥ 5 m/s):
  *
- *  - F1, high-frequency vibration share: within-tick accel variance (content above ~10 Hz: engine and road
- *    vibration) over total dynamic variance. A rigid mount passes engine vibration; soft tissue damps it.
+ *  - F1, high-frequency vibration level: RMS of the accelerometer content inside each 50 ms tick (above ~10 Hz:
+ *    engine orders and road texture). A rigid mount passes engine vibration (2–10 m/s² RMS on a handlebar); soft
+ *    tissue and a bag damp it (≈ 0.1–1 m/s²). The absolute level is used, not a share of the total: on a steady
+ *    straight the low-frequency content is tiny, so any share is dominated by noise.
  *  - F2, residual rotation on straights: RMS of the horizontal angular rate when the bike neither yaws nor rolls.
- *    A mount barely rotates; a thigh or torso sways; a backpack swings like a pendulum.
- *  - F4, orientation stationarity on straights: angular spread of the down vector in the phone frame.
+ *    A mount barely rotates (< 0.1 rad/s); a thigh or torso sways (≈ 0.15–0.5 rad/s); a backpack swings like a
+ *    pendulum (≥ 0.6 rad/s).
+ *  - F4, orientation stationarity on straights: angular spread of the down vector in the phone frame
+ *    (mount < 1.5°, body 2–6°, bag larger).
  *
  * The thresholds are provisional engineering estimates and must be calibrated on recorded rides. A decision
  * needs 60 s of moving evidence before leaving UNKNOWN and 30 s of consistent contrary evidence to change.
@@ -30,8 +34,6 @@ class PlacementDetector(declared: Placement?) {
     // Current window accumulators.
     private var windowS = 0.0
     private var hfVarSum = 0.0
-    private var lfSum = Vec3.ZERO
-    private var lfSqSum = 0.0
     private var dynTicks = 0
     private var straightRotSq = 0.0
     private var straightDownSum = Vec3.ZERO
@@ -42,7 +44,7 @@ class PlacementDetector(declared: Placement?) {
     var lastFeatures: Features? = null
         private set
 
-    data class Features(val hfShare: Double, val residualRotationRadps: Double?, val downSpreadRad: Double?)
+    data class Features(val hfRmsMps2: Double, val residualRotationRadps: Double?, val downSpreadRad: Double?)
 
     val confidence: Confidence
         get() {
@@ -59,21 +61,18 @@ class PlacementDetector(declared: Placement?) {
 
     /**
      * Feed one tick while riding at ≥ 5 m/s. [withinTickAccelVar] = summed per-axis variance of the raw accel samples
-     * inside the tick; [meanAccel] the tick-mean specific force; [omegaHorizontal] the bias-corrected angular rate
-     * minus its vertical component; [straight] true when |ψ̇| and lean rate are small.
+     * inside the tick; [omegaHorizontal] the bias-corrected angular rate minus its vertical component and the
+     * kinematic roll rate; [straight] true on a straight road (slow yaw rate small).
      */
     fun onRidingTick(
         dtS: Double,
         withinTickAccelVar: Double,
-        meanAccel: Vec3,
         omegaHorizontal: Vec3,
         down: Vec3,
         straight: Boolean,
     ) {
         windowS += dtS
         hfVarSum += withinTickAccelVar
-        lfSum += meanAccel
-        lfSqSum += meanAccel.normSq()
         dynTicks++
         if (straight) {
             straightRotSq += omegaHorizontal.normSq()
@@ -95,11 +94,7 @@ class PlacementDetector(declared: Placement?) {
     }
 
     private fun closeWindow() {
-        val n = dynTicks.toDouble()
-        val hf = hfVarSum / n
-        val meanF = lfSum / n
-        val lf = (lfSqSum / n - meanF.normSq()).coerceAtLeast(0.0)
-        val hfShare = if (hf + lf > 0) hf / (hf + lf) else 0.0
+        val hfRms = sqrt(hfVarSum / dynTicks)
         var rot: Double? = null
         var spread: Double? = null
         if (straightTicks >= MIN_STRAIGHT_TICKS) {
@@ -107,25 +102,24 @@ class PlacementDetector(declared: Placement?) {
             val meanDown = straightDownSum.normalized()
             spread = sqrt(straightDowns.sumOf { val a = acos((it dot meanDown).coerceIn(-1.0, 1.0)); a * a } / straightDowns.size)
         }
-        lastFeatures = Features(hfShare, rot, spread)
-        classify(hfShare, rot, spread)?.let { addEvidence(it, windowS) }
+        lastFeatures = Features(hfRms, rot, spread)
+        classify(hfRms, rot, spread)?.let { addEvidence(it, windowS) }
         resetWindow()
     }
 
-    private fun classify(hfShare: Double, rot: Double?, spread: Double?): Placement? {
-        if (rot == null || spread == null) {
-            return when {
-                hfShare >= 0.8 -> Placement.MOUNTED
-                hfShare <= 0.3 -> Placement.BODY
-                else -> null
-            }
-        }
-        if (rot >= BAG_ROTATION && hfShare < 0.4) return Placement.BAG
+    private fun classify(hfRms: Double, rot: Double?, spread: Double?): Placement? {
+        if (rot == null || spread == null) return if (hfRms >= STRONG_VIBRATION_RMS) Placement.MOUNTED else null
+        // Strong engine vibration is the most specific mount signature, so it counts twice; lane changes and lean
+        // adjustments on a "straight" can inflate the rotation and spread of a mounted phone.
         var mountedVotes = 0
-        if (hfShare >= 0.6) mountedVotes++
+        if (hfRms >= STRONG_VIBRATION_RMS) mountedVotes += 2 else if (hfRms >= MOUNTED_MIN_VIBRATION_RMS) mountedVotes++
         if (rot <= MOUNTED_MAX_ROTATION) mountedVotes++
         if (spread <= MOUNTED_MAX_SPREAD) mountedVotes++
-        return if (mountedVotes >= 2) Placement.MOUNTED else Placement.BODY
+        return when {
+            mountedVotes >= 2 -> Placement.MOUNTED
+            rot >= BAG_ROTATION || spread >= BAG_SPREAD && rot >= BAG_MIN_ROTATION_WITH_SPREAD -> Placement.BAG
+            else -> Placement.BODY
+        }
     }
 
     private fun addEvidence(cls: Placement, seconds: Double) {
@@ -159,8 +153,6 @@ class PlacementDetector(declared: Placement?) {
     private fun resetWindow() {
         windowS = 0.0
         hfVarSum = 0.0
-        lfSum = Vec3.ZERO
-        lfSqSum = 0.0
         dynTicks = 0
         straightRotSq = 0.0
         straightDownSum = Vec3.ZERO
@@ -172,9 +164,13 @@ class PlacementDetector(declared: Placement?) {
         const val WINDOW_S = 10.0
         const val LEAVE_UNKNOWN_S = 60.0
         const val CHANGE_AFTER_S = 30.0
-        const val MOUNTED_MAX_ROTATION = 0.06 // rad/s (estimate)
-        val MOUNTED_MAX_SPREAD = 1.0 * kotlin.math.PI / 180 // rad (estimate)
-        const val BAG_ROTATION = 0.25 // rad/s (estimate)
+        const val STRONG_VIBRATION_RMS = 1.2 // m/s² (estimate)
+        const val MOUNTED_MIN_VIBRATION_RMS = 0.9 // m/s² (estimate)
+        const val MOUNTED_MAX_ROTATION = 0.1 // rad/s (estimate)
+        val MOUNTED_MAX_SPREAD = 1.5 * kotlin.math.PI / 180 // rad (estimate)
+        const val BAG_ROTATION = 0.6 // rad/s (estimate)
+        val BAG_SPREAD = 10.0 * kotlin.math.PI / 180 // rad (estimate)
+        const val BAG_MIN_ROTATION_WITH_SPREAD = 0.4 // rad/s (estimate)
         private const val MIN_STRAIGHT_TICKS = 40
         private const val MAX_DOWN_SAMPLES = 400
     }

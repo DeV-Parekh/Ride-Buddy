@@ -7,6 +7,7 @@ import app.ridebuddy.core.RideExtras
 import app.ridebuddy.core.RideResult
 import app.ridebuddy.core.estimation.FixRecord
 import app.ridebuddy.core.estimation.LeanModel
+import app.ridebuddy.core.estimation.PlacementParams
 import app.ridebuddy.core.estimation.RidePipeline
 import app.ridebuddy.core.math.G0
 import app.ridebuddy.core.math.IsoTime
@@ -287,7 +288,10 @@ internal class RideAnalyzer(
             val imu = sm.imuMode[i]
             val axisSd = if (rigidMount) p.axis.angleSdRad else tr.axisSd[i].takeIf { it.isFinite() } ?: 0.0
             longSd[i] = if (imu) {
-                sqrt(sq(sm.secondSd[i]) + sq(axisSd * (aLat[i].takeIf { it.isFinite() } ?: 0.0)) + sq(0.1))
+                sqrt(
+                    sq(sm.secondSd[i]) + sq(axisSd * (aLat[i].takeIf { it.isFinite() } ?: 0.0)) +
+                        sq(PlacementParams.of(tr.placementAt(i)).longAccelNoise),
+                )
             } else {
                 sm.secondSd[i]
             }

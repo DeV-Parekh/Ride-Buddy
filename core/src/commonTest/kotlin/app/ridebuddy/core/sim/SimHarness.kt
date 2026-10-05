@@ -80,40 +80,50 @@ object Scenarios {
     }
 
     /**
-     * Twisty road: a deterministic mix of corners (radius 15–250 m, 30–180°), straights, braking before turn-in,
+     * Twisty road: a deterministic mix of corners (radius 18–140 m, 35–150°), straights, braking before turn-in,
      * trail braking, mid-corner braking, S-bends and lane changes.
+     *
+     * [mirror] flips every turn direction (same speeds, radii and timing). From corner index [degradeFrom] on, the
+     * rider gets abrupt (shorter brake/throttle ramps and roll-in transitions) and inconsistent (entry speeds vary
+     * ±15 %): the signature the fatigue analysis looks for. The random draws do not depend on these options, so the
+     * routes are otherwise identical.
      */
-    fun twisty(seed: Long, corners: Int): Route {
+    fun twisty(seed: Long, corners: Int, mirror: Boolean = false, degradeFrom: Int = Int.MAX_VALUE): Route {
         val r = app.ridebuddy.core.math.DeterministicRandom(seed xor 0x5eed)
         val b = RouteBuilder().pullAway(14.0)
         repeat(corners) { i ->
             val radius = listOf(18.0, 25.0, 40.0, 60.0, 90.0, 140.0)[r.nextInt(6)]
             val maxLat = r.uniform(2.5, 5.0)
-            val target = kotlin.math.sqrt(maxLat * radius).coerceIn(6.0, 24.0)
+            val jitter = r.uniform(0.85, 1.15)
+            val rough = i >= degradeFrom
+            val target = (kotlin.math.sqrt(maxLat * radius) * if (rough) jitter else 1.0).coerceIn(6.0, 24.0)
             val angle = r.uniform(35.0, 150.0)
-            val right = r.nextDouble() < 0.5
+            val right = (r.nextDouble() < 0.5) != mirror
+            val ramp = if (rough) 0.2 else 0.6
+            val brakeRamp = if (rough) 0.15 else 0.5
+            val tr = if (rough) 0.5 else 1.0
             when (i % 5) {
                 0 -> {
-                    b.speedTo(target + r.uniform(2.0, 5.0), 1.5, 0.6).straight(r.uniform(3.0, 6.0))
-                    b.speedTo(target, r.uniform(2.0, 4.0), 0.5).straight(r.uniform(1.0, 2.5))
-                    b.corner(radius, angle, right, r.uniform(0.8, 1.5), app.ridebuddy.core.model.BrakingPattern.BEFORE_TURN_IN)
+                    b.speedTo(target + r.uniform(2.0, 5.0), 1.5, ramp).straight(r.uniform(3.0, 6.0))
+                    b.speedTo(target, r.uniform(2.0, 4.0), brakeRamp).straight(r.uniform(1.0, 2.5))
+                    b.corner(radius, angle, right, r.uniform(0.8, 1.5) * tr, app.ridebuddy.core.model.BrakingPattern.BEFORE_TURN_IN)
                 }
                 1 -> {
-                    b.speedTo(target + r.uniform(3.0, 5.0), 1.5, 0.6).straight(r.uniform(3.0, 5.0))
-                    b.trailBrakeCorner(radius, angle, right, target, r.uniform(2.5, 4.0))
+                    b.speedTo(target + r.uniform(3.0, 5.0), 1.5, ramp).straight(r.uniform(3.0, 5.0))
+                    b.trailBrakeCorner(radius, angle, right, target, r.uniform(2.5, 4.0), transitionS = 1.2 * tr, rampS = if (rough) 0.15 else 0.4)
                 }
                 2 -> {
-                    b.speedTo(target, 1.5, 0.6).straight(r.uniform(6.0, 9.0))
-                    b.corner(radius, angle, right, r.uniform(0.8, 1.5), app.ridebuddy.core.model.BrakingPattern.NONE)
+                    b.speedTo(target, 1.5, ramp).straight(r.uniform(6.0, 9.0))
+                    b.corner(radius, angle, right, r.uniform(0.8, 1.5) * tr, app.ridebuddy.core.model.BrakingPattern.NONE)
                 }
                 3 -> {
-                    b.speedTo(target + 2.0, 1.5, 0.6).straight(r.uniform(6.0, 9.0))
-                    b.midCornerBrakeCorner(radius, maxOf(angle, 80.0), right, 2.0, 2.5)
+                    b.speedTo(target + 2.0, 1.5, ramp).straight(r.uniform(6.0, 9.0))
+                    b.midCornerBrakeCorner(radius, maxOf(angle, 80.0), right, 2.0, 2.5, transitionS = tr, rampS = if (rough) 0.15 else 0.4)
                 }
                 else -> {
-                    b.speedTo(target, 1.5, 0.6).straight(r.uniform(6.0, 9.0))
-                    b.corner(radius, angle, right, 1.0, app.ridebuddy.core.model.BrakingPattern.NONE)
-                    b.straight(0.6).corner(radius, angle, !right, 1.0, null) // S-bend
+                    b.speedTo(target, 1.5, ramp).straight(r.uniform(6.0, 9.0))
+                    b.corner(radius, angle, right, tr, app.ridebuddy.core.model.BrakingPattern.NONE)
+                    b.straight(0.6).corner(radius, angle, !right, tr, null) // S-bend
                 }
             }
             b.straight(r.uniform(2.0, 5.0))

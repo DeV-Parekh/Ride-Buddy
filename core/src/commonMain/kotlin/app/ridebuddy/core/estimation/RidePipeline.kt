@@ -133,6 +133,8 @@ internal class RidePipeline(private val config: RideConfig) {
         private set
     private var bodyYawRunS = 0.0
     private val yawNoise = YawNoiseEstimator()
+    private val yawSlow = OnePole(1.0)
+    private var straightS = 0.0
     private var prevLean = Double.NaN
     private var leanRate = 0.0
     private var prevOmegaH: Vec3? = null
@@ -220,7 +222,7 @@ internal class RidePipeline(private val config: RideConfig) {
         lastGyroSampleNs = s.tNs
         gyroCount++
         rate.onGyro(s.tNs)
-        crash.onGyro(s.tNs, w - eskf.bias, if (eskf.initialised) eskf.down() else null)
+        crash.onGyro(s.tNs, w - eskf.bias)
         gyroSum += w
         gyroN++
         if (!eskf.initialised) initWindow.addGyro(s.tNs, w)
@@ -383,7 +385,6 @@ internal class RidePipeline(private val config: RideConfig) {
         val axisValid = !aImu.isNaN()
         val desired = if (axisValid) SpeedFilter.Mode.IMU_AIDED else SpeedFilter.Mode.GNSS_ONLY
         if (speed.mode != desired) {
-            if (DEBUG) println("DBG mode -> $desired at ${(endNs - (startNs ?: 0)) / 1e9} axisSd=${axis.angleSdRad} scale=${axis.scale}")
             speed.switchMode(desired, if (desired == SpeedFilter.Mode.GNSS_ONLY && !gnssAccel.isNaN()) gnssAccel else 0.0)
             flags = flags or TickFlags.MODE_RESET
         }
@@ -444,7 +445,6 @@ internal class RidePipeline(private val config: RideConfig) {
             zeroRateOmegaSum += wMean
             zeroRateTicks++
             if (zeroRateTicks >= ZUPT_EVERY_TICKS) {
-                if (DEBUG) println("DBG zeroRate t=${(endNs - startNs!!) / 1e9} w=${zeroRateOmegaSum / zeroRateTicks.toDouble()}")
                 eskf.zeroRateUpdate(zeroRateOmegaSum / zeroRateTicks.toDouble(), 0.005)
                 zeroRateOmegaSum = Vec3.ZERO
                 zeroRateTicks = 0
@@ -486,8 +486,18 @@ internal class RidePipeline(private val config: RideConfig) {
         val lagShare = if (speed.mode == SpeedFilter.Mode.IMU_AIDED) 0.5 else 1.0
         val vSd = sqrt(sq(speed.speedSd) + sq(lagShare * lag.uncertaintyS * accelNow))
         val straightish = !yawRate.isNaN() && abs(yawRate) < 0.08
-        if (!yawRate.isNaN() && !v.isNaN() && v >= 5.0) yawNoise.onTick(dt, yawRate, straightish && !holdYaw)
-        val tiltSd = if (eskf.initialised) eskf.horizontalTiltSd() else 0.2
+        // A straight road for statistics: the yaw rate averaged over ~1 s is small (body sway averages out) and has
+        // been for STRAIGHT_HOLD_S, so only the first ≈ 0.3 s of a turn-in can slip in.
+        if (!yawRate.isNaN()) yawSlow.update(yawRate, dt)
+        val straightNow = !yawRate.isNaN() && abs(yawSlow.value) < STRAIGHT_YAW_SLOW
+        straightS = if (straightNow) straightS + dt else 0.0
+        val straightRoad = straightS >= STRAIGHT_HOLD_S
+        // Yaw noise is sampled away from corners (a strict straight is rare for a swinging bag); the 3 s mean inside
+        // the estimator follows gentle road curvature.
+        val calmYaw = !yawRate.isNaN() && abs(yawSlow.value) < YAW_NOISE_MAX_SLOW
+        if (!yawRate.isNaN() && !v.isNaN() && v >= 5.0) yawNoise.onTick(dt, yawRate, calmYaw && !holdYaw)
+        // The accelerometer bias (≈ 0.1 m/s² after OS calibration) is indistinguishable from tilt: ≈ 0.6° floor.
+        val tiltSd = if (eskf.initialised) sqrt(sq(eskf.horizontalTiltSd()) + sq(ACCEL_BIAS_TILT_RAD)) else 0.2
         val yawSd = sqrt(
             sq(if (eskf.initialised) eskf.verticalBiasSd() else 0.02) + sq(yawNoise.sigma(params.bodyYawRate)) +
                 sq(tiltSd * (omegaH?.norm() ?: 0.0)) + if (yawRaw.isNaN()) sq(0.05) else 0.0,
@@ -508,7 +518,7 @@ internal class RidePipeline(private val config: RideConfig) {
         val longAccelRaw = if (speed.initialised) speed.acceleration(if (aImu.isNaN()) 0.0 else aImu) else Double.NaN
         val longAccel = if (longAccelRaw.isNaN()) Double.NaN else longLpf.filter(longAccelRaw)
         val longSd = if (speed.mode == SpeedFilter.Mode.IMU_AIDED) {
-            sqrt(sq(speed.secondSd) + sq(axisSd * (if (aLat.isNaN()) 0.0 else aLat)) + sq(0.1))
+            sqrt(sq(speed.secondSd) + sq(axisSd * (if (aLat.isNaN()) 0.0 else aLat)) + sq(params.longAccelNoise))
         } else {
             speed.secondSd
         }
@@ -554,7 +564,7 @@ internal class RidePipeline(private val config: RideConfig) {
         if (moving && !v.isNaN() && v >= 5.0 && fMean != null && omegaH != null && down != null) {
             val rollKinRate = if (xHat != null) leanRate else 0.0
             val residual = if (xHat != null) omegaH - xHat * rollKinRate else omegaH
-            placementDetector.onRidingTick(dt, withinVar, fMean, residual, down, straightish && abs(leanRate) < 0.05)
+            placementDetector.onRidingTick(dt, withinVar, residual, down, straightRoad)
         }
         val upright = down != null && (steadyStraight || still)
         if (down != null && changeDetector.onTick(dt, down, upright)) onPlacementStepChange(endNs)
@@ -587,7 +597,8 @@ internal class RidePipeline(private val config: RideConfig) {
         val fixAge = gnss.fixAgeS(endNs)
         val crashSpeed = gnss.lastFix?.speedMps?.takeIf { fixAge != null && fixAge < 2.0 } ?: (if (v.isNaN()) 0.0 else v)
         val ridingMotion = (gnss.lastFix?.speedMps ?: 0.0) > 2.0 && fixAge != null && fixAge < 2.0
-        crash.onTick(endNs, crashSpeed, still, ridingMotion, down, mockSeen)
+        val rotationQuiet = !gyroMagLpf.value.isNaN() && gyroMagLpf.value < CRASH_QUIET_RATE
+        crash.onTick(endNs, crashSpeed, still, rotationQuiet, ridingMotion, down, mockSeen)
 
         // 15. Trace row.
         trace.tNs.add(endNs)
@@ -780,8 +791,7 @@ internal class RidePipeline(private val config: RideConfig) {
             if (!steady) return
             val r = Mat3.IDENTITY.toMatrix() * iso
             val rz = Mat3.outer(down, down).toMatrix() * sq(VERTICAL_SIGMA)
-            val out = eskf.accelUpdate(f, toMat3(r + rz))
-            if (DEBUG) println("DBG boot t=${(lastTickEndNs - startNs!!) / 1e9} $out gnssA=$gnssAccel fresh=$gnssAccelFresh v=${speed.v} bias=${eskf.bias}")
+            eskf.accelUpdate(f, toMat3(r + rz))
             return
         }
         val yHat = down cross xHat
@@ -946,9 +956,9 @@ internal class RidePipeline(private val config: RideConfig) {
     private fun sq(x: Double) = x * x
 
     companion object {
-        var DEBUG = false
         const val IMU_GAP_S = 0.05
         const val MAX_GAP_BRIDGE_S = 1.0
+        const val CRASH_QUIET_RATE = 0.3 // rad/s, 0.5 s low-passed: the phone is lying still enough to read its rest attitude
         const val MAX_ACCEL_HOLD_S = 1.0
         const val HELD_ACCEL_NOISE_FACTOR = 3.0
         const val BOOTSTRAP_MAX_H = 0.8 // m/s², 1 s low-passed |h| (pocket sway stays below ≈ 0.5)
@@ -961,9 +971,13 @@ internal class RidePipeline(private val config: RideConfig) {
         const val JERK_TICKS = 4
         const val BODY_YAW_SLEW = 40.0 // m/s³: faster than any bike roll-in (≈ 10–25 m/s³)
         const val BODY_YAW_HOLD_NS = 500_000_000L
+        const val STRAIGHT_YAW_SLOW = 0.05 // rad/s, 1 s-averaged yaw rate on a straight road
+        const val STRAIGHT_HOLD_S = 2.0
+        const val YAW_NOISE_MAX_SLOW = 0.1 // rad/s
         const val MAX_BODY_YAW_HOLD_S = 1.5 // a head check (≈ 0.6 s) plus the 0.5 s hold
         const val COURSE_MIN_SPEED = 5.0
         const val LEVER_ARM_M = 1.0
+        const val ACCEL_BIAS_TILT_RAD = 0.01
         const val PHONE_HEIGHT_SD = 0.3 // m, uncertainty of PlacementParams.phoneHeightM
         const val VERTICAL_SIGMA = 1.0
         const val ACCEL_WHITE = 0.05
@@ -1050,28 +1064,45 @@ internal class MountReference {
 
 /**
  * Online estimate of yaw-rate noise not explained by the bike (rider body motion, steering corrections), measured
- * on straights as the RMS of the 1.5 Hz low-passed yaw rate around its slow mean. Feeds the lean uncertainty.
+ * away from corners as the deviation of the 1.5 Hz low-passed yaw rate from its 1 s mean (which follows gentle road
+ * curvature but not body sway at ≥ 0.3 Hz). A robust scale, 1.4826 × the median absolute deviation over the last
+ * minute of samples, is used so that the occasional turn-in transient does not inflate it. Feeds the lean
+ * uncertainty.
  */
 internal class YawNoiseEstimator {
     private var slowMean = 0.0
-    private var variance = Double.NaN
+    private val deviations = ArrayDeque<Double>()
     private var seconds = 0.0
+    private var sinceRefresh = 0
+    private var sigma = Double.NaN
 
-    fun onTick(dtS: Double, yawRate: Double, straight: Boolean) {
-        if (!straight) return
-        slowMean += (dtS / 3.0).coerceAtMost(1.0) * (yawRate - slowMean)
-        val e = yawRate - slowMean
-        val a = (dtS / 20.0).coerceAtMost(1.0)
-        variance = if (variance.isNaN()) e * e else variance * (1 - a) + e * e * a
+    fun onTick(dtS: Double, yawRate: Double, calm: Boolean) {
+        slowMean += (dtS / MEAN_TAU_S).coerceAtMost(1.0) * (yawRate - slowMean)
+        if (!calm) return
+        deviations.addLast(abs(yawRate - slowMean))
+        while (deviations.size > MAX_SAMPLES) deviations.removeFirst()
         seconds += dtS
+        if (++sinceRefresh >= REFRESH_EVERY || sigma.isNaN()) {
+            sinceRefresh = 0
+            val sorted = deviations.sorted()
+            sigma = MAD_TO_SIGMA * sorted[sorted.size / 2]
+        }
     }
 
-    /** Estimated σ (rad/s); falls back to the placement prior until 10 s of straights were seen. */
-    fun sigma(prior: Double): Double = if (seconds < 10.0 || variance.isNaN()) prior else sqrt(variance)
+    /** Estimated σ (rad/s); falls back to the placement prior until 10 s of calm riding were seen. */
+    fun sigma(prior: Double): Double = if (seconds < 10.0 || sigma.isNaN()) prior else sigma
 
     fun reset() {
-        variance = Double.NaN
+        deviations.clear()
         seconds = 0.0
+        sigma = Double.NaN
+    }
+
+    private companion object {
+        const val MEAN_TAU_S = 1.0
+        const val MAX_SAMPLES = 1200 // one minute at 20 Hz
+        const val REFRESH_EVERY = 20
+        const val MAD_TO_SIGMA = 1.4826
     }
 }
 
