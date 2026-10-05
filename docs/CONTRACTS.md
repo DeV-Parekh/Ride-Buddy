@@ -110,15 +110,18 @@ Core entry points (engine-facing, normative names):
 
 ```kotlin
 class RideProcessor(config: RideConfig) {
-  fun onAccel(s: AccelSample); fun onGyro(s: GyroSample); fun onMag(s: MagSample)
-  fun onBaro(s: BaroSample); fun onAttitude(s: AttitudeSample); fun onGnss(f: GnssFix)
-  fun onObd(s: ObdSample); fun onAccuracy(e: SensorAccuracyEvent)
+  fun onAccel(s: AccelSample): SampleStatus; fun onGyro(s: GyroSample): SampleStatus; fun onMag(s: MagSample)
+  fun onBaro(s: BaroSample): SampleStatus; fun onAttitude(s: AttitudeSample); fun onGnss(f: GnssFix): SampleStatus
+  fun onObd(s: ObdSample): SampleStatus; fun onAccuracy(e: SensorAccuracyEvent)
+  fun onDtcs(codes: List<String>); fun noteSosSent()  // → RideSummary.obd.dtcsSeen, events.sosSent
   fun pause(tNs: Long); fun resume(tNs: Long)
   fun liveMetrics(): LiveMetrics          // latest snapshot; cheap; engine polls at 10 Hz
-  fun finish(endTNs: Long): RideResult    // summary + corners + per-ride style profile
+  fun finish(endTNs: Long, rawSegmentCount: Int = 0): RideResult  // summary + corners + per-ride style profile
 }
 data class RideResult(val summary: RideSummary, val corners: List<Corner>, val style: RidingStyleProfile)
 ```
+
+`SampleStatus` is `ACCEPTED`, `DUPLICATE`, `LATE`, `IMPLAUSIBLE_TIME` or `INVALID`. `LATE` and `IMPLAUSIBLE_TIME` drops depend on arrival order, so the engine logs them as `sample_rejected` events (§6.3) for the replay.
 
 `RbrWriter`, `RbrReader` and `ReplayRunner` (§6) also live in core. DEFLATE is an `expect`/`actual` (jvm: `java.util.zip`; ios: `platform.zlib`), so commonMain stays pure Kotlin.
 
@@ -429,7 +432,7 @@ u32 crc32        CRC-32 of the *stored* payload bytes
   - for a `nullable` column, a presence bitmap of `ceil(count/8)` bytes first (LSB-first; bit = 1 means present);
   - then the present values, each an integer `q = round(physical / scale)`. The first value is written as a ZigZag LEB128 varint of `q`. Each later value is a ZigZag LEB128 varint of `q[i] − q[i−1]`.
   - Column `t` is microseconds since `t0BootNs`, so `tNs = t0BootNs + t × 1000`.
-- **EVENTS payload** is UTF-8 JSON Lines. Each line is `{"t": <µs since t0BootNs>, "type": "...", ...}`. Types include `placement_changed`, `sensor_accuracy`, `sample_dropped_nonmonotonic`, `gnss_lost`, `gnss_regained`, `user_pause`, `user_resume`, `service_restarted`, `obd_connected`, `obd_disconnected`, `rate_changed` and `crash_candidate`.
+- **EVENTS payload** is UTF-8 JSON Lines. Each line is `{"t": <µs since t0BootNs>, "type": "...", ...}`. Types include `placement_changed`, `sensor_accuracy`, `sample_dropped_nonmonotonic`, `sample_rejected` (`stream`, `sampleT` in µs since `t0BootNs`, `reason`), `gnss_lost`, `gnss_regained`, `user_pause`, `user_resume`, `service_restarted`, `obd_connected`, `obd_disconnected`, `obd_dtcs` (`codes`), `sos_sent`, `rate_changed` and `crash_candidate`.
 - **END payload** is JSON: `{"endedAtUtcMs", "endReason": "USER_STOP"|"SEGMENT_ROLLOVER"|"LOW_STORAGE"|"ERROR"|"SERVICE_RESTART", "isLastSegment": bool, "sampleCounts": {"1": n, ...}, "recordCount": n, "lastTNs": n}`.
 - Writers flush a DATA record per stream at least every **5 s**, or at 4096 samples. They `fsync` after each flush cycle.
 - Readers process records sequentially. A truncated record or a CRC mismatch ends reading, and the reader reports `truncated = true` while keeping all earlier records. A missing END record means abnormal termination, which is still valid data.
@@ -866,3 +869,6 @@ WebSocket-only codes:
   - Privacy: hidden 200–500 m route ends; deterministic (keyed) privacy-zone masks; `group_rides.invite_code` hidden from crew members (`get_group_ride_invite_code`); crew links only for ACTIVE rides by crew OWNER/ADMIN; Google-only avatars; k ≥ 3 OBD summary; no user ids in flag rollouts; keyed erasure hash.
   - DPDP: membership backstop for 18+ and live-location consent; effects of consent withdrawal (`ride_recording` hides cards/routes, `raw_upload` deletes raw data); `rawUploadConsent` in `group_ride_eligibility`.
   - Honest totals: MeasuredValue totals with Σ sd and minimum confidence in personal stats and trends.
+- **v1.5 (2026-10-05)**: Core fixer, from the core audit. §2 and §6.3 only; additive.
+  - §2: `RideProcessor.on…` return a `SampleStatus`; `onDtcs`, `noteSosSent` and `finish(endTNs, rawSegmentCount)` fill `obd.dtcsSeen`, `events.sosSent` and `rawSegments.count`.
+  - §6.3: event types `sample_rejected`, `obd_dtcs` and `sos_sent`, so a replay reproduces the device result exactly.

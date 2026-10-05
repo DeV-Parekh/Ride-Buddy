@@ -9,7 +9,10 @@ import app.ridebuddy.core.sensor.GyroSample
 import app.ridebuddy.core.sensor.MagSample
 import app.ridebuddy.core.sensor.ObdSample
 import app.ridebuddy.core.sensor.ObdSignal
+import app.ridebuddy.core.sensor.SampleStatus
 import app.ridebuddy.core.sensor.SensorAccuracyEvent
+import app.ridebuddy.core.sensor.SensorKind
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -38,6 +41,7 @@ class RbrWriter(val header: RbrHeader, private val sink: (ByteArray) -> Unit) {
         private set
     private val sampleCounts = LinkedHashMap<Int, Long>()
     private var lastTNs = Long.MIN_VALUE
+    private var previousLastTNs = Long.MIN_VALUE
 
     /** Samples that could not be stored (non-finite required values). */
     var rejectedSamples = 0L
@@ -113,8 +117,11 @@ class RbrWriter(val header: RbrHeader, private val sink: (ByteArray) -> Unit) {
      */
     fun addRejection(stream: SensorKind, sampleTNs: Long, status: SampleStatus) {
         if (!RbrFormat.mustLogRejection(status)) return
+        // A dropped far-future sample must not become the segment's END lastTNs (the ride's end in a replay).
+        if (sampleTNs == lastTNs) lastTNs = previousLastTNs
+        // The line's own `t` is the recording time it was logged at (the newest kept sample), not the sample's.
         addEvent(
-            sampleTNs, RbrFormat.EVENT_SAMPLE_REJECTED,
+            if (lastTNs == Long.MIN_VALUE) sampleTNs else lastTNs, RbrFormat.EVENT_SAMPLE_REJECTED,
             mapOf("stream" to JsonPrimitive(stream.name), "sampleT" to JsonPrimitive(micros(sampleTNs)), "reason" to JsonPrimitive(status.name)),
         )
     }
@@ -194,7 +201,10 @@ class RbrWriter(val header: RbrHeader, private val sink: (ByteArray) -> Unit) {
         if (buffer.count == 0) buffer.firstNs = storedNs
         buffer.add(tUs, q, present)
         sampleCounts[streamId] = (sampleCounts[streamId] ?: 0L) + 1
-        if (storedNs > lastTNs) lastTNs = storedNs
+        if (storedNs > lastTNs) {
+            previousLastTNs = lastTNs
+            lastTNs = storedNs
+        }
         if (buffer.count >= RbrFormat.FLUSH_MAX_SAMPLES || storedNs - buffer.firstNs >= RbrFormat.FLUSH_INTERVAL_NS) flushStream(streamId)
         return Quantized(storedNs, out)
     }
