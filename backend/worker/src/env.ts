@@ -1,8 +1,11 @@
 import type { GroupRide } from "./group/GroupRide";
+import type { UserQuota } from "./quota/UserQuota";
 
 /** Worker bindings, vars and secrets (CONTRACTS §8; see README.md). */
 export interface Env {
   GROUP_RIDE: DurableObjectNamespace<GroupRide>;
+  /** Per-user daily quotas for group-ride creation and raw uploads (src/quota/UserQuota.ts). */
+  USER_QUOTA: DurableObjectNamespace<UserQuota>;
   RAW_BUCKET: R2Bucket;
   /** Optional Workers Rate Limiting binding; falls back to an in-memory bucket when absent. */
   HTTP_RATE_LIMITER?: RateLimit;

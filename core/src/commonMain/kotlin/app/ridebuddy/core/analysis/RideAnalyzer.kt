@@ -87,6 +87,8 @@ internal class RideAnalyzer(
     private val p: RidePipeline,
     private val endNs: Long,
     private val serviceRestarts: Int,
+    /** Samples dropped because they arrived after their time had been processed (more than 2.5 s late). */
+    private val lateSamplesDropped: Long = 0,
 ) {
     private val tr = p.trace
     private val n = tr.size
@@ -113,6 +115,7 @@ internal class RideAnalyzer(
 
     fun analyze(): RideResult {
         notes.addAll(p.notes())
+        if (lateSamplesDropped > 0) notes.add(DataQualityNote.LATE_SAMPLES_DROPPED)
         prepareSignals()
         val durations = Durations(
             elapsedS = round3(p.motion.movingTimeS + p.motion.stoppedTimeS),

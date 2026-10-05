@@ -93,20 +93,42 @@ class RideProcessor(val config: RideConfig) {
         lastAccuracy[e.sensor] = e
     }
 
-    /** User pause: samples until [resume] are ignored and the paused time is excluded from elapsed time. */
+    /**
+     * User pause at [tNs]: samples after it (until [resume]) are ignored and the paused time is excluded from elapsed
+     * time. The pause is ordered with the samples by time — it takes effect once every stream has passed [tNs] — so
+     * a GNSS fix taken before the pause but delivered late still counts (and a replay of the file gives the same
+     * result as the device).
+     */
     fun pause(tNs: Long) {
         if (result != null || paused) return
-        merger.drain(tNs) { k, s -> dispatch(k, s) }
-        pipeline.pause(tNs)
         paused = true
+        controls.addLast(Control(tNs, pause = true))
+        drainAvailable()
     }
 
     fun resume(tNs: Long) {
         if (result != null || !paused) return
-        // Anything buffered from before the resume belongs to the paused interval.
-        merger.drain(tNs) { _, _ -> }
-        pipeline.resume(tNs)
         paused = false
+        controls.addLast(Control(tNs, pause = false))
+        drainAvailable()
+    }
+
+    private class Control(val tNs: Long, val pause: Boolean)
+
+    private val controls = ArrayDeque<Control>()
+
+    /** Release merged samples up to [upToNs], applying pause/resume controls at their place in time. */
+    private fun drainAvailable(upToNs: Long = merger.watermarkNs(), filter: (Any) -> Boolean = { true }) {
+        while (true) {
+            val c = controls.firstOrNull()
+            if (c == null || c.tNs > upToNs) {
+                merger.drain(upToNs) { k, s -> if (filter(s)) dispatch(k, s) }
+                return
+            }
+            merger.drain(c.tNs) { k, s -> if (filter(s)) dispatch(k, s) }
+            controls.removeFirst()
+            if (c.pause) pipeline.pause(c.tNs) else pipeline.resume(c.tNs)
+        }
     }
 
     /** The engine restarted its service (a gap in the recording); reported in data quality. */
@@ -131,9 +153,9 @@ class RideProcessor(val config: RideConfig) {
     )
 
     private fun ingest(kind: SensorKind, sample: Any) {
-        if (result != null || paused) return
+        if (result != null) return
         merger.add(kind, sample)
-        merger.drain { k, s -> dispatch(k, s) }
+        drainAvailable()
     }
 
     private fun dispatch(kind: SensorKind, s: Any) {
@@ -261,10 +283,10 @@ class RideProcessor(val config: RideConfig) {
     /** Finalise the ride and run the post-ride analysis. Idempotent: later calls return the same result. */
     fun finish(endTNs: Long): RideResult {
         result?.let { return it }
-        merger.drain(Long.MAX_VALUE) { k, s -> if (timeOf(s) <= endTNs) dispatch(k, s) }
+        drainAvailable(Long.MAX_VALUE) { timeOf(it) <= endTNs }
         val end = maxOf(endTNs, pipeline.startNs ?: endTNs)
         pipeline.finish(end)
-        val analyzer = RideAnalyzer(config, pipeline, end, serviceRestarts)
+        val analyzer = RideAnalyzer(config, pipeline, end, serviceRestarts, merger.lateDropped)
         val r = analyzer.analyze()
         analysisSeries = analyzer.series
         result = r

@@ -6,7 +6,7 @@
  *    membership row, so a retry after a partial run continues where it stopped instead of
  *    repeating the same rides. Ended rides need no call: their Durable Object deletes its
  *    storage 24 h after the end, and its archive skips members whose account no longer exists;
- * 3. the Supabase auth user is deleted; user-owned rows cascade and the DB's erasure trigger
+ * 3. the user's daily-quota object is cleared, and the Supabase auth user is deleted; user-owned rows cascade and the DB's erasure trigger
  *    scrubs the already archived group history.
  * Every step is idempotent, so a client that gets 503 `details.remaining` simply retries.
  */
@@ -17,7 +17,7 @@ import { TIMING } from "../group/limits";
 import { rawUserPrefix } from "../r2/presign";
 import { eq, inList } from "../supabase/rest";
 import { listAll } from "./rawSegments";
-import { rideStub, supabaseFor, type RequestContext } from "./request";
+import { quotaStub, rideStub, supabaseFor, type RequestContext } from "./request";
 
 const MAX_PURGE_PAGES = 10;
 const R2_DELETE_BATCH = 1000;
@@ -50,9 +50,9 @@ export async function deleteAccount(c: RequestContext): Promise<Response> {
   const pending = await activeMembershipsToErase(c, userId, budget);
   const supabase = supabaseFor(c.env);
   const erased: string[] = [];
-  // Reserve 2 subrequests: the left_at update and the auth-user delete.
+  // Reserve 3 subrequests: the left_at update, the quota erase and the auth-user delete.
   for (const groupRideId of pending) {
-    if (!budget.allows(2)) break;
+    if (!budget.allows(3)) break;
     const result = await rideStub(c.env, groupRideId).eraseUser(userId);
     budget.spend();
     if (!result.ok) throw new ApiError(result.code, result.message);
@@ -66,6 +66,9 @@ export async function deleteAccount(c: RequestContext): Promise<Response> {
   }
   if (erased.length < pending.length) throw inProgress();
 
+  // The daily-quota object holds this user's object keys (raw/{userId}/…).
+  await quotaStub(c.env, userId).erase();
+  budget.spend();
   await supabase.deleteAuthUser(userId);
   log.info("account.deleted", { purgedObjects: objects.length, ridesErased: erased.length });
   return jsonResponse(202, { status: "deleted" });

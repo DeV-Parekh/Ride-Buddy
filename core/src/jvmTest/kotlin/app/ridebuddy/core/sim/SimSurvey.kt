@@ -32,6 +32,8 @@ class SimSurvey {
                 continue
             }
             println("== $scenario $p seed=$seed (${ms} ms, ride ${route.durationS.toInt()} s) placement=${s.placement} lean=${s.lean.method} notes=${s.dataQuality.notes}")
+            val cd = run.processor.pipelineForTest.changeDetector
+            println("  placementChanges rotation=${cd.rotationChanges} orientation=${cd.orientationChanges}")
             println("  leanOff  ${ev.steadyLeanOffline(fromS = 60.0)}")
             println("  leanLive ${ev.steadyLeanLive(fromS = 60.0)}")
             println("  speedOff ${ev.speedOffline()}")

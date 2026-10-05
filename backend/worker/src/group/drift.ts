@@ -4,8 +4,15 @@
  * Group model: single-linkage clustering. Two riders are linked when their great-circle
  * distance is ≤ T (the drift threshold); the connected components are the "packs". This is
  * the gap-based notion of a convoy (Jeung et al., VLDB 2008): a strung-out but unbroken pack
- * stays one group, while one large gap splits it. The main group is the largest component
- * (ties: the leader's component, then the one holding the lowest joinOrder).
+ * stays one group, while one large gap splits it.
+ *
+ * Main group (CONTRACTS §7.5 rule 2 with amendment A8): the component holding the most
+ * eligible members that are NOT currently drifted; ties go to the larger component, then the
+ * leader's, then the lowest joinOrder. With nobody drifted this is exactly "the largest
+ * component". Counting non-drifted members makes the choice sticky: a drifted pack never
+ * becomes the main group just because riders of the real group briefly drop out of
+ * eligibility (socket loss in a tunnel, a cell handover), which would otherwise clear the
+ * stragglers while they are still kilometres behind and raise DRIFT on the real group.
  *
  * Uncertainty-aware hysteresis, per member m outside the main group with nearest main-group
  * member g*:
@@ -14,7 +21,9 @@
  *   clear condition:  d(m, main) ≤ c · T                  (point estimate: never gets stuck)
  * For a rider already drifted, d(m, main) is measured to the nearest non-drifted main-group
  * member, because single linkage re-links the rider as soon as the gap is ≤ T and would
- * otherwise report 0, collapsing the hysteresis band.
+ * otherwise report 0, collapsing the hysteresis band. When the main group has no non-drifted
+ * eligible member at all (the real group is out of reach), a drifted rider's timers freeze:
+ * drifted riders are never cleared against each other.
  * A raise needs the condition to hold continuously for `confirmMs`; a clear for
  * `clearConfirmMs`. Those timers accumulate only the time between evaluations in which m's
  * own fix is fresh (age ≤ freshMs). While m's fix is stale, or m is not evaluated at all
@@ -155,10 +164,11 @@ export class DriftDetector {
       } else if (this.isDrifted(member.userId)) {
         // A drifted rider re-links to the main group as soon as the gap is ≤ T, which would
         // make the distance 0 and defeat the 0.8·T hysteresis. Measure the gap to the
-        // non-drifted core of the group instead (amendment A3).
+        // non-drifted core of the group instead (amendment A3). Without such a core there is
+        // nothing trustworthy to measure against: freeze (amendment A8).
         const anchors = mainMembers.filter((g) => g !== i && !this.isDrifted(eligible[g]!.userId));
-        const others = anchors.length > 0 ? anchors : mainMembers.filter((g) => g !== i);
-        distanceToGroupM = others.length > 0 ? nearestOf(dist[i]!, others)[0] : 0;
+        if (anchors.length === 0) continue;
+        distanceToGroupM = nearestOf(dist[i]!, anchors)[0];
       }
       distances.set(member.userId, distanceToGroupM);
 
@@ -241,22 +251,16 @@ export class DriftDetector {
     eligible: readonly DriftMember[],
     leaderUserId: string,
   ): number {
-    let best: { root: number; size: number; hasLeader: boolean; minJoin: number } | null = null;
+    let best: { root: number; nonDrifted: number; size: number; hasLeader: boolean; minJoin: number } | null = null;
     for (const [root, indices] of components) {
       const candidate = {
         root,
+        nonDrifted: indices.filter((i) => !this.isDrifted(eligible[i]!.userId)).length,
         size: indices.length,
         hasLeader: indices.some((i) => eligible[i]!.userId === leaderUserId),
         minJoin: Math.min(...indices.map((i) => eligible[i]!.joinOrder)),
       };
-      if (
-        best === null ||
-        candidate.size > best.size ||
-        (candidate.size === best.size && candidate.hasLeader && !best.hasLeader) ||
-        (candidate.size === best.size && candidate.hasLeader === best.hasLeader && candidate.minJoin < best.minJoin)
-      ) {
-        best = candidate;
-      }
+      if (best === null || compareMainCandidates(candidate, best) < 0) best = candidate;
     }
     return best!.root;
   }
@@ -269,6 +273,17 @@ export class DriftDetector {
     }
     return track;
   }
+}
+
+/** Negative when `a` should be the main group rather than `b` (amendment A8 ordering). */
+function compareMainCandidates(
+  a: { nonDrifted: number; size: number; hasLeader: boolean; minJoin: number },
+  b: { nonDrifted: number; size: number; hasLeader: boolean; minJoin: number },
+): number {
+  if (a.nonDrifted !== b.nonDrifted) return b.nonDrifted - a.nonDrifted;
+  if (a.size !== b.size) return b.size - a.size;
+  if (a.hasLeader !== b.hasLeader) return a.hasLeader ? -1 : 1;
+  return a.minJoin - b.minJoin;
 }
 
 function nearestOf(row: readonly number[], candidates: readonly number[]): [number, number] {

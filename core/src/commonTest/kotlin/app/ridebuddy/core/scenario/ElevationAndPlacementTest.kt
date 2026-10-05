@@ -73,6 +73,26 @@ class ElevationAndPlacementTest {
     }
 
     @Test
+    fun backpackLeanIsNeverClaimedToBeAccurate() {
+        // A backpack swings like a pendulum (±8–15°): lean from it is unreliable and must say so. Distance and speed
+        // come from GNSS Doppler and stay accurate.
+        for (seed in 1L..2L) {
+            val run = app.ridebuddy.core.sim.SimRuns.twisty(SimPlacement.BAG, seed)
+            val ev = SimEval(run)
+            for (st in listOf(ev.steadyLeanOffline(fromS = 60.0), ev.steadyLeanLive(fromS = 60.0))) {
+                assertEquals(0.0, st.highShare, "bag lean labelled HIGH: $st")
+                assertTrue(st.within2Sd >= 0.85, "bag lean sd calibration: $st")
+            }
+            assertTrue(run.result.summary.lean.maxLeftRad.confidence != Confidence.HIGH)
+            assertTrue(run.result.summary.lean.maxRightRad.confidence != Confidence.HIGH)
+            assertTrue(abs(ev.distanceRelError()) <= 0.01)
+            assertTrue(ev.speedOffline().rms <= 0.3)
+            assertEquals(0, run.result.summary.placement.changes, "no spurious placement changes from the swinging")
+            assertEquals(0, run.result.summary.events.crashCandidates)
+        }
+    }
+
+    @Test
     fun placementChangeIsDetectedAndLeanRecovers() {
         // Thigh pocket → jacket pocket 250 s into a twisty ride (the phone is moved by hand over 1.5 s).
         val base = Scenarios.twisty(12, 40)

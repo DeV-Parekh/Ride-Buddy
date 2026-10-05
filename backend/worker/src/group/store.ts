@@ -54,6 +54,16 @@ export interface MemberRecord {
   offlineAlertId: string | null;
   drifted: boolean;
   styleCard: StyleCard | null;
+  /**
+   * Server-side raise budget that survives reconnects (amendment A10): times of recent SOS
+   * pushes and stop requests. Absent on records written before it existed.
+   */
+  raiseLog?: { sos: number[]; stop: number[] };
+  /** Abuse penalty after a 4029 close: upgrades are refused until this time. */
+  penaltyUntilMs?: number | null;
+  /** Consecutive penalties (the next one lasts 60 s × 2^level, ≤ 15 min). */
+  penaltyLevel?: number;
+  lastPenaltyMs?: number | null;
 }
 
 export interface PushState {
@@ -83,9 +93,15 @@ const SCHEMA = [
 export class RideStore {
   /** Cumulative rows written by this instance (budget meter, research §5). */
   rowsWritten = 0;
+  /**
+   * The tables are created on the first write, not on construction: a request for an unknown
+   * ride id (a typo, a probe) then leaves no SQLite schema behind in an object that, having no
+   * ride and no alarm, would never delete it.
+   */
+  private schemaReady: boolean;
 
   constructor(private readonly storage: DurableObjectStorage) {
-    for (const statement of SCHEMA) this.storage.sql.exec(statement);
+    this.schemaReady = this.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ride'").toArray().length > 0;
   }
 
   transaction<T>(fn: () => T): T {
@@ -150,6 +166,29 @@ export class RideStore {
     this.run("DELETE FROM events WHERE sseq <= ?", sseq);
   }
 
+  /** Events whose payload contains `text` (a user id), ascending. Scans ≤ ~2,100 rows. */
+  eventsMentioning(text: string): StoredEvent[] {
+    return this.all<{ sseq: number; ts_ms: number; data: string }>(
+      "SELECT sseq, ts_ms, data FROM events WHERE instr(data, ?) > 0 ORDER BY sseq",
+      text,
+    ).map((row) => ({ sseq: row.sseq, tsMs: row.ts_ms, event: JSON.parse(row.data) as RideEvent }));
+  }
+
+  /** Rewrites an event's payload in place, keeping its sseq (and so the gapless sequence). */
+  replaceEvent(stored: StoredEvent): void {
+    this.run("UPDATE events SET kind = ?, data = ? WHERE sseq = ?", stored.event.kind, JSON.stringify(stored.event), stored.sseq);
+  }
+
+  alertsMentioning(text: string): AlertRecord[] {
+    return this.all<{ data: string }>("SELECT data FROM alerts WHERE instr(data, ?) > 0", text).map((row) => JSON.parse(row.data) as AlertRecord);
+  }
+
+  regroupsMentioning(text: string): RegroupRecord[] {
+    return this.all<{ data: string }>("SELECT data FROM regroups WHERE instr(data, ?) > 0", text).map(
+      (row) => JSON.parse(row.data) as RegroupRecord,
+    );
+  }
+
   loadActiveAlerts(): AlertRecord[] {
     return this.all<{ data: string }>("SELECT data FROM alerts WHERE active = 1").map((row) => JSON.parse(row.data) as AlertRecord);
   }
@@ -195,15 +234,24 @@ export class RideStore {
   /** Deletes everything, including the alarm (compat date ≥ 2026-02-24). */
   async deleteAll(): Promise<void> {
     await this.storage.deleteAll();
+    this.schemaReady = false;
+  }
+
+  private ensureSchema(): void {
+    if (this.schemaReady) return;
+    for (const statement of SCHEMA) this.storage.sql.exec(statement);
+    this.schemaReady = true;
   }
 
   private run(query: string, ...params: SqlStorageValue[]): void {
+    this.ensureSchema();
     const cursor = this.storage.sql.exec(query, ...params);
     cursor.toArray();
     this.rowsWritten += cursor.rowsWritten;
   }
 
   private all<T extends Record<string, SqlStorageValue>>(query: string, ...params: SqlStorageValue[]): T[] {
+    if (!this.schemaReady) return [];
     return this.storage.sql.exec<T>(query, ...params).toArray();
   }
 

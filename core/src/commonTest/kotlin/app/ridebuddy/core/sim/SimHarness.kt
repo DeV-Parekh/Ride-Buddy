@@ -36,7 +36,8 @@ object SimHarness {
         val processor = RideProcessor(config)
         onStart(processor)
         val live = ArrayList<LiveMetrics>()
-        val pollNs = if (livePollHz > 0) (1e9 / livePollHz).toLong() else Long.MAX_VALUE
+        val polling = livePollHz > 0
+        val pollNs = if (polling) (1e9 / livePollHz).toLong() else 0L
         var nextPoll = options.t0Ns + pollNs
         val sim = RideSimulator(route, options, seed)
         val sink = object : SimSink {
@@ -56,7 +57,7 @@ object SimHarness {
             }
 
             override fun onClock(nowNs: Long) {
-                if (nowNs >= nextPoll) {
+                if (polling && nowNs >= nextPoll) {
                     live.add(processor.liveMetrics())
                     nextPoll += pollNs
                 }

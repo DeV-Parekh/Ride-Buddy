@@ -157,6 +157,50 @@ describe("DriftDetector scenarios (research §5)", () => {
     expect(raises.every((r) => r.componentSize === 7)).toBe(true);
   });
 
+  // Regression (audit): the main group used to be "largest component" on every tick, so when 2
+  // riders of an 8/7 split lost their socket the drifted pack of 7 became the main group: the
+  // stragglers were cleared against each other while 3 km behind and the leader's pack raised.
+  it("(f') riders of the main group losing their socket never flips the main group", () => {
+    for (const lost of [2, 3, 5]) {
+      const { transitions } = simulate(600, (t) => {
+        const offline = (t >= 100 && t < 200) || (t >= 300 && t < 400);
+        const front = pack(8, t, 20, 100, 1).map((r, i) => ({ ...r, connected: !(offline && i >= 8 - lost) }));
+        const back = pack(7, t, 20, 100, 9, -3000);
+        return [...front, ...back];
+      });
+      expect(transitions.filter((tr) => tr.type === "clear")).toEqual([]);
+      const raises = transitions.filter((tr) => tr.type === "raise");
+      expect(raises.map((r) => r.userId).sort()).toEqual(Array.from({ length: 7 }, (_, i) => uid(9 + i)));
+      expect(raises.every((r) => r.t <= 25)).toBe(true);
+    }
+  });
+
+  it("(f'') a drifted pack is never cleared against itself while the main group is unreachable", () => {
+    const { detector, transitions } = simulate(400, (t) => {
+      // The whole front group is offline from t = 60 to t = 300 (a long dead zone).
+      const front = pack(8, t, 20, 100, 1).map((r) => ({ ...r, connected: t < 60 || t >= 300 }));
+      return [...front, ...pack(7, t, 20, 100, 9, -3000)];
+    });
+    expect(transitions.filter((tr) => tr.type === "clear")).toEqual([]);
+    expect(transitions.filter((tr) => tr.type === "raise").map((r) => r.userId).sort()).toEqual(
+      Array.from({ length: 7 }, (_, i) => uid(9 + i)),
+    );
+    for (let i = 9; i <= 15; i++) expect(detector.isDrifted(uid(i))).toBe(true);
+  });
+
+  it("(f''') a real merge after a split still clears the stragglers", () => {
+    const { transitions } = simulate(700, (t) => {
+      const front = pack(8, t, 20, 100, 1);
+      // The back pack sits 3 km behind until t = 200, then closes at +10 m/s until it is 100 m behind.
+      const lag = Math.max(800, 3000 - Math.max(0, t - 200) * 10);
+      const back = pack(7, t, 20, 100, 9, -lag);
+      return [...front, ...back];
+    });
+    const types = (id: number) => transitions.filter((tr) => tr.userId === uid(id)).map((tr) => tr.type);
+    for (let i = 9; i <= 15; i++) expect(types(i)).toEqual(["raise", "clear"]);
+    for (let i = 1; i <= 8; i++) expect(types(i)).toEqual([]);
+  });
+
   it("(g) a leader alone far ahead becomes the subject", () => {
     const { transitions } = simulate(120, () => [
       { userId: uid(1), joinOrder: 1, northM: 5000, speedMps: 0 },

@@ -70,6 +70,24 @@ export function rideStub(env: Env, groupRideId: string): DurableObjectStub<impor
   return env.GROUP_RIDE.getByName(groupRideId, LOCATION_HINTS.has(hint) ? { locationHint: hint } : {});
 }
 
+/** The user's quota object (no location hint: it is tiny and rarely called). */
+export function quotaStub(env: Env, userId: string): DurableObjectStub<import("../quota/UserQuota").UserQuota> {
+  return env.USER_QUOTA.getByName(userId);
+}
+
+/** Consumes one unit of a daily quota; throws 429 RATE_LIMITED with Retry-After when spent. */
+export async function consumeQuota(env: Env, userId: string, request: import("../quota/UserQuota").QuotaRequest): Promise<void> {
+  const decision = await quotaStub(env, userId).consume(request);
+  if (!decision.ok) {
+    throw new ApiError(
+      "RATE_LIMITED",
+      "daily limit reached; try again tomorrow",
+      { limit: decision.limit },
+      { "Retry-After": String(decision.retryAfterS) },
+    );
+  }
+}
+
 export function wsUrlFor(env: Env, request: Request, groupRideId: string): string {
   const host = env.API_PUBLIC_HOST || new URL(request.url).host;
   return `wss://${host}/v1/group-rides/${groupRideId}/ws`;

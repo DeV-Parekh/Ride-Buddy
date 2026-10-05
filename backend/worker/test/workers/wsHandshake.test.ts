@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { runDurableObjectAlarm } from "cloudflare:test";
+import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import type { GroupRide } from "../../src/group/GroupRide";
 import { google, supabase } from "./fakes";
 import { advance, api, connect, createRide, freezeTime, join, joinRide, newUser, processed, realTime, stub, upgrade } from "./helpers";
 
@@ -193,16 +194,44 @@ describe("malformed traffic (CONTRACTS §7.2, §7.7)", () => {
     expect((await socket.control({ type: "resync", lastSseq: 999 })).ok).toBe(true);
   });
 
-  it("closes with 4029 after sustained traffic above 3× the limit for a minute", async () => {
+  it("closes with 4029 as soon as a 60 s window exceeds 3× the limit, then refuses upgrades with a growing penalty", async () => {
     const leader = await newUser();
     const ride = await createRide(leader);
     const socket = await join(ride.id, leader);
     const baseline = (await stub(ride.id).getMetrics()).messagesIn;
-    for (let i = 0; i < 430; i++) socket.send({ type: "pos", tsMs: 1, lat: 0, lon: 0, hAccM: 1, speedMps: 0, moving: false });
-    await processed(ride.id, baseline, 430);
+    // 420 frames (3 × (2/s × 60 + 20/min)) in the window are tolerated: the hello was frame 1.
+    for (let i = 0; i < 419; i++) socket.send({ type: "pos", tsMs: 1, lat: 0, lon: 0, hAccM: 1, speedMps: 0, moving: false });
+    await processed(ride.id, baseline, 419);
     expect(socket.closeEvent).toBeNull();
-    advance(60_000);
-    socket.send("{}");
+    advance(30_000); // still the same window: the close must not wait for it to end
+    socket.send({ type: "pos", tsMs: 1, lat: 0, lon: 0, hAccM: 1, speedMps: 0, moving: false });
     expect((await socket.waitClose()).code).toBe(4029);
+
+    // Reconnecting at once is refused with 429 + Retry-After (60 s for a first offence).
+    const refused = await upgrade(ride.id, leader);
+    expect(refused.status).toBe(429);
+    expect(refused.headers.get("Retry-After")).toBe("60");
+    expect(((await refused.json()) as { error: { code: string } }).error.code).toBe("RATE_LIMITED");
+    // The Worker remembers the penalty: even with the object's record cleared, it refuses
+    // without asking the object until the penalty ends. Then the record is restored.
+    const saved = await runInDurableObject(stub(ride.id), (instance: GroupRide) => {
+      const record = (instance as unknown as { members: Map<string, { record: { penaltyUntilMs: number | null } }> }).members.get(leader.userId)!.record;
+      const until = record.penaltyUntilMs;
+      record.penaltyUntilMs = null;
+      return until;
+    });
+    expect((await upgrade(ride.id, leader)).status).toBe(429);
+    await runInDurableObject(stub(ride.id), (instance: GroupRide) => {
+      (instance as unknown as { members: Map<string, { record: { penaltyUntilMs: number | null } }> }).members.get(leader.userId)!.record.penaltyUntilMs = saved;
+    });
+
+    // After the penalty the rider reconnects; a repeat offence within the hour doubles it.
+    advance(60_000);
+    const again = await join(ride.id, leader);
+    for (let i = 0; i < 420; i++) again.send({ type: "pos", tsMs: 1, lat: 0, lon: 0, hAccM: 1, speedMps: 0, moving: false });
+    expect((await again.waitClose(5000)).code).toBe(4029);
+    const second = await upgrade(ride.id, leader);
+    expect(second.status).toBe(429);
+    expect(second.headers.get("Retry-After")).toBe("120");
   });
 });

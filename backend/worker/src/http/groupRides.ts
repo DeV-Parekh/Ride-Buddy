@@ -5,24 +5,25 @@
  */
 import { ApiError, jsonResponse, unwrap } from "../lib/errors";
 import { log } from "../lib/log";
-import { num, object, oneOf, optional, text } from "../lib/schema";
+import { int, object, oneOf, optional, text } from "../lib/schema";
 import { isUuid, uuidv7 } from "../lib/uuid";
 import type { MembershipChange } from "../group/GroupRide";
 import { generateInviteCode, normalizeInviteCode } from "../group/inviteCode";
 import { CONFIG_BOUNDS, DEFAULT_CONFIG } from "../group/limits";
 import { ROLES } from "../group/types";
 import { eq, inList, UpstreamError } from "../supabase/rest";
-import { readBody, rideStub, supabaseFor, wsUrlFor, type RequestContext } from "./request";
+import { consumeQuota, readBody, rideStub, supabaseFor, wsUrlFor, type RequestContext } from "./request";
 
 const createSchema = object({
   name: text({ min: 1, max: 60, truncate: true }),
-  driftThresholdM: optional(num(CONFIG_BOUNDS.driftThresholdM)),
+  // Integers: group_rides.drift_threshold_m is an integer column (CONTRACTS §10).
+  driftThresholdM: optional(int(CONFIG_BOUNDS.driftThresholdM)),
 });
 const joinSchema = object({ inviteCode: text({ min: 1, max: 16 }) });
 const patchSchema = object({
   name: optional(text({ min: 1, max: 60, truncate: true })),
-  driftThresholdM: optional(num(CONFIG_BOUNDS.driftThresholdM)),
-  offlineAlertAfterS: optional(num(CONFIG_BOUNDS.offlineAlertAfterS)),
+  driftThresholdM: optional(int(CONFIG_BOUNDS.driftThresholdM)),
+  offlineAlertAfterS: optional(int(CONFIG_BOUNDS.offlineAlertAfterS)),
 });
 const roleSchema = object({ role: oneOf(ROLES) });
 
@@ -38,10 +39,30 @@ function groupRideIdParam(c: RequestContext): string {
   return id;
 }
 
+/**
+ * DPDP gate for live location sharing (ARCHITECTURE §6, CONTRACTS §10): a rider is added to a
+ * group ride only with the 18+ self-declaration and a granted `group_location_sharing`
+ * consent, read through the service-role function `group_ride_eligibility` (one subrequest).
+ */
+async function assertEligibleForGroupRides(c: RequestContext): Promise<void> {
+  const eligibility = await supabaseFor(c.env).rpc<{ adultConfirmed?: unknown; groupLocationSharingConsent?: unknown }>(
+    "group_ride_eligibility",
+    { p_user_id: c.user.userId },
+  );
+  if (eligibility?.adultConfirmed !== true) {
+    throw new ApiError("FORBIDDEN", "confirm that you are 18 or older to join group rides", { reason: "ADULT_CONFIRMATION_REQUIRED" });
+  }
+  if (eligibility.groupLocationSharingConsent !== true) {
+    throw new ApiError("FORBIDDEN", "allow live location sharing to join group rides", { reason: "CONSENT_REQUIRED" });
+  }
+}
+
 export async function createGroupRide(c: RequestContext): Promise<Response> {
   const body = await readBody(c.request, createSchema);
   const groupRideId = uuidv7(c.nowMs);
   const driftThresholdM = body.driftThresholdM ?? DEFAULT_CONFIG.driftThresholdM;
+  await assertEligibleForGroupRides(c);
+  await consumeQuota(c.env, c.user.userId, { kind: "group_ride", key: groupRideId, nowMs: c.nowMs });
 
   // The Durable Object is initialised first: if Supabase then fails, the orphan object holds
   // no invite code, cannot be joined, and ends itself after the inactivity timeout.
@@ -117,6 +138,7 @@ export async function joinGroupRide(c: RequestContext): Promise<Response> {
   const row = rows[0];
   if (!row) throw new ApiError("INVITE_NOT_FOUND", "invite code not found");
   if (row.status !== "ACTIVE") throw new ApiError("RIDE_ENDED", "group ride has ended");
+  await assertEligibleForGroupRides(c);
 
   const joined = unwrap(await rideStub(c.env, row.id).addMember({ userId: c.user.userId, displayName: c.user.displayName }));
   await supabase.insert(
@@ -175,6 +197,8 @@ async function archivedGroupRide(c: RequestContext, groupRideId: string): Promis
       leaderUserId: leader,
       createdAt: new Date(ride.created_at).toISOString(),
       endedAt: ride.ended_at ? new Date(ride.ended_at).toISOString() : null,
+      // group_rides has no offline-alert column: the archive cannot know a changed value, so
+      // this is the default (README "Known limitations").
       config: { driftThresholdM: ride.drift_threshold_m, offlineAlertAfterS: DEFAULT_CONFIG.offlineAlertAfterS },
     },
     members: members.map((m) => ({

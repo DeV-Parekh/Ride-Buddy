@@ -9,9 +9,17 @@
   "compatibility_date": "2026-09-29",
   "observability": { "enabled": true },
   "durable_objects": {
-    "bindings": [{ "name": "GROUP_RIDE", "class_name": "GroupRide" }]
+    "bindings": [
+      { "name": "GROUP_RIDE", "class_name": "GroupRide" },
+      // Per-user daily quotas (rides created, raw uploads): src/quota/UserQuota.ts.
+      { "name": "USER_QUOTA", "class_name": "UserQuota" }
+    ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["GroupRide"] }],
+  // Append-only: never edit a released migration, add the next tag.
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["GroupRide"] },
+    { "tag": "v2", "new_sqlite_classes": ["UserQuota"] }
+  ],
   "r2_buckets": [{ "binding": "RAW_BUCKET", "bucket_name": "ride-buddy-raw" }],
   // Hourly housekeeping (src/housekeeping/scheduled.ts): drains the DB's R2 delete outbox, and
   // the 03:xx UTC run also checks the Supabase database budget. One trigger of the 5 free ones.

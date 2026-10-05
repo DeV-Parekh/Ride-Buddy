@@ -1,6 +1,5 @@
 package app.ridebuddy.core.estimation
 
-import app.ridebuddy.core.math.Quaternion
 import app.ridebuddy.core.math.Vec3
 import app.ridebuddy.core.model.Confidence
 import app.ridebuddy.core.model.Placement
@@ -178,47 +177,28 @@ class PlacementDetector(declared: Placement?) {
 }
 
 /**
- * Detects a change of the phone's placement (research §3.2) with two independent criteria:
+ * Detects a change of the phone's placement (research §3.2) with two independent criteria, both on orientations
+ * averaged over ≈ 1 s so that a backpack swinging like a pendulum (0.6–1.2 Hz, ±15°) or a head check (out and back
+ * in ≈ 0.6 s) does not count:
  *
- *  - rotation: the phone's rotation *relative to the bike* — the gyro rate minus the bike's yaw about the vertical
- *    and its roll about the forward axis — composed over the last 3 s exceeds 40° and stays above it for 0.5 s.
- *    Moving the phone between pockets or onto a mount turns it by tens of degrees; pocket sway is a few degrees and a
- *    head check returns within ≈ 0.6 s;
- *  - orientation: the down vector in the phone frame, measured in "reference" states where the bike is upright
- *    (straight and steady, or stopped), jumps by more than 25° between two reference states. Leaning in corners
- *    rotates d̂ too, so corners are never compared directly. This catches changes the gyro missed (e.g. during an
- *    IMU gap).
+ *  - rotation: the rotation of the phone about the bike's lateral axis — the horizontal gyro rate without its
+ *    component about the forward axis (which carries the bike's roll and a bag's sideways swing) — accumulated as a
+ *    rotation vector; the mean over the newest second differs from the mean over the second 2–3 s earlier by more
+ *    than 40° for 0.5 s. Taking the phone out of a pocket or putting it on a mount pitches it by tens of degrees for
+ *    good. Rotation about the vertical is indistinguishable from the bike yawing with the phone's gyro alone; a pure
+ *    twist in the pocket is absorbed by the forward-axis regression's forgetting instead;
+ *  - orientation: the down vector in the phone frame, smoothed over ≈ 1.5 s in "reference" states where the bike is
+ *    upright (straight and steady, or stopped), differs by more than 25° between two reference states. Leaning in
+ *    corners rotates d̂ too, so corners are never compared directly. This catches changes the gyro missed (e.g.
+ *    during an IMU gap).
  */
 class PlacementChangeDetector {
-    private val window = ArrayDeque<Pair<Double, Quaternion>>()
-    private var windowS = 0.0
+    private class Entry(val ageBaseS: Double, val cumulative: Vec3)
+
+    private val window = ArrayDeque<Entry>()
+    private var clockS = 0.0
+    private var cumulative = Vec3.ZERO
     private var aboveS = 0.0
-
-    /**
-     * Feed the rotation of the phone relative to the bike over one tick: [residualRadps] = ω − ψ̇·d̂ − φ̇·x̂ (phone frame).
-     * Returns true when a placement change is detected.
-     */
-    fun onRotation(dtS: Double, residualRadps: Vec3): Boolean {
-        window.addLast(Pair(dtS, Quaternion.exp(residualRadps * dtS)))
-        windowS += dtS
-        while (windowS > ROTATION_WINDOW_S && window.size > 1) windowS -= window.removeFirst().first
-        var q = Quaternion.IDENTITY
-        for ((_, step) in window) q = q * step
-        aboveS = if (q.normalized().angle() > ROTATION_THRESHOLD_RAD) aboveS + dtS else 0.0
-        if (aboveS < ROTATION_HOLD_S) return false
-        resetRotation()
-        reference = null
-        smoothed = null
-        stableS = 0.0
-        changes++
-        return true
-    }
-
-    private fun resetRotation() {
-        window.clear()
-        windowS = 0.0
-        aboveS = 0.0
-    }
 
     private var reference: Vec3? = null
     private var smoothed: Vec3? = null
@@ -227,7 +207,52 @@ class PlacementChangeDetector {
     var changes = 0
         private set
 
-    /** Returns true when a placement change is detected on this tick. */
+    /** Changes found by the rotation and by the orientation criterion (diagnostics). */
+    var rotationChanges = 0
+        private set
+    var orientationChanges = 0
+        private set
+
+    /**
+     * Feed the rotation of the phone about the bike's lateral axis over one tick: [residualRadps] = ω_h − x̂(ω_h·x̂)
+     * (phone frame). Returns true when a placement change is detected.
+     */
+    fun onRotation(dtS: Double, residualRadps: Vec3): Boolean {
+        clockS += dtS
+        cumulative += residualRadps * dtS
+        window.addLast(Entry(clockS, cumulative))
+        while (window.isNotEmpty() && clockS - window.first().ageBaseS > ROTATION_WINDOW_S) window.removeFirst()
+        if (window.isEmpty() || clockS - window.first().ageBaseS < ROTATION_WINDOW_S - 0.1) return false
+        val old = mean { clockS - it.ageBaseS >= ROTATION_WINDOW_S - AVERAGE_S }
+        val new = mean { clockS - it.ageBaseS <= AVERAGE_S }
+        aboveS = if (old != null && new != null && (new - old).norm() > ROTATION_THRESHOLD_RAD) aboveS + dtS else 0.0
+        if (aboveS < ROTATION_HOLD_S) return false
+        resetRotation()
+        reference = null
+        smoothed = null
+        stableS = 0.0
+        changes++
+        rotationChanges++
+        return true
+    }
+
+    private inline fun mean(select: (Entry) -> Boolean): Vec3? {
+        var sum = Vec3.ZERO
+        var n = 0
+        for (e in window) if (select(e)) {
+            sum += e.cumulative
+            n++
+        }
+        return if (n == 0) null else sum / n.toDouble()
+    }
+
+    private fun resetRotation() {
+        window.clear()
+        cumulative = Vec3.ZERO
+        aboveS = 0.0
+    }
+
+    /** Orientation criterion; returns true when a placement change is detected on this tick. */
     fun onTick(dtS: Double, down: Vec3, uprightReference: Boolean): Boolean {
         if (!uprightReference) {
             stableS = 0.0
@@ -235,7 +260,8 @@ class PlacementChangeDetector {
             return false
         }
         val s = smoothed
-        smoothed = if (s == null) down else (s * (1 - SMOOTH) + down * SMOOTH).normalized()
+        val a = (dtS / SMOOTH_TAU_S).coerceAtMost(1.0)
+        smoothed = if (s == null) down else (s * (1 - a) + down * a).normalized()
         stableS += dtS
         if (stableS < STABLE_S) return false
         val current = smoothed!!
@@ -248,10 +274,13 @@ class PlacementChangeDetector {
         if (angle > THRESHOLD_RAD) {
             reference = current
             changes++
+            orientationChanges++
+            resetRotation()
             return true
         }
         // Follow slow drift (rider shifting) without accumulating it into a false step.
-        reference = (ref * (1 - FOLLOW) + current * FOLLOW).normalized()
+        val f = (dtS / FOLLOW_TAU_S).coerceAtMost(1.0)
+        reference = (ref * (1 - f) + current * f).normalized()
         return false
     }
 
@@ -265,10 +294,11 @@ class PlacementChangeDetector {
     companion object {
         val THRESHOLD_RAD = 25.0 * kotlin.math.PI / 180
         const val ROTATION_WINDOW_S = 3.0
+        const val AVERAGE_S = 1.0
         val ROTATION_THRESHOLD_RAD = 40.0 * kotlin.math.PI / 180
         const val ROTATION_HOLD_S = 0.5
-        private const val STABLE_S = 0.5
-        private const val SMOOTH = 0.2
-        private const val FOLLOW = 0.01
+        private const val STABLE_S = 2.0
+        private const val SMOOTH_TAU_S = 1.5
+        private const val FOLLOW_TAU_S = 5.0
     }
 }

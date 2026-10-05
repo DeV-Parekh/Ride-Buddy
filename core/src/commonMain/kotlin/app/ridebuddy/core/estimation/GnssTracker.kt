@@ -1,6 +1,5 @@
 package app.ridebuddy.core.estimation
 
-import app.ridebuddy.core.math.Stats
 import app.ridebuddy.core.math.Wgs84
 import app.ridebuddy.core.math.bearingOf
 import app.ridebuddy.core.math.wrapPi
@@ -129,8 +128,6 @@ class GnssTracker(initialBootToUtcNs: Long?) {
         }
         return false
     }
-
-    fun medianHAcc(): Double? = fixes.mapNotNull { it.hAccM }.takeIf { it.isNotEmpty() }?.let { Stats.median(it) }
 
     private fun sq(x: Double) = x * x
 

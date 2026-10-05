@@ -1,7 +1,6 @@
 package app.ridebuddy.core.estimation
 
 import app.ridebuddy.core.math.Matrix
-import app.ridebuddy.core.math.Stats
 import app.ridebuddy.core.model.AltRef
 import app.ridebuddy.core.model.Confidence
 import app.ridebuddy.core.model.ConfidenceRules
@@ -39,6 +38,33 @@ class HysteresisAccumulator(private var thresholdM: Double) {
             lossM += -d
             reference = altM
         }
+    }
+}
+
+/**
+ * Median of a stream of non-negative values in O(1) per value and O(bins) per query, to a resolution of [binWidth]
+ * (values above [max] fall in the last bin). Used for the median GNSS vertical accuracy, which is needed on every fix
+ * and every live snapshot of rides lasting hours.
+ */
+class MedianHistogram(private val binWidth: Double, max: Double) {
+    private val counts = LongArray((max / binWidth).toInt() + 1)
+    private var total = 0L
+
+    fun add(x: Double) {
+        counts[(x / binWidth).toInt().coerceIn(0, counts.size - 1)]++
+        total++
+    }
+
+    /** Median (bin centre), or null when empty. */
+    fun median(): Double? {
+        if (total == 0L) return null
+        val half = (total + 1) / 2
+        var acc = 0L
+        for (i in counts.indices) {
+            acc += counts[i]
+            if (acc >= half) return (i + 0.5) * binWidth
+        }
+        return null
     }
 }
 
@@ -87,8 +113,9 @@ class ElevationEstimator {
     private var baroLpf = Double.NaN
     private var baroLastTS = Double.NaN
     private var baroCount = 0
-    private val vAccs = ArrayList<Double>()
+    private val vAccs = MedianHistogram(VACC_BIN_M, VACC_MAX_M)
     private val regression = DriftRegression()
+    private var samplesWithBaro = 0
 
     var latestAltM: Double? = null
         private set
@@ -121,8 +148,9 @@ class ElevationEstimator {
         }
         val baro = if (!baroLpf.isNaN() && tS - baroLastTS < 2.0) baroLpf else null
         samples.add(ElevationSample(tS, alt, vAccM, baro, speedMps))
+        if (baro != null) samplesWithBaro++
         if (alt != null) {
-            vAccM?.let { vAccs.add(it) }
+            vAccM?.takeIf { it.isFinite() && it >= 0 }?.let { vAccs.add(it) }
             val sm = smoother ?: AltitudeSmoother().also { smoother = it }
             val smoothed = sm.update(tS, alt, (vAccM ?: DEFAULT_VACC_M).coerceAtLeast(0.5))
             latestAltM = smoothed
@@ -148,14 +176,12 @@ class ElevationEstimator {
         return ConfidenceRules.elevation(baroStable(), medianVAcc())
     }
 
-    private fun medianVAcc(): Double? = if (vAccs.isEmpty()) null else Stats.median(vAccs)
+    private fun medianVAcc(): Double? = vAccs.median()
 
     private fun gnssThreshold(): Double = maxOf(3.0, medianVAcc() ?: 3.0)
 
-    private fun baroStable(): Boolean {
-        val withBaro = samples.count { it.baroAltM != null }
-        return baroAvailable && withBaro >= 0.6 * samples.size && withBaro >= 60 && regression.converged()
-    }
+    private fun baroStable(): Boolean =
+        baroAvailable && samplesWithBaro >= 0.6 * samples.size && samplesWithBaro >= 60 && regression.converged()
 
     /** Post-ride computation over the whole ride (uses the final drift/dynamic-pressure regression). */
     fun finish(): ElevationResult {
@@ -202,6 +228,8 @@ class ElevationEstimator {
 
     companion object {
         const val DEFAULT_VACC_M = 8.0
+        private const val VACC_BIN_M = 0.1
+        private const val VACC_MAX_M = 100.0
     }
 }
 

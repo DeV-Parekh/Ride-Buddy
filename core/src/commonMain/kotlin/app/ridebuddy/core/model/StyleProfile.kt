@@ -1,8 +1,11 @@
 package app.ridebuddy.core.model
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 
 /** RidingStyleProfile schemaVersion 1, CONTRACTS §5.3. */
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class RidingStyleProfile(
     val schemaVersion: Int = 1,
@@ -15,10 +18,10 @@ data class RidingStyleProfile(
     val brakingTiming: BrakingTiming,
     val leanUsage: LeanUsage,
     val fatigue: Fatigue,
-    /** Present only for scope RIDE when a baseline exists. */
-    val vsBaseline: VsBaseline? = null,
-    /** Present only for ROLLING scopes when a previous window exists. */
-    val progress: Progress? = null,
+    /** Present only for scope RIDE when a baseline exists (omitted from JSON otherwise, CONTRACTS §5.3). */
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val vsBaseline: VsBaseline? = null,
+    /** Present only for ROLLING scopes when a previous window exists (omitted from JSON otherwise). */
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val progress: Progress? = null,
     val insights: List<Insight>,
 )
 

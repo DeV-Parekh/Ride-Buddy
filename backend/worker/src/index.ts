@@ -26,6 +26,7 @@ import { UpstreamError } from "./supabase/rest";
 import { SERVER_VERSION } from "./version";
 
 export { GroupRide } from "./group/GroupRide";
+export { UserQuota } from "./quota/UserQuota";
 
 type Handler = (c: RequestContext) => Promise<Response>;
 
@@ -117,6 +118,12 @@ export default {
     } catch (error) {
       if (error instanceof ApiError) return errorResponse(error.code, error.message, error.details, error.headers);
       if (error instanceof UpstreamError) {
+        if (!error.retryable) {
+          // A request Supabase rejected (constraint, missing function, bad key) fails the same
+          // way on every retry: INTERNAL, not "retry later".
+          log.error("upstream_rejected", error, { status: error.status, pgCode: error.pgCode });
+          return errorResponse("INTERNAL", "internal error");
+        }
         log.warn("upstream_error", { status: error.status, message: error.message });
         return errorResponse("UPSTREAM_UNAVAILABLE", "a backing service is unavailable; retry later");
       }

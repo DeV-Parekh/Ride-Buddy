@@ -214,10 +214,53 @@ describe("durability across hibernation and reconnects", () => {
     expect(backlog.events.map((e: { sseq: number }) => e.sseq)).toEqual([1, 2, 3, 4, 5].map((i) => lastSeen + i));
     expect(backlog).toMatchObject({ more: false, truncated: false });
 
+    // A resync inside the 10 s backlog cooldown is acked at once; its backlog follows on the
+    // first tick after the cooldown (amendment A10).
     expect(await again.control({ type: "resync", lastSseq: 0 })).toMatchObject({ ok: true });
+    await again.settle(30);
+    expect(again.ofType("backlog")).toHaveLength(1);
+    advance(10_000);
+    await again.barrier(); // runs a tick
     const full = await again.waitFor((f) => f.type === "backlog");
     expect(full.fromSseq).toBe(1);
     expect(full.toSseq).toBe(lastSeen + 5);
+  });
+
+  it("throttles backlog reads per rider across reconnects: cooldown, coalescing and a rows budget", async () => {
+    const { sockets, users, ride } = await liveRide(["Asha", "Bob"]);
+    await runInDurableObject(stub(ride.id), (instance: GroupRide) => {
+      const internal = instance as unknown as { commit(fn: () => unknown[]): unknown[]; appendEvent(now: number, e: object): unknown };
+      internal.commit(() => Array.from({ length: 2000 }, () => internal.appendEvent(now(), { kind: "regroup_cleared", regroupId: "x" })));
+    });
+    let bob = sockets[1]!;
+    const fullReads = () => bob.ofType("backlog").filter((p) => p.fromSseq === 1).length;
+
+    // Read 1 (≈ 2,000 rows).
+    expect(await bob.control({ type: "resync", lastSseq: 0 })).toMatchObject({ ok: true });
+    await bob.waitFor((f) => f.type === "backlog" && f.fromSseq === 1);
+
+    // Reconnecting does not reset the cooldown: both resyncs are acked, and coalesced into one
+    // deferred backlog from the smallest lastSseq once the cooldown has passed (read 2).
+    bob.close();
+    bob = await join(ride.id, users[1]!);
+    expect(await bob.control({ type: "resync", lastSseq: 5 })).toMatchObject({ ok: true });
+    expect(await bob.control({ type: "resync", lastSseq: 0 })).toMatchObject({ ok: true });
+    await bob.settle(30);
+    expect(bob.ofType("backlog")).toHaveLength(0);
+    advance(10_000);
+    await bob.barrier(); // runs a tick
+    await bob.waitFor((f) => f.type === "backlog" && f.fromSseq === 1);
+    await bob.settle(30);
+    expect(fullReads()).toBe(1);
+
+    // Read 3 exhausts the 6,000-row budget for this 10 min window; the next resync is refused.
+    advance(10_000);
+    expect(await bob.control({ type: "resync", lastSseq: 0 })).toMatchObject({ ok: true });
+    await bob.waitFor((f) => f.type === "backlog" && f.fromSseq === 1);
+    advance(10_000);
+    expect(await bob.control({ type: "resync", lastSseq: 0 })).toMatchObject({ ok: false, error: { code: "RATE_LIMITED" } });
+    advance(10 * 60_000);
+    expect(await bob.control({ type: "resync", lastSseq: 0 })).toMatchObject({ ok: true });
   });
 
   it("prunes the event log beyond 2,000 events and reports truncation in backlog pages of ≤ 100", async () => {

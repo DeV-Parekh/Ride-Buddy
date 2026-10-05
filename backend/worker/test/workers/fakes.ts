@@ -38,16 +38,22 @@ export class FakeSupabase {
   requests: Array<{ method: string; path: string; body: unknown }> = [];
   /** Number of upcoming requests to fail with 503. */
   failNext = 0;
+  /** Number of upcoming requests to reject with 400 (a PostgREST client error). */
+  rejectNext = 0;
   jwksFetches = 0;
   /** private.r2_delete_outbox, drained through claim_r2_deletes / complete_r2_deletes. */
   outbox: Array<{ id: number; kind: "OBJECT" | "PREFIX"; r2_key: string; claimed: boolean; attempts: number }> = [];
   databaseBytes = 1_000_000;
+  /** Users without the 18+ confirmation or the group_location_sharing consent (default: both given). */
+  eligibility = new Map<string, { adultConfirmed: boolean; groupLocationSharingConsent: boolean }>();
 
   reset(): void {
+    this.eligibility.clear();
     this.tables = { group_rides: [], group_ride_members: [], group_ride_events: [], ride_raw_segments: [], rides: [], profiles: [] };
     this.deletedUsers = [];
     this.requests = [];
     this.failNext = 0;
+    this.rejectNext = 0;
     this.outbox = [];
     this.databaseBytes = 1_000_000;
   }
@@ -65,6 +71,13 @@ export class FakeSupabase {
         const before = this.outbox.length;
         this.outbox = this.outbox.filter((e) => !ids.includes(e.id));
         return Response.json(before - this.outbox.length);
+      }
+      case "group_ride_eligibility": {
+        // Like private.group_ride_eligibility: no profile means not confirmed.
+        const userId = String(args.p_user_id);
+        const hasProfile = this.table("profiles").some((p) => p.id === userId);
+        const flags = this.eligibility.get(userId) ?? { adultConfirmed: true, groupLocationSharingConsent: true };
+        return Response.json({ adultConfirmed: hasProfile && flags.adultConfirmed, groupLocationSharingConsent: flags.groupLocationSharingConsent });
       }
       case "db_budget":
         return Response.json({ databaseBytes: this.databaseBytes, alertAtBytes: 350 * 1024 * 1024, limitBytes: 500 * 1024 * 1024, largestRelations: [{ relation: "public.rides", bytes: 4096 }] });
@@ -90,6 +103,10 @@ export class FakeSupabase {
     if (this.failNext > 0) {
       this.failNext--;
       return pgError(503, "PGRST000", "unavailable");
+    }
+    if (this.rejectNext > 0) {
+      this.rejectNext--;
+      return pgError(400, "22P02", "invalid input syntax for type integer");
     }
     const admin = /^\/auth\/v1\/admin\/users\/([^/]+)$/.exec(url.pathname);
     if (admin && request.method === "DELETE") {
@@ -164,7 +181,7 @@ export class FakeGoogle {
   sent: FcmSent[] = [];
   tokenRequests = 0;
   /** Per device token: responses to return (consumed in order); default is success. */
-  responses = new Map<string, Array<() => Response>>();
+  responses = new Map<string, Array<() => Response | Promise<Response>>>();
 
   reset(): void {
     this.sent = [];

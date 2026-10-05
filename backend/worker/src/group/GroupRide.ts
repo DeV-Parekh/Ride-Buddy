@@ -23,9 +23,10 @@ import { isUuid, uuidv7 } from "../lib/uuid";
 import { FcmClient, buildGroupPushMessage, parseServiceAccount, pushTtlS, type GroupPushKind } from "../push/fcm";
 import { SupabaseClient } from "../supabase/rest";
 import { archiveRide } from "./archive";
-import { buildBacklogFrames } from "./backlog";
+import { BacklogThrottle, buildBacklogFrames } from "./backlog";
 import {
   newConnection,
+  nextAbusePenalty,
   recordFrameForAbuse,
   recordMalformed,
   toAttachment,
@@ -42,7 +43,7 @@ import {
   errorFrame,
   eventFrame,
   positionsFrame,
-  welcomeFrame,
+  fitWelcome,
   type ClientMessage,
   type MessageOf,
   type PositionItem,
@@ -61,6 +62,7 @@ import type {
   Role,
   StoredEvent,
 } from "./types";
+import { ERASED_DISPLAY_NAME, redactErasedAlert, redactErasedUser, scrubIds } from "./redact";
 import { groupRideView, publicAlert, wirePosition } from "./views";
 
 type AckOutcome = { ok: true; duplicate?: boolean } | { ok: false; error: { code: string; message: string } };
@@ -130,6 +132,7 @@ export class GroupRide extends DurableObject<Env> {
   private fcm: FcmClient | null | undefined = undefined;
 
   private readonly dirtyPositions = new Set<string>();
+  private readonly backlogThrottle = new BacklogThrottle(LIMITS.backlogCooldownMs, LIMITS.backlogRowsPerWindow, LIMITS.backlogWindowMs);
   private lastTickMs = 0;
   private lastFlushMs = 0;
   /** Cached alarm time; `undefined` until read from storage after a wake-up. */
@@ -394,7 +397,11 @@ export class GroupRide extends DurableObject<Env> {
     return rpcOk({ groupRide: groupRideView(this.ride!) });
   }
 
-  /** DPDP erasure (DELETE /v1/me): the member leaves and their personal fields are scrubbed. */
+  /**
+   * DPDP erasure (DELETE /v1/me): the member leaves, their personal fields are scrubbed, and
+   * the retained event log, alerts and regroup points are redacted in place (redact.ts), so
+   * `welcome`, `resync` and `backlog` never replay the rider's name or positions.
+   */
   async eraseUser(userId: string): Promise<RpcResult<{ erased: boolean }>> {
     return this.guarded(() => this.eraseUserNow(userId));
   }
@@ -406,24 +413,47 @@ export class GroupRide extends DurableObject<Env> {
     const now = clock.now();
     if (member.record.leftAtMs === null && this.ride.status === "ACTIVE") this.memberLeaves(now, member, "LEFT");
     for (const alert of [...this.activeAlerts.values()]) {
-      if (alert.subjectUserId === userId) this.clearAlert(now, alert, null, "CANCELLED");
+      if (alert.subjectUserId === userId) this.clearAlert(now, alert, null, "CANCELLED", { keepPendingPushes: false });
     }
     const record = member.record;
     Object.assign(record, {
       erased: true,
-      displayName: "Former rider",
+      displayName: ERASED_DISPLAY_NAME,
       pushToken: null,
       installId: null,
       platform: null,
       appVersion: null,
       lastPos: null,
       styleCard: null,
+      raiseLog: undefined,
     });
-    this.store.saveMember(record);
+    this.store.transaction(() => {
+      this.store.saveMember(record);
+      this.redactStoredHistory(userId);
+    });
+    // Alerts and regroup points held in memory may mention the rider (acks, setBy): reload.
+    this.activeAlerts.clear();
+    for (const alert of this.store.loadActiveAlerts()) this.activeAlerts.set(alert.alertId, alert);
+    this.regroups.clear();
+    for (const regroup of this.store.loadActiveRegroups()) this.regroups.set(regroup.regroupId, regroup);
     this.pushQueue.dropUser(userId);
     this.dirtyPositions.delete(userId);
     await this.scheduleAlarm(now);
     return rpcOk({ erased: true });
+  }
+
+  /** Rewrites every retained event, alert and regroup point that mentions an erased rider. */
+  private redactStoredHistory(userId: string): void {
+    for (const stored of this.store.eventsMentioning(userId)) {
+      this.store.replaceEvent({ ...stored, event: redactErasedUser(stored.event, userId) });
+    }
+    const erased = new Set([userId]);
+    for (const alert of this.store.alertsMentioning(userId)) {
+      const pending = { pending: alert.push.pending.filter((u) => u !== userId) };
+      const aboutUser = alert.subjectUserId === userId || alert.raisedBy === userId;
+      this.store.saveAlert(aboutUser ? redactErasedAlert({ ...alert, push: pending }, userId) : scrubIds({ ...alert, push: pending }, erased));
+    }
+    for (const regroup of this.store.regroupsMentioning(userId)) this.store.saveRegroup(scrubIds(regroup, erased));
   }
 
   async getMetrics(): Promise<GroupRideMetrics> {
@@ -449,6 +479,13 @@ export class GroupRide extends DurableObject<Env> {
     if (!member || member.record.leftAtMs !== null) return httpError(403, "NOT_A_MEMBER", "not a member of this group ride");
 
     const now = clock.now();
+    const penaltyUntilMs = member.record.penaltyUntilMs ?? null;
+    if (penaltyUntilMs !== null && penaltyUntilMs > now) {
+      // A client closed with 4029 that reconnects at once costs one request per attempt
+      // instead of hundreds of billed frames (amendment A10).
+      const retryAfterS = String(Math.ceil((penaltyUntilMs - now) / 1000));
+      return httpError(429, "RATE_LIMITED", "too many frames; reconnect later", { "Retry-After": retryAfterS });
+    }
     const pair = new WebSocketPair();
     const [client, server] = [pair[0], pair[1]];
     this.ctx.acceptWebSocket(server, [userId]);
@@ -476,6 +513,7 @@ export class GroupRide extends DurableObject<Env> {
       return;
     }
     if (recordFrameForAbuse(conn, now)) {
+      this.penalise(conn.userId, now);
       this.closeSocket(ws, 4029, "RATE_LIMITED", "too many frames");
       return;
     }
@@ -499,6 +537,16 @@ export class GroupRide extends DurableObject<Env> {
       this.invalidate();
       safeSend(ws, errorFrame("INTERNAL", "internal error", false));
     }
+  }
+
+  /** Records an abuse penalty on the member (it survives reconnects and evictions). */
+  private penalise(userId: string, now: number): void {
+    const record = this.members.get(userId)?.record;
+    if (!record) return;
+    const penalty = nextAbusePenalty(record.penaltyLevel ?? 0, record.lastPenaltyMs ?? null, now);
+    Object.assign(record, { penaltyLevel: penalty.level, penaltyUntilMs: penalty.untilMs, lastPenaltyMs: now });
+    this.store.saveMember(record);
+    log.warn("group_ride.abuse_penalty", { groupRideId: this.ride?.id, level: penalty.level, untilMs: penalty.untilMs });
   }
 
   override async webSocketClose(ws: WebSocket): Promise<void> {
@@ -598,7 +646,7 @@ export class GroupRide extends DurableObject<Env> {
     }
     // Actions that close sockets run after the ack, so the sender still receives it.
     const member = this.members.get(conn.userId);
-    if (message.type === "resync") this.sendBacklog(ws, message.lastSseq);
+    if (message.type === "resync") this.requestBacklog(ws, conn.userId, message.lastSseq, now);
     else if (message.type === "leave" && member) this.memberLeaves(now, member, "LEFT");
     else if (message.type === "end_ride") this.endRideNow(now, "LEADER", conn.userId);
   }
@@ -624,6 +672,7 @@ export class GroupRide extends DurableObject<Env> {
         this.applyConfigChange(now, { driftThresholdM: message.driftThresholdM, offlineAlertAfterS: message.offlineAlertAfterS });
         return OK;
       case "resync":
+        return this.backlogThrottle.allows(member.record.userId, now) ? OK : fail("RATE_LIMITED", "too many resyncs; retry in a few minutes");
       case "leave":
         return OK;
       case "end_ride":
@@ -678,8 +727,10 @@ export class GroupRide extends DurableObject<Env> {
     if (offlineAlert) this.clearAlert(now, offlineAlert, null, "RESOLVED");
 
     conn.helloDone = true;
+    // Phone clocks can be minutes off (bad NITZ); fixes are mapped to server time with this.
+    conn.clockOffsetMs = Math.min(LIMITS.maxPositionSkewMs, Math.max(0, now - message.tsMs));
     this.writeAttachment(ws, conn, now);
-    const welcome = welcomeFrame({
+    const welcome = fitWelcome({
       ackCseq: message.cseq,
       serverTimeMs: now,
       latestSseq: this.latestSseq,
@@ -689,11 +740,9 @@ export class GroupRide extends DurableObject<Env> {
       activeAlerts: [...this.activeAlerts.values()].map(publicAlert),
       regroupPoints: [...this.regroups.values()].filter((r) => r.active).map(({ active: _active, ...point }) => point),
     });
-    if (utf8Length(welcome) > LIMITS.maxServerFrameBytes) {
-      log.warn("group_ride.welcome_oversize", { groupRideId: ride.id, bytes: utf8Length(welcome) });
-    }
-    safeSend(ws, welcome);
-    if (message.lastSseq > 0 && message.lastSseq < this.latestSseq) this.sendBacklog(ws, message.lastSseq);
+    if (welcome.trimmed) log.warn("group_ride.welcome_trimmed", { groupRideId: ride.id, bytes: utf8Length(welcome.frame), steps: welcome.trimmed });
+    safeSend(ws, welcome.frame);
+    if (message.lastSseq > 0 && this.backlogThrottle.allows(record.userId, now)) this.requestBacklog(ws, record.userId, message.lastSseq, now);
   }
 
   private onPosition(ws: WebSocket, conn: Connection, now: number, message: MessageOf<"pos">): void {
@@ -707,7 +756,13 @@ export class GroupRide extends DurableObject<Env> {
       return;
     }
     const previous = member.record.lastPos;
-    if ((previous && message.tsMs <= previous.tsMs) || Math.abs(message.tsMs - now) > LIMITS.maxPositionSkewMs) {
+    const serverFixMs = Math.min(now, message.tsMs + conn.clockOffsetMs);
+    // Fixes are ordered by the phone's fix time, except after a fix stamped more than 5 s in
+    // the future (a phone clock that then corrected itself): that one must not freeze the
+    // rider on everyone's map until the clock catches up.
+    const previousAheadMs = previous?.serverFixMs === undefined ? 0 : previous.tsMs + conn.clockOffsetMs - previous.serverFixMs;
+    const outOfOrder = previous !== null && message.tsMs <= previous.tsMs && previousAheadMs <= LIMITS.futureFixToleranceMs;
+    if (outOfOrder || Math.abs(message.tsMs - now) > LIMITS.maxPositionSkewMs) {
       if (now - conn.lastStalePositionErrorMs >= LIMITS.errorRepeatIntervalMs) {
         conn.lastStalePositionErrorMs = now;
         safeSend(ws, errorFrame("STALE_POSITION", "position is older than the last one or too far from server time", false));
@@ -726,6 +781,7 @@ export class GroupRide extends DurableObject<Env> {
       moving: message.moving,
       batteryPct: message.batteryPct,
       placement: message.placement,
+      serverFixMs,
     };
     member.record.lastPos = pos;
     member.posChangedSinceSnapshot = true;
@@ -738,9 +794,17 @@ export class GroupRide extends DurableObject<Env> {
     const existing = this.activeAlerts.get(message.alertId) ?? this.store.getAlert(message.alertId);
     if (existing) return existing.raisedBy === userId && existing.kind === "STOP_REQUEST" ? DUPLICATE : fail("CONFLICT", "alertId already used");
     const active = [...this.activeAlerts.values()];
-    if (active.filter((a) => a.kind === "STOP_REQUEST" || a.kind === "SOS").length >= LIMITS.maxActiveClientAlerts) {
+    if (active.filter((a) => a.kind === "STOP_REQUEST").length >= LIMITS.maxActiveClientAlerts) {
       return fail("LIMIT_EXCEEDED", "too many active alerts");
     }
+    // Each stop request is pushed to every rider who is not online, so it has a budget that
+    // survives reconnects (amendment A10).
+    const raises = this.recentRaises(member.record, now);
+    if (raises.stop.length >= LIMITS.stopRequestsPerWindow) {
+      return fail("RATE_LIMITED", "too many stop requests; wait a few minutes");
+    }
+    raises.stop.push(now);
+    this.store.saveMember(member.record);
     // One active stop request per member: the new one replaces the old (CONTRACTS §7.5).
     for (const old of active) {
       if (old.kind === "STOP_REQUEST" && old.subjectUserId === userId) this.clearAlert(now, old, userId, "CANCELLED");
@@ -767,7 +831,20 @@ export class GroupRide extends DurableObject<Env> {
     const userId = member.record.userId;
     const existing = this.activeAlerts.get(message.alertId) ?? this.store.getAlert(message.alertId);
     if (existing) return existing.raisedBy === userId && existing.kind === "SOS" ? DUPLICATE : fail("CONFLICT", "alertId already used");
-    // SOS is never refused for the active-alert limit: safety first.
+    // An SOS is never refused (safety first), but it cannot be used to flood the group
+    // (amendment A10): a rider has at most one active SOS, a new one superseding the old with
+    // the newer location, and only the first few per 10 min are pushed. Pushes still pending
+    // for the superseded SOS are dropped only when the new one is pushed instead.
+    const raises = this.recentRaises(member.record, now);
+    const pushed = raises.sos.length < LIMITS.sosPushesPerWindow;
+    if (pushed) {
+      raises.sos.push(now);
+      this.store.saveMember(member.record);
+    }
+    for (const old of [...this.activeAlerts.values()]) {
+      if (old.kind !== "SOS" || old.subjectUserId !== userId) continue;
+      this.clearAlert(now, old, userId, "CANCELLED", { keepPendingPushes: !pushed });
+    }
     const details: Record<string, unknown> = { kind: message.kind, hAccM: message.hAccM };
     if (message.details?.peakAccelMps2 != null) details.peakAccelMps2 = message.details.peakAccelMps2;
     if (message.details?.speedBeforeMps != null) details.speedBeforeMps = message.details.speedBeforeMps;
@@ -785,7 +862,7 @@ export class GroupRide extends DurableObject<Env> {
         ackedBy: [],
         active: true,
       },
-      "SOS",
+      pushed ? "SOS" : null,
     );
     return OK;
   }
@@ -890,6 +967,14 @@ export class GroupRide extends DurableObject<Env> {
     return OK;
   }
 
+  /** The member's raise log trimmed to the current window (mutated in place on the record). */
+  private recentRaises(record: MemberRecord, now: number): { sos: number[]; stop: number[] } {
+    const log = record.raiseLog ?? { sos: [], stop: [] };
+    const recent = (times: number[]) => times.filter((t) => now - t < LIMITS.raiseWindowMs);
+    record.raiseLog = { sos: recent(log.sos), stop: recent(log.stop) };
+    return record.raiseLog;
+  }
+
   private malformed(ws: WebSocket, conn: Connection, now: number, cseq: number | null, message: string): void {
     if (cseq !== null) safeSend(ws, ackFrame(cseq, fail("BAD_MESSAGE", message)));
     else safeSend(ws, errorFrame("BAD_MESSAGE", message, false));
@@ -916,12 +1001,25 @@ export class GroupRide extends DurableObject<Env> {
     }
   }
 
-  private clearAlert(now: number, alert: AlertRecord, clearedBy: string | null, reason: ClearReason): void {
-    Object.assign(alert, { active: false, clearedAtMs: now, clearedBy, clearReason: reason, push: { pending: [] } });
-    this.activeAlerts.delete(alert.alertId);
+  private clearAlert(
+    now: number,
+    alert: AlertRecord,
+    clearedBy: string | null,
+    reason: ClearReason,
+    options: { keepPendingPushes?: boolean } = {},
+  ): void {
     // Pending pushes for a cleared SOS still go out (the subject may have been helped, but
     // members offline when it was raised should still learn of it); others are dropped.
-    if (alert.kind !== "SOS") this.pushQueue.dropAlert(alert.alertId);
+    const keepPushes = options.keepPendingPushes ?? alert.kind === "SOS";
+    Object.assign(alert, {
+      active: false,
+      clearedAtMs: now,
+      clearedBy,
+      clearReason: reason,
+      push: { pending: keepPushes ? alert.push.pending : [] },
+    });
+    this.activeAlerts.delete(alert.alertId);
+    if (!keepPushes) this.pushQueue.dropAlert(alert.alertId);
     const events = this.commit(() => {
       this.store.saveAlert(alert);
       return [this.appendEvent(now, { kind: "alert_cleared", alertId: alert.alertId, clearedBy, reason })];
@@ -1036,12 +1134,16 @@ export class GroupRide extends DurableObject<Env> {
       this.store.saveRide(ride);
       return [this.appendEvent(now, { kind: "ride_ended", endedBy, reason })];
     });
+    // Push recipients follow CONTRACTS §7.5: not ONLINE (an online rider just got `ride_ended`
+    // on the socket) and not the rider who ended it. Decided before the sockets close.
+    const online = new Set([...this.members.values()].filter((m) => this.presenceOf(m, now) === "ONLINE").map((m) => m.record.userId));
     this.broadcast(events);
     for (const ws of this.ctx.getWebSockets()) this.closeSocket(ws, 4011, "RIDE_ENDED", null);
     for (const member of this.members.values()) {
       member.online = false;
       const record = member.record;
       if (record.leftAtMs !== null || record.erased || !record.pushToken) continue;
+      if (online.has(record.userId) || record.userId === endedBy) continue;
       this.pushQueue.enqueue({
         alertId: ride.id,
         kind: "RIDE_ENDED",
@@ -1096,6 +1198,7 @@ export class GroupRide extends DurableObject<Env> {
     this.evaluateDrift(now);
     this.expireStopRequests(now);
     this.flushPositions(now);
+    this.sendDeferredBacklogs(now);
     this.snapshotPositions(now);
     this.checkLifecycle(now);
     if (this.ride?.status === "ACTIVE") this.runPushes(now);
@@ -1159,7 +1262,12 @@ export class GroupRide extends DurableObject<Env> {
     const config = ride.config;
     const input = [...this.members.values()]
       .filter((m) => m.record.leftAtMs === null)
-      .map((m) => ({ userId: m.record.userId, joinOrder: m.record.joinOrder, connected: m.online, pos: m.record.lastPos }));
+      .map((m) => {
+        const pos = m.record.lastPos;
+        // Fix age is measured on the server clock (see LivePosition.serverFixMs).
+        const driftPos = pos === null ? null : { ...pos, tsMs: pos.serverFixMs ?? pos.tsMs };
+        return { userId: m.record.userId, joinOrder: m.record.joinOrder, connected: m.online, pos: driftPos };
+      });
     const result = this.drift.evaluate(now, input, ride.leaderUserId, {
       thresholdM: config.driftThresholdM,
       clearRatio: config.driftClearRatio,
@@ -1359,9 +1467,10 @@ export class GroupRide extends DurableObject<Env> {
         if (!member || !record?.pushToken || record.leftAtMs !== null || !stillRelevant) return markDone(job);
         if (job.kind !== "RIDE_ENDED" && this.presenceOf(member, clock.now()) === "ONLINE") return markDone(job);
         const text = this.pushText(job, alert);
+        const sentToken = record.pushToken;
         const outcome = await fcm.send(
           buildGroupPushMessage({
-            token: record.pushToken,
+            token: sentToken,
             groupRideId: ride.id,
             alertId: job.alertId,
             kind: job.kind,
@@ -1374,7 +1483,9 @@ export class GroupRide extends DurableObject<Env> {
           case "sent":
             return markDone(job);
           case "drop_token":
-            if (record.pushToken) {
+            // A `hello` may have stored a fresh token while this request was in flight
+            // (tokens rotate exactly when the old one becomes UNREGISTERED): keep that one.
+            if (record.pushToken === sentToken) {
               record.pushToken = null;
               this.store.saveMember(record);
             }
@@ -1641,10 +1752,28 @@ export class GroupRide extends DurableObject<Env> {
     }
   }
 
-  private sendBacklog(ws: WebSocket, lastSseq: number): void {
-    if (lastSseq >= this.latestSseq) return;
+  /** Sends the missed events now, or once the user's backlog cooldown has passed. */
+  private requestBacklog(ws: WebSocket, userId: string, lastSseq: number, now: number): void {
+    if (lastSseq >= this.latestSseq) return; // nothing missed: no read at all
+    if (this.backlogThrottle.request(userId, lastSseq, now) === "send") this.sendBacklog(ws, userId, lastSseq, now);
+  }
+
+  /** Deferred backlogs (resyncs coalesced during the cooldown) go to the user's live socket. */
+  private sendDeferredBacklogs(now: number): void {
+    for (const { userId, lastSseq } of this.backlogThrottle.due(now)) {
+      const ws = this.ctx.getWebSockets(userId).find((s) => {
+        const conn = this.connectionOf(s, now);
+        return conn.helloDone && !conn.closing && s.readyState === WebSocket.OPEN;
+      });
+      if (!ws || lastSseq >= this.latestSseq) this.backlogThrottle.cancelPending(userId);
+      else this.sendBacklog(ws, userId, lastSseq, now);
+    }
+  }
+
+  private sendBacklog(ws: WebSocket, userId: string, lastSseq: number, now: number): void {
     const from = lastSseq + 1;
     const events = this.store.eventsFrom(from, LIMITS.maxEventsRetained + LIMITS.eventPruneSlack);
+    this.backlogThrottle.recordSent(userId, events.length, now);
     for (const frame of buildBacklogFrames(events, from, this.oldestSseq, LIMITS.backlogMaxEvents, LIMITS.maxServerFrameBytes)) {
       safeSend(ws, frame);
     }
@@ -1785,9 +1914,9 @@ function safeSend(ws: WebSocket, data: string): void {
   }
 }
 
-function httpError(status: number, code: ErrorCode, message: string): Response {
+function httpError(status: number, code: ErrorCode, message: string, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify({ error: { code, message, details: {} } }), {
     status,
-    headers: { "content-type": "application/json; charset=utf-8" },
+    headers: { "content-type": "application/json; charset=utf-8", ...headers },
   });
 }

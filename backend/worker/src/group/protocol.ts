@@ -2,7 +2,8 @@
  * Live WebSocket protocol v1 (CONTRACTS §7): client frame schemas and server frame builders.
  */
 import { bool, int, maybe, num, object, oneOf, optional, parse, text, uuid, type Infer, type Issue, type Schema } from "../lib/schema";
-import { CONFIG_BOUNDS } from "./limits";
+import { utf8Length } from "../lib/text";
+import { CONFIG_BOUNDS, LIMITS } from "./limits";
 import {
   PLACEMENTS,
   SIGNAL_CODES,
@@ -105,8 +106,9 @@ const schemas = {
   regroup_clear: object({ cseq, regroupId: uuid() }),
   config_update: object({
     cseq,
-    driftThresholdM: optional(num(CONFIG_BOUNDS.driftThresholdM)),
-    offlineAlertAfterS: optional(num(CONFIG_BOUNDS.offlineAlertAfterS)),
+    // Integers: group_rides.drift_threshold_m is an integer column (CONTRACTS §10).
+    driftThresholdM: optional(int(CONFIG_BOUNDS.driftThresholdM)),
+    offlineAlertAfterS: optional(int(CONFIG_BOUNDS.offlineAlertAfterS)),
   }),
   resync: object({ cseq, lastSseq: int({ min: 0 }) }),
   leave: object({ cseq }),
@@ -206,6 +208,22 @@ export interface WelcomeInput {
 
 export function welcomeFrame(input: WelcomeInput): string {
   return JSON.stringify({ type: "welcome", protocol: 1, ...input });
+}
+
+/**
+ * The welcome frame within the 64 KiB server-frame limit (CONTRACTS §7.2). Safety data
+ * (active alerts, positions of current members) is never dropped. When the snapshot is too
+ * big, the least essential parts go first: shared style cards (also in `style_card_shared`
+ * events and in Supabase), then members who have left. `trimmed` names what was dropped.
+ */
+export function fitWelcome(input: WelcomeInput, maxBytes = LIMITS.maxServerFrameBytes): { frame: string; trimmed: string | null } {
+  let frame = welcomeFrame(input);
+  if (utf8Length(frame) <= maxBytes) return { frame, trimmed: null };
+  const withoutCards = { ...input, members: input.members.map((m) => ({ ...m, styleCard: null })) };
+  frame = welcomeFrame(withoutCards);
+  if (utf8Length(frame) <= maxBytes) return { frame, trimmed: "styleCards" };
+  frame = welcomeFrame({ ...withoutCards, members: withoutCards.members.filter((m) => m.status !== "LEFT") });
+  return { frame, trimmed: utf8Length(frame) <= maxBytes ? "styleCards,leftMembers" : "styleCards,leftMembers,oversize" };
 }
 
 export interface PositionItem extends WirePosition {

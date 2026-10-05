@@ -51,7 +51,7 @@ internal class RidePipeline(private val config: RideConfig) {
     val speed = SpeedFilter()
     val lag = GnssLagEstimator(config.gnssSpeedLagPriorS)
     val placementDetector = PlacementDetector(config.declaredPlacement)
-    private val changeDetector = PlacementChangeDetector()
+    val changeDetector = PlacementChangeDetector()
     val elevation = ElevationEstimator()
     val gnss = GnssTracker(config.bootToUtcOffsetNs)
     val motion = MotionTracker()
@@ -573,10 +573,12 @@ internal class RidePipeline(private val config: RideConfig) {
         }
         val upright = down != null && (steadyStraight || still)
         var placementChanged = down != null && changeDetector.onTick(dt, down, upright)
-        // Rotation relative to the bike: needs the forward axis to remove the bike's own roll.
-        if (!placementChanged && omega != null && down != null && xHat != null && !yawRate.isNaN()) {
-            val residual = omega - down * yawRate - xHat * leanRate
-            placementChanged = changeDetector.onRotation(dt, residual)
+        // Rotation that tilts the phone relative to the bike about the lateral axis: the horizontal angular rate
+        // without its component about the forward axis (bike roll, a bag's sideways swing). Rotation about the
+        // vertical cannot be told apart from the bike yawing with the phone's gyro alone; a pure twist in the pocket
+        // is absorbed by the forward-axis regression's forgetting instead.
+        if (!placementChanged && omegaH != null && xHat != null) {
+            placementChanged = changeDetector.onRotation(dt, omegaH - xHat * (omegaH dot xHat))
         }
         if (placementChanged) onPlacementStepChange(endNs)
         if (placementDetector.placement != lastPlacement) {

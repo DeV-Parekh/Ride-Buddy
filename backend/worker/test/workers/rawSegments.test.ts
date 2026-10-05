@@ -1,7 +1,9 @@
 import { env } from "cloudflare:workers";
+import { runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { DAILY_QUOTAS } from "../../src/quota/UserQuota";
 import { google, supabase } from "./fakes";
-import { api, createRide, freezeTime, joinRide, newUser, realTime, stub, type TestUser } from "./helpers";
+import { advance, api, createRide, freezeTime, joinRide, newId, newUser, realTime, stub, type TestUser } from "./helpers";
 
 const RIDE = "0192f3e8-0000-7000-8000-00000000abcd";
 const SHA = "a".repeat(64);
@@ -25,6 +27,7 @@ afterEach(() => realTime());
 describe("POST /v1/rides/{rideId}/raw-segments", () => {
   it("returns a presigned PUT scoped to the caller's prefix with the headers the client must send", async () => {
     const user = await newUser();
+    supabase.table("rides").push({ id: RIDE, user_id: user.userId });
     const res = await api("POST", `/v1/rides/${RIDE}/raw-segments`, {
       user,
       body: { segmentIndex: 3, sizeBytes: 1_048_576, sha256: SHA, formatVersion: "1.0", contentMd5: "1B2M2Y8AsgTpgAmY7PhCfg==" },
@@ -50,6 +53,61 @@ describe("POST /v1/rides/{rideId}/raw-segments", () => {
     expect(bad.body.error.details.fields.sort()).toEqual(["contentMd5", "formatVersion", "segmentIndex", "sha256"]);
     expect((await api("POST", `/v1/rides/../../etc/raw-segments`, { user, body: base })).status).toBe(404);
     expect((await api("POST", `/v1/rides/not-a-uuid/raw-segments`, { user, body: base })).status).toBe(404);
+  });
+});
+
+describe("raw upload guards (amendment A11)", () => {
+  const body = (segmentIndex: number, sizeBytes: number) => ({ segmentIndex, sizeBytes, sha256: SHA, formatVersion: "1.0", contentMd5: "1B2M2Y8AsgTpgAmY7PhCfg==" });
+
+  it("signs nothing for a ride the caller has not submitted (or that belongs to someone else)", async () => {
+    const owner = await newUser();
+    const other = await newUser();
+    supabase.table("rides").push({ id: RIDE, user_id: owner.userId });
+    const res = await api("POST", `/v1/rides/${RIDE}/raw-segments`, { user: other, body: body(0, 10) });
+    expect(res.status).toBe(409);
+    expect(res.body.error.code).toBe("RIDE_NOT_SYNCED");
+    const unknown = await api("POST", `/v1/rides/0192f3e8-0000-7000-8000-00000000ffff/raw-segments`, { user: owner, body: body(0, 10) });
+    expect(unknown.status).toBe(409);
+  });
+
+  it("caps the bytes one user can presign per UTC day; re-signing the same segment does not count twice", async () => {
+    const user = await newUser();
+    supabase.table("rides").push({ id: RIDE, user_id: user.userId });
+    const max = 33_554_432;
+    // 768 MiB / 32 MiB = 24 full-size segments per day.
+    for (let i = 0; i < 24; i++) {
+      expect((await api("POST", `/v1/rides/${RIDE}/raw-segments`, { user, body: body(i, max) })).status).toBe(200);
+    }
+    expect((await api("POST", `/v1/rides/${RIDE}/raw-segments`, { user, body: body(0, max) })).status).toBe(200);
+    const refused = await api("POST", `/v1/rides/${RIDE}/raw-segments`, { user, body: body(24, max) });
+    expect(refused.status).toBe(429);
+    expect(refused.body.error).toMatchObject({ code: "RATE_LIMITED", details: { limit: "rawBytesPerDay" } });
+    const retryAfter = Number(refused.headers.get("Retry-After"));
+    expect(retryAfter).toBeGreaterThan(0);
+    expect(retryAfter).toBeLessThanOrEqual(86_400);
+    // A new UTC day starts a new budget.
+    advance(retryAfter * 1000);
+    expect((await api("POST", `/v1/rides/${RIDE}/raw-segments`, { user, body: body(24, max) })).status).toBe(200);
+  });
+});
+
+describe("UserQuota object", () => {
+  it("counts distinct raw objects and group rides per UTC day, and erase() forgets everything", async () => {
+    const quota = env.USER_QUOTA.getByName(newId());
+    const t = Date.UTC(2026, 9, 5, 12);
+    for (let i = 0; i < DAILY_QUOTAS.rawObjectsPerDay; i++) {
+      expect(await quota.consume({ kind: "raw_object", key: `k${i}`, bytes: 1, nowMs: t })).toEqual({ ok: true });
+    }
+    expect(await quota.consume({ kind: "raw_object", key: "k0", bytes: 1, nowMs: t })).toEqual({ ok: true });
+    expect(await quota.consume({ kind: "raw_object", key: "new", bytes: 1, nowMs: t })).toMatchObject({ ok: false, limit: "rawObjectsPerDay", retryAfterS: 12 * 3600 });
+    for (let i = 0; i < DAILY_QUOTAS.groupRidesPerDay; i++) {
+      expect((await quota.consume({ kind: "group_ride", key: `r${i}`, nowMs: t })).ok).toBe(true);
+    }
+    expect(await quota.consume({ kind: "group_ride", key: "r-extra", nowMs: t })).toMatchObject({ ok: false, limit: "groupRidesPerDay" });
+    expect((await quota.consume({ kind: "group_ride", key: "r-extra", nowMs: t + 12 * 3600_000 })).ok).toBe(true);
+    await quota.erase();
+    const rows = await runInDurableObject(quota, (_instance, state) => state.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table'").toArray());
+    expect(rows).toEqual([]);
   });
 });
 

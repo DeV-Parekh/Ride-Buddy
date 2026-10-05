@@ -25,6 +25,24 @@ export const LIMITS = {
   /** Close 4029 when a connection sends more than 3× the combined limit over a 60 s window. */
   abuseWindowMs: 60_000,
   abuseFrameLimit: 3 * (2 * 60 + 20),
+  /** After a 4029 close, upgrades are refused (429) for 60 s, doubling per repeat up to 15 min. */
+  abusePenaltyBaseMs: 60_000,
+  abusePenaltyMaxMs: 15 * 60_000,
+  /** A 4029 more than this long after the previous one starts again at 60 s. */
+  abusePenaltyResetMs: 3600_000,
+  /** Per-member raise budget over a sliding 10 min, kept on the member record (survives reconnects). */
+  raiseWindowMs: 10 * 60_000,
+  /** SOS raises that are pushed per window; further ones are still accepted, but not pushed. */
+  sosPushesPerWindow: 3,
+  /** Stop requests per window; further ones are refused with RATE_LIMITED. */
+  stopRequestsPerWindow: 6,
+  /** At most one backlog read per user per 10 s; a resync inside the cooldown is deferred. */
+  backlogCooldownMs: 10_000,
+  /** Backlog rows one user may read per 10 min (3 full backlogs); beyond that resync is refused. */
+  backlogRowsPerWindow: 6_000,
+  backlogWindowMs: 10 * 60_000,
+  /** A pos may be at most this far ahead of the previous fix's server time to reset ordering. */
+  futureFixToleranceMs: 5_000,
   malformedWindowMs: 60_000,
   malformedLimit: 10,
   helloTimeoutMs: 10_000,

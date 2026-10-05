@@ -47,6 +47,12 @@ export interface LivePosition {
   moving: boolean;
   batteryPct: number | null;
   placement: Placement | null;
+  /**
+   * The fix time on the server's clock: min(receive time, tsMs + the connection's clock
+   * offset). Freshness and uncertainty use it, so a phone clock that runs ahead or behind
+   * neither keeps a frozen fix "fresh" nor makes a live rider look stale. Never sent.
+   */
+  serverFixMs?: number;
 }
 
 /** Position as shown to other riders (`MemberState.pos`, `positions.items`). */

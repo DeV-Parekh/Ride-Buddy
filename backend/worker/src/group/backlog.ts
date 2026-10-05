@@ -56,3 +56,79 @@ export function buildBacklogFrames(
   });
   return frames;
 }
+
+interface BacklogUserState {
+  lastSentMs: number;
+  windowStartMs: number;
+  rowsInWindow: number;
+  /** Smallest `lastSseq` of the resyncs deferred by the cooldown; null when none is waiting. */
+  pendingLastSseq: number | null;
+}
+
+/**
+ * Bounds the SQLite rows a single rider can make the object read through `hello`/`resync`
+ * backlogs (rows read are an account-wide daily allowance, research §1.1): at most one backlog
+ * per user per cooldown, later requests inside the cooldown are coalesced into one deferred
+ * backlog, and a per-user rows budget per window refuses further resyncs. State is per user,
+ * not per socket, so reconnecting does not reset it (it does reset on eviction, which is rare).
+ */
+export class BacklogThrottle {
+  private readonly users = new Map<string, BacklogUserState>();
+
+  constructor(
+    private readonly cooldownMs: number,
+    private readonly rowsPerWindow: number,
+    private readonly windowMs: number,
+  ) {}
+
+  /** False when the user has spent this window's rows budget. */
+  allows(userId: string, nowMs: number): boolean {
+    const state = this.users.get(userId);
+    if (!state) return true;
+    this.rollWindow(state, nowMs);
+    return state.rowsInWindow < this.rowsPerWindow;
+  }
+
+  /** "send" now, or "deferred" (coalesced into the pending backlog) during the cooldown. */
+  request(userId: string, lastSseq: number, nowMs: number): "send" | "deferred" {
+    const state = this.users.get(userId);
+    if (!state || nowMs - state.lastSentMs >= this.cooldownMs) return "send";
+    state.pendingLastSseq = Math.min(state.pendingLastSseq ?? lastSseq, lastSseq);
+    return "deferred";
+  }
+
+  recordSent(userId: string, rowsRead: number, nowMs: number): void {
+    let state = this.users.get(userId);
+    if (!state) {
+      state = { lastSentMs: nowMs, windowStartMs: nowMs, rowsInWindow: 0, pendingLastSseq: null };
+      this.users.set(userId, state);
+    }
+    this.rollWindow(state, nowMs);
+    state.lastSentMs = nowMs;
+    state.rowsInWindow += rowsRead;
+    state.pendingLastSseq = null;
+  }
+
+  /** Deferred backlogs whose cooldown has passed (they stay pending until recordSent). */
+  due(nowMs: number): Array<{ userId: string; lastSseq: number }> {
+    const out: Array<{ userId: string; lastSseq: number }> = [];
+    for (const [userId, state] of this.users) {
+      if (state.pendingLastSseq !== null && nowMs - state.lastSentMs >= this.cooldownMs) {
+        out.push({ userId, lastSseq: state.pendingLastSseq });
+      }
+    }
+    return out;
+  }
+
+  cancelPending(userId: string): void {
+    const state = this.users.get(userId);
+    if (state) state.pendingLastSseq = null;
+  }
+
+  private rollWindow(state: BacklogUserState, nowMs: number): void {
+    if (nowMs - state.windowStartMs >= this.windowMs) {
+      state.windowStartMs = nowMs;
+      state.rowsInWindow = 0;
+    }
+  }
+}

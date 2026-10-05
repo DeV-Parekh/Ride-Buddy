@@ -1,6 +1,9 @@
 /**
- * Raw ride segment upload/download (CONTRACTS §6.5, §8; amendment A1). Object keys live under
- * the caller's own prefix raw/{userId}/, so no ride lookup is needed to authorise a URL.
+ * Raw ride segment upload/download (CONTRACTS §6.5, §8; amendments A1, A11). Object keys live
+ * under the caller's own prefix raw/{userId}/. An upload URL is signed only for a ride the
+ * caller has already submitted (`rides` row, ARCHITECTURE §2.1 step 6: summary first, then
+ * raw files) and within the caller's daily raw-upload quota, so one account cannot fill the
+ * shared 10 GB of R2, and an erased account (rides cascade-deleted) cannot leave orphans.
  */
 import { ApiError, jsonResponse } from "../lib/errors";
 import { array, int, literal, object, optional, text } from "../lib/schema";
@@ -15,7 +18,7 @@ import {
   storedMd5Hex,
 } from "../r2/presign";
 import { eq } from "../supabase/rest";
-import { r2CredentialsFor, readBody, supabaseFor, type RequestContext } from "./request";
+import { consumeQuota, r2CredentialsFor, readBody, supabaseFor, type RequestContext } from "./request";
 
 /** CONTRACTS §6.5: segments are ≤ 16 MiB; the server accepts ≤ 32 MiB. */
 export const MAX_SEGMENT_BYTES = 33_554_432;
@@ -51,6 +54,8 @@ export async function presignSegmentUpload(c: RequestContext): Promise<Response>
     throw new ApiError("PAYLOAD_TOO_LARGE", `segments are limited to ${MAX_SEGMENT_BYTES} bytes`, { maxBytes: MAX_SEGMENT_BYTES });
   }
   const objectKey = rawSegmentKey(c.user.userId, rideId, body.segmentIndex);
+  await assertOwnRide(c, rideId);
+  await consumeQuota(c.env, c.user.userId, { kind: "raw_object", key: objectKey, bytes: body.sizeBytes, nowMs: c.nowMs });
   const signed = await presignPut(r2CredentialsFor(c.env), {
     key: objectKey,
     contentLength: body.sizeBytes,
@@ -116,9 +121,8 @@ export async function completeSegmentUpload(c: RequestContext): Promise<Response
     throw new ApiError("UPLOAD_INCOMPLETE", "some segments are missing or do not match", { segments: problems });
   }
 
+  await assertOwnRide(c, rideId);
   const supabase = supabaseFor(c.env);
-  const rides = await supabase.select("rides", `${eq("id", rideId)}&${eq("user_id", c.user.userId)}&select=id`);
-  if (rides.length === 0) throw new ApiError("RIDE_NOT_SYNCED", "submit the ride summary before completing the upload");
 
   const rows = body.segments.map((segment) => {
     const objectKey = rawSegmentKey(c.user.userId, rideId, segment.segmentIndex);
@@ -136,6 +140,12 @@ export async function completeSegmentUpload(c: RequestContext): Promise<Response
   return jsonResponse(200, {
     segments: rows.map((row) => ({ segmentIndex: row.segment_index, objectKey: row.object_key, verified: true })),
   });
+}
+
+/** 409 RIDE_NOT_SYNCED unless the caller owns a submitted ride with this id. */
+async function assertOwnRide(c: RequestContext, rideId: string): Promise<void> {
+  const rides = await supabaseFor(c.env).select("rides", `${eq("id", rideId)}&${eq("user_id", c.user.userId)}&select=id`);
+  if (rides.length === 0) throw new ApiError("RIDE_NOT_SYNCED", "submit the ride summary before uploading raw segments");
 }
 
 export async function presignSegmentDownload(c: RequestContext): Promise<Response> {

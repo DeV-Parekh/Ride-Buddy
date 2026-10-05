@@ -16,6 +16,11 @@ export class UpstreamError extends Error {
     super(message);
   }
 
+  /** Worth retrying later: network failures, 5xx, 408 and 429. Other 4xx fail the same way again. */
+  get retryable(): boolean {
+    return this.status >= 500 || this.status === 408 || this.status === 429 || this.status < 400;
+  }
+
   get isUniqueViolation(): boolean {
     return this.status === 409 && this.pgCode === "23505";
   }

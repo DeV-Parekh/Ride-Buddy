@@ -111,6 +111,22 @@ class StreamRobustnessTest {
     }
 
     @Test
+    fun aFixMoreThanTheAllowedLatenessLateIsDroppedAndReported() {
+        val (samples, end) = delivered
+        val reference = process(samples, end)
+        assertTrue(DataQualityNote.LATE_SAMPLES_DROPPED !in reference.summary.dataQuality.notes)
+        // Deliver one fix 8 s after its time (CONTRACTS §2 allows up to 2 s).
+        val list = samples.toMutableList()
+        val i = list.indexOfFirst { it is GnssFix && tNs(it) > tNs(list.first()) + 100_000_000_000L }
+        val fix = list.removeAt(i)
+        val j = list.indexOfFirst { tNs(it) > tNs(fix) + 8_000_000_000L }
+        list.add(j, fix)
+        val r = process(list, end)
+        assertTrue(DataQualityNote.LATE_SAMPLES_DROPPED in r.summary.dataQuality.notes)
+        assertTrue(abs(r.summary.distanceM.value!! - reference.summary.distanceM.value!!) < 0.002 * reference.summary.distanceM.value!!)
+    }
+
+    @Test
     fun pauseExcludesTimeAndIgnoresSamples() {
         val (samples, end) = delivered
         val startNs = tNs(samples.first())
