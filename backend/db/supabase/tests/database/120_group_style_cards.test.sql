@@ -3,7 +3,7 @@
 -- among riders with at least medium confidence, and only when 2+ riders are eligible.
 begin;
 set local search_path = extensions, public;
-select plan(13);
+select plan(16);
 
 select tests.remember('lead', tests.create_user('Lead'));
 select tests.remember('r2', tests.create_user('Second'));
@@ -92,6 +92,22 @@ select throws_ok(format('select * from public.get_group_style_cards(%L)', tests.
 select tests.authenticate_as(tests.id('r2'));
 select is_empty($$select 1 from public.rides where user_id <> tests.id('r2')$$,
                 'co-members still cannot read each other''s ride rows');
+
+-- Withdrawing ride_recording consent stops sharing (DPDP §6(4)): the card is empty, the route is
+-- gone and the rider no longer takes part in the comparative highlights.
+select tests.as_postgres();
+insert into public.consents (user_id, purpose, granted, notice_version) values (tests.id('r3'), 'ride_recording', false, 'test-2');
+select tests.authenticate_as(tests.id('r2'));
+select results_eq(
+  format('select ride_id, bands, highlights from public.get_group_style_cards(%L) where user_id = %L', tests.id('group'), tests.id('r3')),
+  $$values (null::uuid, null::jsonb, null::text[])$$,
+  'a rider who withdrew ride_recording consent shows an empty card');
+select is(
+  (select highlights from public.get_group_style_cards(tests.id('group')) where user_id = tests.id('lead')),
+  array['SMOOTHEST_BRAKING', 'SMOOTHEST_ACCELERATION', 'MOST_CONSISTENT_CORNERS', 'PERSONAL_BEST_BRAKING_SMOOTHNESS'],
+  'the remaining riders'' highlights are computed without them');
+select is((select route_shared from public.get_group_ride_routes(tests.id('group')) where user_id = tests.id('r3')), null,
+          'and their route is no longer shared');
 
 select * from finish();
 rollback;

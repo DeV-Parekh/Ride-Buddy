@@ -2,7 +2,7 @@
 -- ownership, consent gates, generated columns, storage rounding, cascades.
 begin;
 set local search_path = extensions, public;
-select plan(52);
+select plan(64);
 
 select tests.remember('alice', tests.create_user('Alice'));
 select tests.remember('bob', tests.create_user('Bob'));
@@ -41,9 +41,22 @@ select results_eq(
   $$values ('RIDE'::text, '2026-10-05T04:12:31Z'::timestamptz, '0.1.0'::text)$$, 'the per-ride style profile is stored');
 select is((select extensions.st_npoints(route::extensions.geometry) from public.rides where id = tests.id('ride')), 50,
           'the route is stored with all its points');
-select ok((select extensions.st_equals(route_shared::extensions.geometry, extensions.st_multi(route::extensions.geometry))
+-- Privacy by default: even without zones, others never see where a ride starts or ends (home).
+select ok((select extensions.st_numgeometries(route_shared::extensions.geometry) = 1
              from public.rides where id = tests.id('ride')),
-          'without privacy zones the shared route is the whole route');
+          'without privacy zones the shared route is one line');
+select results_eq(
+  $$select bool_and(along_m between 199 and 501)
+      from public.rides r,
+           lateral (values (extensions.st_startpoint(extensions.st_geometryn(r.route_shared::extensions.geometry, 1))),
+                           (extensions.st_endpoint(extensions.st_geometryn(r.route_shared::extensions.geometry, 1)))) as e(pt),
+           lateral (select extensions.st_linelocatepoint(r.route::extensions.geometry, e.pt) as frac) l,
+           lateral (select extensions.st_length(extensions.st_linesubstring(r.route::extensions.geometry, 0, l.frac)::extensions.geography) as from_start_m,
+                           extensions.st_length(extensions.st_linesubstring(r.route::extensions.geometry, l.frac, 1)::extensions.geography) as to_end_m) d,
+           lateral (select least(d.from_start_m, d.to_end_m) as along_m) a
+     where r.id = tests.id('ride')$$,
+  array[true], 'it starts and ends 200-500 m along the route from the true start and end');
+select set_config('tests.shared_wkt', (select extensions.st_astext(route_shared) from public.rides where id = tests.id('ride')), true);
 select ok((select extensions.st_hausdorffdistance(route::extensions.geometry,
                     extensions.st_setsrid(extensions.st_geomfromgeojson(tests.route_geojson(50)::text), 4326)) * 111320 < 0.1
              from public.rides where id = tests.id('ride')),
@@ -61,6 +74,13 @@ select results_eq(
   $$values (1, 1, 1)$$, 're-submitting replaces the ride, its corners and its style profile in place');
 select results_eq($$select distance_m, corner_count from public.rides where id = tests.id('ride')$$,
                   $$values (150000.5::float8, 5)$$, 'the re-submitted values win');
+select is((select extensions.st_astext(route_shared) from public.rides where id = tests.id('ride')), current_setting('tests.shared_wkt'),
+          'the hidden head and tail are fixed per ride (keyed by its id), so re-submits cannot average them out');
+select tests.remember('short', tests.uuid7());
+select lives_ok(format('select tests.submit_ride_as(%L, %L)', tests.id('alice'), tests.ride_payload(tests.id('short'), '{"routePoints": 5}')),
+                'a 400 m ride is accepted');
+select ok((select route is not null and route_shared is null from public.rides where id = tests.id('short')),
+          'and shares no route at all (shorter than its hidden head and tail)');
 
 -- ============================================================================ ownership
 select tests.authenticate_as(tests.id('bob'));
@@ -91,7 +111,36 @@ insert into bad_payload values
   ('style scope not RIDE', jsonb_set(tests.ride_payload(tests.uuid7()), '{style,scope}', '"ALL_TIME"'), 'style'),
   ('style for another ride', jsonb_set(tests.ride_payload(tests.uuid7()), '{style,rideId}', to_jsonb(tests.uuid7()::text)), 'style'),
   ('longitude out of range', jsonb_set(tests.ride_payload(tests.uuid7()), '{routeGeoJson,coordinates,3}', '[200, 12.9]'), 'routeGeoJson'),
-  ('route not a LineString', jsonb_set(tests.ride_payload(tests.uuid7()), '{routeGeoJson,type}', '"Polygon"'), 'routeGeoJson');
+  ('route not a LineString', jsonb_set(tests.ride_payload(tests.uuid7()), '{routeGeoJson,type}', '"Polygon"'), 'routeGeoJson'),
+  -- Values that used to escape validation (SQLSTATE 22003 / 500, or impossible data).
+  ('distance of 1e400', jsonb_set(tests.ride_payload(tests.uuid7()), '{summary,distanceM,value}', '1e400'), 'summary.distanceM'),
+  ('elapsedS of 1e400', jsonb_set(tests.ride_payload(tests.uuid7()), '{summary,durations,elapsedS}', '1e400'), 'summary.durations.elapsedS'),
+  ('movingTimeS above elapsedS', jsonb_set(tests.ride_payload(tests.uuid7()), '{summary,durations,movingTimeS}', '99999'), 'summary.durations.movingTimeS'),
+  ('elapsedS longer than the ride', jsonb_set(tests.ride_payload(tests.uuid7()), '{summary,durations,elapsedS}', '20000'), 'summary.durations.elapsedS'),
+  ('negative sd', jsonb_set(tests.ride_payload(tests.uuid7()), '{summary,distanceM,sd}', '-1'), 'summary.distanceM'),
+  ('non-numeric sd', jsonb_set(tests.ride_payload(tests.uuid7()), '{summary,distanceM,sd}', '"abc"'), 'summary.distanceM'),
+  ('value without confidence', jsonb_set(tests.ride_payload(tests.uuid7()), '{summary,distanceM,confidence}', 'null'), 'summary.distanceM'),
+  ('lean of 99 rad', jsonb_set(tests.ride_payload(tests.uuid7()), '{summary,lean,maxLeftRad,value}', '99'), 'summary.lean.maxLeftRad'),
+  ('POSIX offset time zone', jsonb_set(tests.ride_payload(tests.uuid7()), '{summary,timezone}', '"+05:30"'), 'summary.timezone'),
+  ('GMT offset time zone', jsonb_set(tests.ride_payload(tests.uuid7()), '{summary,timezone}', '"GMT+05:30"'), 'summary.timezone'),
+  ('POSIX rule time zone', jsonb_set(tests.ride_payload(tests.uuid7()), '{summary,timezone}', '"IST-5:30"'), 'summary.timezone'),
+  ('corner index as a string', jsonb_set(tests.ride_payload(tests.uuid7()), '{corners,0,index}', '"0"'), 'corners'),
+  ('corner nested 3000 levels deep', jsonb_set(tests.ride_payload(tests.uuid7()), '{corners,0,junk}',
+                                               (repeat('{"a":', 3000) || '1' || repeat('}', 3000))::jsonb), 'corners'),
+  ('oversized corner', jsonb_set(tests.ride_payload(tests.uuid7()), '{corners,0,junk}', to_jsonb(repeat('x', 5000))), 'corners'),
+  ('1.9 MB of junk in the summary', jsonb_set(tests.ride_payload(tests.uuid7()), '{summary,route,polyline}',
+                                             to_jsonb(repeat(md5('x'), 59000))), 'summary'),
+  -- Style profiles drive what co-members see (CONTRACTS §5.3/§5.4).
+  ('style score of 100000', jsonb_set(tests.ride_payload(tests.uuid7()), '{style,traits,brakingSmoothness,score}', '100000'), 'style.traits.brakingSmoothness'),
+  ('band contradicting the score', jsonb_set(tests.ride_payload(tests.uuid7()), '{style,traits,brakingSmoothness,band}', '"DEVELOPING"'), 'style.traits.brakingSmoothness'),
+  ('score without confidence', jsonb_set(tests.ride_payload(tests.uuid7()), '{style,traits,corneringSmoothness,confidence}', 'null'), 'style.traits.corneringSmoothness'),
+  ('unknown trait confidence', jsonb_set(tests.ride_payload(tests.uuid7()), '{style,traits,cornerConsistency,confidence}', '"certain"'), 'style.traits.cornerConsistency'),
+  ('negative basisCount', jsonb_set(tests.ride_payload(tests.uuid7()), '{style,traits,overallSmoothness,basisCount}', '-1'), 'style.traits.overallSmoothness'),
+  ('missing trait', tests.ride_payload(tests.uuid7()) #- '{style,traits,accelerationSmoothness}', 'style.traits.accelerationSmoothness'),
+  ('braking share of 7', jsonb_set(tests.ride_payload(tests.uuid7()), '{style,brakingTiming,noBrakingShare}', '7'), 'style.brakingTiming'),
+  ('braking shares not summing to 1', jsonb_set(tests.ride_payload(tests.uuid7()), '{style,brakingTiming,noBrakingShare}', '0.9'), 'style.brakingTiming'),
+  ('lean p95 of 99 rad', jsonb_set(tests.ride_payload(tests.uuid7()), '{style,leanUsage,p95Rad}', '99'), 'style.leanUsage'),
+  ('trait delta of 500', jsonb_set(tests.ride_payload(tests.uuid7()), '{style,vsBaseline,traitDeltas,brakingSmoothness}', '500'), 'style.vsBaseline');
 select is(
   array(select b.label from bad_payload b
          where coalesce(tests.api_error(format('select public.submit_ride(%L)', b.payload)), '{}') -> 'details' -> 'fields' ? b.field
@@ -100,7 +149,12 @@ select is(
   '{}'::text[], 'every invalid payload is rejected as VALIDATION_FAILED naming the offending field');
 select is((tests.api_error(format('select public.submit_ride(%L)', (select payload from bad_payload where label = 'schemaVersion 2')))) ->> 'httpStatus',
           '400', 'validation errors map to HTTP 400 through PostgREST');
-select is((select count(*)::integer from public.rides), 1, 'no invalid payload created a ride');
+select is((select count(*)::integer from public.rides), 2, 'no invalid payload created a ride');
+select lives_ok(format('select public.submit_ride(%L)', jsonb_set(jsonb_set(jsonb_set(tests.ride_payload(tests.uuid7()),
+                  '{style,traits,brakingSmoothness}', '{"score": null, "band": null, "confidence": null, "basisCount": 0, "inputs": {}}'),
+                  '{style,brakingTiming}', '{"noBrakingShare": 0.0, "beforeTurnInShare": 0.0, "trailBrakingShare": 0.0, "midCornerShare": 0.0}'),
+                  '{style,leanUsage}', '{"p50Rad": null, "p95Rad": null, "maxLeftRad": null, "maxRightRad": null, "leftRightBalance": null}')),
+                'a profile with an uncomputable trait, no corners and no lean data is valid (all-null / all-zero, as core emits it)');
 
 select is((tests.api_error(format('select public.submit_ride(%L)',
             jsonb_set(tests.ride_payload(tests.uuid7()), '{summary,route,polyline}', to_jsonb(repeat('x', 2200000)))))) ->> 'code',
@@ -181,7 +235,40 @@ select throws_ok($$insert into public.ride_corners (ride_id, user_id, corners) v
 select results_eq($$update public.rides set title = 'Nandi Hills' where id = tests.id('ride') returning title$$,
                   array['Nandi Hills'], 'the owner can title a ride');
 
+-- ============================================================================ free-tier quotas
+-- The daily counters are pre-loaded instead of submitting hundreds of rides.
+select tests.as_postgres();
+insert into private.usage_counters (user_id, quota, day, used)
+values (tests.id('alice'), 'ridesPerDay', (now() at time zone 'UTC')::date, 30)
+on conflict (user_id, quota, day) do update set used = 30;
+select tests.authenticate_as(tests.id('alice'));
+select is(tests.api_error(format('select public.submit_ride(%L)', tests.ride_payload(tests.uuid7()))) #>> '{details,limit}',
+          'ridesPerDay', 'a 31st new ride in one UTC day is refused');
+select is(tests.api_error(format('select public.submit_ride(%L)', tests.ride_payload(tests.uuid7()))) ->> 'httpStatus',
+          '429', 'as RATE_LIMITED (HTTP 429)');
+select lives_ok(format('select public.submit_ride(%L)', tests.ride_payload(tests.id('ride'), '{"corners": 5, "distanceM": 150000.5}')),
+                'a re-submit of an existing ride is not a new ride');
+select tests.as_postgres();
+update private.usage_counters set used = 0 where user_id = tests.id('alice') and quota = 'ridesPerDay';
+insert into private.usage_counters (user_id, quota, day, used)
+values (tests.id('alice'), 'rideSubmitBytesPerDay', (now() at time zone 'UTC')::date, 16777216 - 1000)
+on conflict (user_id, quota, day) do update set used = excluded.used;
+select tests.authenticate_as(tests.id('alice'));
+select is(tests.api_error(format('select public.submit_ride(%L)', tests.ride_payload(tests.id('ride')))) #>> '{details,limit}',
+          'rideSubmitBytesPerDay', 're-submits are bounded by bytes per day (each rewrite leaves dead tuples until vacuum)');
+select tests.as_postgres();
+delete from private.usage_counters where user_id = tests.id('alice');
+update private.quota_limits set max_value = private.ride_storage_bytes(tests.id('alice')) + 500 where name = 'rideStorageBytesPerUser';
+create temp table rides_before on commit drop as select count(*) as n from public.rides;
+select tests.authenticate_as(tests.id('alice'));
+select is(tests.api_error(format('select public.submit_ride(%L)', tests.ride_payload(tests.uuid7()))) #>> '{details,reason}',
+          'STORAGE_QUOTA_EXCEEDED', 'a rider over their storage quota cannot add rides');
+select tests.as_postgres();
+select is((select count(*) from public.rides), (select n from rides_before), 'and the refused ride left nothing behind');
+update private.quota_limits set max_value = 25165824 where name = 'rideStorageBytesPerUser';
+
 -- ============================================================================ rolling style profiles
+select tests.authenticate_as(tests.id('alice'));
 select isnt(public.upsert_style_profile(jsonb_set(jsonb_set(tests.ride_payload(tests.id('ride')) -> 'style',
               '{scope}', '"ROLLING_30D"'), '{rideId}', 'null')), null, 'upsert_style_profile stores a rolling profile');
 select lives_ok($$select public.upsert_style_profile(jsonb_set(jsonb_set(jsonb_set(tests.ride_payload(tests.id('ride')) -> 'style',
@@ -191,6 +278,9 @@ select results_eq($$select count(*)::integer, max(computed_at) from public.ridin
                   $$values (1, '2026-10-06T00:00:00Z'::timestamptz)$$, 'one rolling profile per scope');
 select is(tests.api_error(format('select public.upsert_style_profile(%L)', tests.ride_payload(tests.id('ride')) -> 'style')) ->> 'code',
           'VALIDATION_FAILED', 'RIDE profiles only come with their ride through submit_ride');
+select is(tests.api_error(format('select public.upsert_style_profile(%L)', jsonb_set(jsonb_set(jsonb_set(tests.ride_payload(tests.id('ride')) -> 'style',
+            '{scope}', '"ALL_TIME"'), '{rideId}', 'null'), '{traits,brakingSmoothness,score}', '100000'))) -> 'details' -> 'fields',
+          '["traits.brakingSmoothness"]', 'rolling profiles are validated like per-ride ones');
 
 -- ============================================================================ delete
 select results_eq($$delete from public.rides where id = tests.id('ride') returning id$$, array[tests.id('ride')],

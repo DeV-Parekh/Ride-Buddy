@@ -13,28 +13,66 @@
 -- Small JSON helpers
 -- =============================================================================================
 
--- A JSON number as double precision, otherwise null.
+-- A JSON number as double precision, otherwise null. Numbers beyond ±1e300 are treated as not a
+-- number: JSON allows 1e400, which would make the double precision cast fail (SQLSTATE 22003).
 create function private.num(p jsonb) returns double precision
 language sql
 immutable
 set search_path = ''
-as $$ select case when pg_catalog.jsonb_typeof(p) = 'number' then (p #>> '{}')::double precision end $$;
+as $$
+  select case when pg_catalog.jsonb_typeof(p) = 'number' and abs((p #>> '{}')::numeric) <= 1e300
+              then (p #>> '{}')::double precision end
+$$;
 revoke execute on function private.num(jsonb) from public;
 grant execute on function private.num(jsonb) to authenticated;
 
--- True when p is a MeasuredValue (CONTRACTS §3.1) whose value is null or a number (≥ 0 when
--- p_nonneg) and whose confidence is null or one of high/medium/low.
-create function private.is_measured(p jsonb, p_nonneg boolean) returns boolean
+-- True when p is a JSON number in [p_min, p_max] (compared as numeric, so 1e400 is simply out of
+-- range instead of an overflow error).
+create function private.num_between(p jsonb, p_min numeric, p_max numeric) returns boolean
+language sql
+immutable
+set search_path = ''
+as $$
+  select coalesce(pg_catalog.jsonb_typeof(p) = 'number' and (p #>> '{}')::numeric between p_min and p_max, false)
+$$;
+revoke execute on function private.num_between(jsonb, numeric, numeric) from public;
+
+-- True when p is JSON null or absent.
+create function private.is_null_json(p jsonb) returns boolean
+language sql
+immutable
+set search_path = ''
+as $$ select p is null or pg_catalog.jsonb_typeof(p) = 'null' $$;
+revoke execute on function private.is_null_json(jsonb) from public;
+
+-- True when p is a MeasuredValue (CONTRACTS §3.1): `value` null or a number in [p_min, p_max];
+-- `confidence` one of high/medium/low, and present whenever `value` is (it may be null only
+-- with a null value); `sd` null or a number in [0, p_max - p_min].
+create function private.is_measured(p jsonb, p_min numeric, p_max numeric) returns boolean
 language sql
 immutable
 set search_path = ''
 as $$
   select pg_catalog.jsonb_typeof(p) = 'object'
-     and (pg_catalog.jsonb_typeof(p -> 'value') = 'null' or p -> 'value' is null
-          or (pg_catalog.jsonb_typeof(p -> 'value') = 'number' and (not p_nonneg or (p ->> 'value')::numeric >= 0)))
-     and coalesce(p ->> 'confidence', 'high') in ('high', 'medium', 'low')
+     and (private.is_null_json(p -> 'value') or private.num_between(p -> 'value', p_min, p_max))
+     and case when private.is_null_json(p -> 'value') then coalesce(p ->> 'confidence', 'high') in ('high', 'medium', 'low')
+              else coalesce(p ->> 'confidence', '') in ('high', 'medium', 'low') end
+     and (private.is_null_json(p -> 'sd') or private.num_between(p -> 'sd', 0, p_max - p_min))
 $$;
-revoke execute on function private.is_measured(jsonb, boolean) from public;
+revoke execute on function private.is_measured(jsonb, numeric, numeric) from public;
+
+-- Deepest JSON nesting accepted inside a corner array: array (0) > corner (1) > entry (2) >
+-- speedMps (3) > value (4), plus two levels of headroom for future fields. Anything deeper is
+-- refused before private.round_json, whose recursion would otherwise exhaust the stack.
+create function private.json_deeper_than(p jsonb, p_levels integer) returns boolean
+language sql
+immutable
+set search_path = ''
+as $$
+  -- `.**{n}` visits items exactly n levels down and does not descend further.
+  select pg_catalog.jsonb_path_exists(p, ('strict $.**{' || (p_levels + 1) || '}')::pg_catalog.jsonpath)
+$$;
+revoke execute on function private.json_deeper_than(jsonb, integer) from public;
 
 -- Rounds every JSON number for storage, by the unit suffix of its key (CONTRACTS §1.1). A
 -- MeasuredValue's `value`/`sd` take the unit of the enclosing key ("speedMps": {"value": ...}).
@@ -117,7 +155,6 @@ declare
   v_geom extensions.geometry;
   v_simplified extensions.geometry;
   v_srid integer;
-  v_center extensions.geometry;
   v_tolerance double precision := 5.0;
 begin
   if p_geojson is null or pg_catalog.jsonb_typeof(p_geojson) = 'null' then
@@ -131,9 +168,7 @@ begin
     return null;
   end if;
   if extensions.st_npoints(v_geom) > 2000 then
-    v_center := extensions.st_centroid(v_geom);
-    v_srid := case when extensions.st_y(v_center) >= 0 then 32600 else 32700 end
-              + least(60, floor((extensions.st_x(v_center) + 180) / 6)::integer + 1);
+    v_srid := private.utm_srid(v_geom);
     loop
       v_simplified := extensions.st_transform(
         extensions.st_simplify(extensions.st_transform(v_geom, v_srid), v_tolerance), 4326);
@@ -157,31 +192,164 @@ revoke execute on function private.route_from_geojson(jsonb) from public;
 --           routeGeoJson: LineString | null}
 -- =============================================================================================
 
--- Field paths that fail validation (empty = valid). Checks what the schema depends on and the
--- contract invariants that identify and time a ride.
+-- Field paths where a RidingStyleProfile (CONTRACTS §5.3) breaks the invariants that co-members'
+-- group analysis depends on (paths are prefixed with p_prefix and a dot, unless it is empty).
+-- Scores drive the comparative highlights and bands are shown on shared cards, so a modified
+-- client or a buggy core release must not be able to put, say, a score of 100000 or a band that
+-- contradicts its score in front of other riders.
+create function private.style_profile_errors(p jsonb, p_prefix text) returns text[]
+language plpgsql
+immutable
+set search_path = ''
+as $$
+declare
+  f text[] := '{}';
+  v_path text := case when coalesce(p_prefix, '') = '' then '' else p_prefix || '.' end;
+  v_trait text;
+  v_key text;
+  t jsonb;
+  v_score numeric;
+  v_band text;
+  v_shares jsonb;
+  v_lean jsonb;
+  v_numbers integer;
+  v_nulls integer;
+  v_sum numeric;
+begin
+  if pg_catalog.jsonb_typeof(p -> 'traits') is distinct from 'object' then
+    return array[v_path || 'traits'];
+  end if;
+
+  foreach v_trait in array array['brakingSmoothness', 'accelerationSmoothness', 'corneringSmoothness',
+                                 'cornerConsistency', 'overallSmoothness'] loop
+    t := p -> 'traits' -> v_trait;
+    if pg_catalog.jsonb_typeof(t) is distinct from 'object'
+       -- basisCount: the number of events behind the score (§3.2), a non-negative integer.
+       or pg_catalog.jsonb_typeof(t -> 'basisCount') is distinct from 'number'
+       or (t ->> 'basisCount') !~ '^[0-9]{1,9}$'
+       or not (private.is_null_json(t -> 'confidence') or (t ->> 'confidence') in ('high', 'medium', 'low')) then
+      f := f || (v_path || 'traits.' || v_trait);
+      continue;
+    end if;
+    if private.is_null_json(t -> 'score') then
+      -- No score: no band either (§5.3: the band is derived from the score).
+      if not private.is_null_json(t -> 'band') then
+        f := f || (v_path || 'traits.' || v_trait);
+      end if;
+    elsif not private.num_between(t -> 'score', 0, 100) or private.is_null_json(t -> 'confidence') then
+      f := f || (v_path || 'traits.' || v_trait);
+    else
+      v_score := (t ->> 'score')::numeric;
+      -- §5.3 bands: ≥ 80 EXCELLENT, 60–79 GOOD, 40–59 FAIR, < 40 DEVELOPING.
+      v_band := case when v_score >= 80 then 'EXCELLENT' when v_score >= 60 then 'GOOD'
+                     when v_score >= 40 then 'FAIR' else 'DEVELOPING' end;
+      if t ->> 'band' is distinct from v_band then
+        f := f || (v_path || 'traits.' || v_trait);
+      end if;
+    end if;
+  end loop;
+
+  -- brakingTiming: four shares in [0, 1] that sum to 1 (each is rounded to 1e-3 by core, hence
+  -- the 0.01 tolerance), or all 0 when there were no corners, or all null.
+  v_shares := p -> 'brakingTiming';
+  if pg_catalog.jsonb_typeof(v_shares) is distinct from 'object' then
+    f := f || (v_path || 'brakingTiming');
+  else
+    select count(*) filter (where private.num_between(v_shares -> k, 0, 1)),
+           sum((v_shares ->> k)::numeric) filter (where private.num_between(v_shares -> k, 0, 1)),
+           count(*) filter (where private.is_null_json(v_shares -> k))
+      into v_numbers, v_sum, v_nulls
+      from pg_catalog.unnest(array['noBrakingShare', 'beforeTurnInShare', 'trailBrakingShare', 'midCornerShare']) k;
+    if not (v_nulls = 4 or (v_numbers = 4 and (v_sum = 0 or abs(v_sum - 1) <= 0.01))) then
+      f := f || (v_path || 'brakingTiming');
+    end if;
+  end if;
+
+  -- leanUsage: lean magnitudes in [0, π/2] rad (p50 ≤ p95), balance in [-1, 1].
+  v_lean := p -> 'leanUsage';
+  if pg_catalog.jsonb_typeof(v_lean) is distinct from 'object' then
+    f := f || (v_path || 'leanUsage');
+  else
+    foreach v_key in array array['p50Rad', 'p95Rad', 'maxLeftRad', 'maxRightRad'] loop
+      if not (private.is_null_json(v_lean -> v_key) or private.num_between(v_lean -> v_key, 0, pi()::numeric / 2)) then
+        f := f || (v_path || 'leanUsage');
+        exit;
+      end if;
+    end loop;
+    if not (private.is_null_json(v_lean -> 'leftRightBalance') or private.num_between(v_lean -> 'leftRightBalance', -1, 1))
+       or (private.num_between(v_lean -> 'p50Rad', 0, 2) and private.num_between(v_lean -> 'p95Rad', 0, 2)
+           and (v_lean ->> 'p50Rad')::numeric > (v_lean ->> 'p95Rad')::numeric) then
+      f := f || (v_path || 'leanUsage');
+    end if;
+  end if;
+
+  -- vsBaseline / progress trait deltas are score differences: within [-100, 100].
+  foreach v_key in array array['vsBaseline', 'progress'] loop
+    if not private.is_null_json(p -> v_key)
+       and (pg_catalog.jsonb_typeof(p -> v_key -> 'traitDeltas') is distinct from 'object'
+            or exists (select 1 from pg_catalog.jsonb_each(p -> v_key -> 'traitDeltas') d
+                        where not (private.is_null_json(d.value) or private.num_between(d.value, -100, 100)))) then
+      f := f || (v_path || v_key);
+    end if;
+  end loop;
+
+  return f;
+end
+$$;
+revoke execute on function private.style_profile_errors(jsonb, text) from public;
+
+-- True when p is the name of a time zone in the IANA database as PostgreSQL ships it (CONTRACTS
+-- §1.2), e.g. 'Asia/Kolkata'. POSIX strings such as '+05:30', 'UTC+5' or 'GMT+05:30' are refused:
+-- PostgreSQL would accept them with the POSIX sign convention (east of Greenwich is NEGATIVE), so
+-- '+05:30' would silently mean UTC−5:30 and put rides on the wrong local day. The shape check runs
+-- first so the catalogue lookup (~15 ms) only sees plausible names.
+create function private.is_iana_time_zone(p text) returns boolean
+language sql
+stable
+set search_path = ''
+as $$
+  select p is not null
+     and char_length(p) between 1 and 64
+     and p ~ '^[A-Za-z][A-Za-z_]*(/[A-Za-z0-9_+-]+)*$'
+     and exists (select 1 from pg_catalog.pg_timezone_names z where z.name = p)
+$$;
+revoke execute on function private.is_iana_time_zone(text) from public;
+
+-- Field paths that fail validation (empty = valid). Checks what the schema depends on, the
+-- contract invariants that identify and time a ride, numeric ranges of every summary field the
+-- generated columns read, and per-part size caps (free-tier protection).
 create function private.ride_payload_errors(p jsonb) returns text[]
 language plpgsql
 stable
 set search_path = ''
 as $$
 declare
+  -- Per-part caps, well above real data: a long ride's summary is ~10 KB (7.3 KB of polyline),
+  -- a corner ~0.9 KB and a style profile ~2 KB.
+  c_summary_max_bytes constant integer := 49152;
+  c_corner_max_bytes constant integer := 4096;
+  c_style_max_bytes constant integer := 16384;
+  c_max_ride_s constant numeric := 7 * 86400;
   f text[] := '{}';
   s jsonb := p -> 'summary';
   v_corners jsonb := p -> 'corners';
   v_style jsonb := p -> 'style';
   v_route jsonb := p -> 'routeGeoJson';
   v_id text;
-  v_tz text;
   v_prev integer := -1;
   v_elem jsonb;
   v_coord jsonb;
   v_ms bigint;
+  v_span_s numeric;
 begin
   if pg_catalog.jsonb_typeof(p) is distinct from 'object' then
     return array['payload'];
   end if;
   if pg_catalog.jsonb_typeof(s) is distinct from 'object' then
     return array['summary'];
+  end if;
+  if octet_length(s::text) > c_summary_max_bytes then
+    f := array_append(f, 'summary');
   end if;
 
   if s -> 'schemaVersion' is distinct from '1'::jsonb then f := array_append(f, 'summary.schemaVersion'); end if;
@@ -206,17 +374,11 @@ begin
       f := array_append(f, 'summary.endedAt');
     end if;
     if (s ->> 'startedAt')::timestamptz > now() + interval '1 day' then f := array_append(f, 'summary.startedAt'); end if;
+    v_span_s := extract(epoch from (s ->> 'endedAt')::timestamptz - (s ->> 'startedAt')::timestamptz);
   end if;
 
-  v_tz := s ->> 'timezone';
-  if pg_catalog.jsonb_typeof(s -> 'timezone') is distinct from 'string' or char_length(v_tz) not between 1 and 64 then
+  if pg_catalog.jsonb_typeof(s -> 'timezone') is distinct from 'string' or not private.is_iana_time_zone(s ->> 'timezone') then
     f := array_append(f, 'summary.timezone');
-  else
-    begin
-      perform now() at time zone v_tz;
-    exception when others then
-      f := array_append(f, 'summary.timezone');
-    end;
   end if;
 
   if pg_catalog.jsonb_typeof(s -> 'groupRideId') is distinct from 'null' and not private.is_uuid_text(s -> 'groupRideId') then
@@ -239,33 +401,49 @@ begin
   if coalesce(s #>> '{placement,dominant}', '') not in ('MOUNTED', 'BODY', 'BAG', 'UNKNOWN') then
     f := array_append(f, 'summary.placement.dominant');
   end if;
-  if coalesce(private.num(s #> '{durations,elapsedS}'), -1) < 0 then f := array_append(f, 'summary.durations.elapsedS'); end if;
-  if coalesce(private.num(s #> '{durations,movingTimeS}'), -1) < 0 then f := array_append(f, 'summary.durations.movingTimeS'); end if;
-  if not private.is_measured(s -> 'distanceM', true) then f := array_append(f, 'summary.distanceM'); end if;
-  if not private.is_measured(s #> '{elevation,gainM}', true) then f := array_append(f, 'summary.elevation.gainM'); end if;
+
+  -- Clock durations (plain numbers, §3.1): 0 ≤ movingTimeS ≤ elapsedS ≤ endedAt − startedAt.
+  -- elapsedS excludes user pauses, so it can be shorter than the span but never longer; 2 s plus
+  -- 0.1 % covers millisecond rounding and the boot-to-UTC refinement during the ride.
+  if not private.num_between(s #> '{durations,elapsedS}', 0, c_max_ride_s)
+     or (v_span_s is not null and (s #>> '{durations,elapsedS}')::numeric > v_span_s * 1.001 + 2) then
+    f := array_append(f, 'summary.durations.elapsedS');
+  end if;
+  if not private.num_between(s #> '{durations,movingTimeS}', 0, c_max_ride_s)
+     or (private.num_between(s #> '{durations,elapsedS}', 0, c_max_ride_s)
+         and (s #>> '{durations,movingTimeS}')::numeric > (s #>> '{durations,elapsedS}')::numeric) then
+    f := array_append(f, 'summary.durations.movingTimeS');
+  end if;
+  -- Bounds far beyond any real ride (7 days), tight enough that no total can overflow.
+  if not private.is_measured(s -> 'distanceM', 0, 1e7) then f := array_append(f, 'summary.distanceM'); end if;
+  if not private.is_measured(s #> '{elevation,gainM}', 0, 1e6) then f := array_append(f, 'summary.elevation.gainM'); end if;
   if coalesce(s #>> '{lean,method}', '') not in ('KINEMATIC', 'ATTITUDE', 'FUSED') then f := array_append(f, 'summary.lean.method'); end if;
-  if not private.is_measured(s #> '{lean,maxLeftRad}', true) then f := array_append(f, 'summary.lean.maxLeftRad'); end if;
-  if not private.is_measured(s #> '{lean,maxRightRad}', true) then f := array_append(f, 'summary.lean.maxRightRad'); end if;
+  if not private.is_measured(s #> '{lean,maxLeftRad}', 0, pi()::numeric / 2) then f := array_append(f, 'summary.lean.maxLeftRad'); end if;
+  if not private.is_measured(s #> '{lean,maxRightRad}', 0, pi()::numeric / 2) then f := array_append(f, 'summary.lean.maxRightRad'); end if;
   if coalesce(s #>> '{dataQuality,overallConfidence}', '') not in ('high', 'medium', 'low') then
     f := array_append(f, 'summary.dataQuality.overallConfidence');
   end if;
   if pg_catalog.jsonb_typeof(s #> '{corners,count}') is distinct from 'number'
-     or (s #>> '{corners,count}') !~ '^[0-9]{1,5}$' then
+     or (s #>> '{corners,count}') !~ '^[0-9]{1,4}$' then
     f := array_append(f, 'summary.corners.count');
   end if;
 
-  -- corners: Corner[] in index order, as many as summary.corners.count.
-  if pg_catalog.jsonb_typeof(v_corners) is distinct from 'array' or pg_catalog.jsonb_array_length(v_corners) > 2000 then
+  -- corners: Corner[] in index order, as many as summary.corners.count, each a bounded object.
+  if pg_catalog.jsonb_typeof(v_corners) is distinct from 'array' or pg_catalog.jsonb_array_length(v_corners) > 2000
+     or private.json_deeper_than(v_corners, 6) then
     f := array_append(f, 'corners');
   else
-    if (s #>> '{corners,count}') ~ '^[0-9]{1,5}$'
+    if (s #>> '{corners,count}') ~ '^[0-9]{1,4}$'
        and pg_catalog.jsonb_array_length(v_corners) <> (s #>> '{corners,count}')::integer then
       f := array_append(f, 'corners');
     end if;
     for v_elem in select e from pg_catalog.jsonb_array_elements(v_corners) e loop
-      if pg_catalog.jsonb_typeof(v_elem) <> 'object' or coalesce(v_elem ->> 'index', '') !~ '^[0-9]{1,5}$'
+      if pg_catalog.jsonb_typeof(v_elem) <> 'object'
+         or pg_catalog.jsonb_typeof(v_elem -> 'index') is distinct from 'number'
+         or (v_elem ->> 'index') !~ '^[0-9]{1,4}$'
          or (v_elem ->> 'index')::integer <= v_prev
-         or coalesce(v_elem ->> 'direction', '') not in ('LEFT', 'RIGHT') then
+         or coalesce(v_elem ->> 'direction', '') not in ('LEFT', 'RIGHT')
+         or octet_length(v_elem::text) > c_corner_max_bytes then
         f := array_append(f, 'corners');
         exit;
       end if;
@@ -279,11 +457,12 @@ begin
      or v_style ->> 'scope' is distinct from 'RIDE'
      or v_style ->> 'rideId' is distinct from s ->> 'rideId'
      or not private.is_iso_timestamp(v_style -> 'computedAt')
-     or pg_catalog.jsonb_typeof(v_style -> 'traits') is distinct from 'object'
      or (v_style ? 'coreVersion' and pg_catalog.jsonb_typeof(v_style -> 'coreVersion') <> 'null'
          and (pg_catalog.jsonb_typeof(v_style -> 'coreVersion') <> 'string' or char_length(v_style ->> 'coreVersion') not between 1 and 40))
-     or pg_column_size(v_style) > 65536 then
+     or octet_length(v_style::text) > c_style_max_bytes then
     f := array_append(f, 'style');
+  elsif pg_catalog.jsonb_typeof(v_style) = 'object' then
+    f := f || private.style_profile_errors(v_style, 'style');
   end if;
 
   -- routeGeoJson: null, or a LineString of [lon, lat(, alt)] with lon/lat in range.
@@ -295,8 +474,9 @@ begin
     else
       for v_coord in select c from pg_catalog.jsonb_array_elements(v_route -> 'coordinates') c loop
         if pg_catalog.jsonb_typeof(v_coord) <> 'array' or pg_catalog.jsonb_array_length(v_coord) not between 2 and 3
-           or coalesce(private.num(v_coord -> 0), 999) not between -180 and 180
-           or coalesce(private.num(v_coord -> 1), 999) not between -90 and 90 then
+           or not private.num_between(v_coord -> 0, -180, 180)
+           or not private.num_between(v_coord -> 1, -90, 90)
+           or (pg_catalog.jsonb_array_length(v_coord) = 3 and not private.num_between(v_coord -> 2, -1000, 10000)) then
           f := array_append(f, 'routeGeoJson');
           exit;
         end if;
@@ -308,6 +488,44 @@ begin
 end
 $$;
 revoke execute on function private.ride_payload_errors(jsonb) from public;
+
+-- Stored bytes of the rider's ride data (rides, corners, style profiles), as Postgres stores
+-- them (pg_column_size: after TOAST compression; a toasted value is measured without reading
+-- it). Used for the per-rider storage quota.
+create function private.ride_storage_bytes(p_user_id uuid) returns bigint
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select coalesce((select sum(pg_catalog.pg_column_size(r.summary) + coalesce(pg_catalog.pg_column_size(r.route), 0)
+                              + coalesce(pg_catalog.pg_column_size(r.route_shared), 0))
+                     from public.rides r where r.user_id = p_user_id), 0)
+       + coalesce((select sum(pg_catalog.pg_column_size(c.corners)) from public.ride_corners c where c.user_id = p_user_id), 0)
+       + coalesce((select sum(pg_catalog.pg_column_size(sp.profile)) from public.riding_style_profiles sp
+                    where sp.user_id = p_user_id), 0)
+$$;
+revoke execute on function private.ride_storage_bytes(uuid) from public;
+
+-- Refuses the write when the rider's stored ride data exceeds their quota. Called after the
+-- write (in the same transaction), so it measures the real compressed size.
+create function private.check_ride_storage_quota(p_user_id uuid) returns void
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+declare
+  v_bytes bigint := private.ride_storage_bytes(p_user_id);
+  v_max bigint := private.quota_limit('rideStorageBytesPerUser');
+begin
+  if v_bytes > v_max then
+    perform private.raise_api_error('FORBIDDEN', 403, 'ride storage quota exceeded; delete old rides to make room',
+      pg_catalog.jsonb_build_object('reason', 'STORAGE_QUOTA_EXCEEDED', 'usedBytes', v_bytes, 'maxBytes', v_max));
+  end if;
+end
+$$;
+revoke execute on function private.check_ride_storage_quota(uuid) from public;
 
 create function private.submit_ride(p_payload jsonb) returns uuid
 language plpgsql
@@ -340,6 +558,14 @@ begin
   v_bike_id := (v_summary ->> 'bikeId')::uuid;
   v_group_id := (v_summary ->> 'groupRideId')::uuid;
 
+  -- Free-tier quotas (db.md §1.7): calls and bytes per UTC day (re-submits rewrite every row and
+  -- leave dead tuples until vacuum), new rides per UTC day, and total stored bytes (below).
+  perform private.consume_quota(v_uid, 'rideSubmitsPerDay', 1);
+  perform private.consume_quota(v_uid, 'rideSubmitBytesPerDay', octet_length(p_payload::text));
+  if not exists (select 1 from public.rides r where r.id = v_ride_id) then
+    perform private.consume_quota(v_uid, 'ridesPerDay', 1);
+  end if;
+
   if v_bike_id is not null
      and not exists (select 1 from public.bikes b where b.id = v_bike_id and b.user_id = v_uid) then
     perform private.raise_api_error('VALIDATION_FAILED', 400, 'bikeId is not one of your bikes',
@@ -363,7 +589,7 @@ begin
   values
     (v_ride_id, v_uid, v_bike_id, v_group_id,
      (v_summary ->> 'startedAt')::timestamptz, (v_summary ->> 'endedAt')::timestamptz, v_summary ->> 'timezone',
-     v_summary, v_route, private.compute_route_shared(v_route, v_uid))
+     v_summary, v_route, private.compute_route_shared(v_route, v_uid, v_ride_id))
   on conflict (id) do update
      set bike_id = excluded.bike_id,
          group_ride_id = excluded.group_ride_id,
@@ -389,6 +615,8 @@ begin
           p_payload #>> '{style,coreVersion}', p_payload -> 'style')
   on conflict (ride_id) where scope = 'RIDE' do update
      set computed_at = excluded.computed_at, core_version = excluded.core_version, profile = excluded.profile;
+
+  perform private.check_ride_storage_quota(v_uid);
 
   update public.profiles p set last_active_at = now() where p.id = v_uid;
   return v_ride_id;
@@ -429,16 +657,17 @@ begin
   if coalesce(p_profile ->> 'scope', '') not in ('ROLLING_30D', 'ALL_TIME') then v_fields := array_append(v_fields, 'scope'); end if;
   if p_profile ? 'rideId' and pg_catalog.jsonb_typeof(p_profile -> 'rideId') <> 'null' then v_fields := array_append(v_fields, 'rideId'); end if;
   if not private.is_iso_timestamp(p_profile -> 'computedAt') then v_fields := array_append(v_fields, 'computedAt'); end if;
-  if pg_catalog.jsonb_typeof(p_profile -> 'traits') is distinct from 'object' then v_fields := array_append(v_fields, 'traits'); end if;
   if p_profile ? 'coreVersion' and pg_catalog.jsonb_typeof(p_profile -> 'coreVersion') <> 'null'
      and (pg_catalog.jsonb_typeof(p_profile -> 'coreVersion') <> 'string' or char_length(p_profile ->> 'coreVersion') not between 1 and 40) then
     v_fields := array_append(v_fields, 'coreVersion');
   end if;
-  if pg_column_size(p_profile) > 65536 then v_fields := array_append(v_fields, 'profile'); end if;
+  if octet_length(p_profile::text) > 16384 then v_fields := array_append(v_fields, 'profile'); end if;
+  v_fields := v_fields || private.style_profile_errors(p_profile, '');
   if cardinality(v_fields) > 0 then
     perform private.raise_api_error('VALIDATION_FAILED', 400, 'invalid style profile',
       pg_catalog.jsonb_build_object('fields', pg_catalog.to_jsonb(v_fields)));
   end if;
+  perform private.consume_quota(v_uid, 'styleProfileUpsertsPerDay', 1);
 
   insert into public.riding_style_profiles as sp (user_id, scope, ride_id, computed_at, core_version, profile)
   values (v_uid, p_profile ->> 'scope', null, (p_profile ->> 'computedAt')::timestamptz,
@@ -502,11 +731,14 @@ begin
      where m.group_ride_id = p_group_ride_id
   ),
   -- One ride per member; after an app restart mid-ride there can be several: keep the longest.
+  -- A rider whose ride_recording consent is currently withdrawn is not shown (DPDP §6(4)): their
+  -- card is empty and they take no part in the comparative highlights.
   picked as (
     select distinct on (r.user_id) r.user_id, r.id as ride_id, sp.profile
       from public.rides r
       join public.riding_style_profiles sp on sp.ride_id = r.id and sp.scope = 'RIDE'
      where r.group_ride_id = p_group_ride_id
+       and private.has_consent(r.user_id, 'ride_recording')
      order by r.user_id, r.moving_time_s desc nulls last, r.started_at, r.id
   ),
   trait_keys (trait, ord, highlight, personal) as (
@@ -580,7 +812,8 @@ revoke execute on function public.get_group_style_cards(uuid) from public;
 grant execute on function public.get_group_style_cards(uuid) to authenticated;
 
 -- Each participant's privacy-trimmed route (route_shared, never route), in join order, as GeoJSON
--- MultiLineString with 6-decimal coordinates. Null for members whose ride is not synced yet.
+-- MultiLineString with 6-decimal coordinates. Null for members whose ride is not synced yet, or
+-- whose ride_recording consent is withdrawn.
 create function private.get_group_ride_routes(p_group_ride_id uuid)
 returns table (user_id uuid, display_name text, join_order integer, ride_id uuid, route_shared jsonb)
 language plpgsql
@@ -599,6 +832,7 @@ begin
     left join lateral (
       select r.id, r.route_shared from public.rides r
        where r.group_ride_id = p_group_ride_id and r.user_id = m.user_id
+         and private.has_consent(r.user_id, 'ride_recording')
        order by r.moving_time_s desc nulls last, r.started_at, r.id
        limit 1) p on true
    where m.group_ride_id = p_group_ride_id
@@ -622,6 +856,62 @@ grant execute on function public.get_group_ride_routes(uuid) to authenticated;
 -- Personal statistics (the rider vs their own history; invoker, so RLS scopes them to the caller).
 -- No speed aggregates: the product does not glorify speed (ARCHITECTURE §1).
 -- =============================================================================================
+
+-- high > medium > low, for "the minimum confidence" (CONTRACTS §3.2).
+create function private.confidence_order(p text) returns integer
+language sql
+immutable
+set search_path = ''
+as $$ select case p when 'high' then 3 when 'medium' then 2 when 'low' then 1 end $$;
+revoke execute on function private.confidence_order(text) from public;
+grant execute on function private.confidence_order(text) to authenticated;
+
+-- A total over rides as a MeasuredValue (CONTRACTS §3.1), from per-ride MeasuredValues:
+--   value       the sum over the rides whose value is known (callers also report how many are
+--               unknown, so the app can say "at least");
+--   confidence  the minimum of the contributing confidences (§3.2);
+--   sd          Σ sd_i. Errors of one rider's rides are NOT independent (same phone, same mount,
+--               same Doppler/barometer biases), so the root-sum-square would be optimistic. For
+--               any correlation, sd(Σ X_i) ≤ Σ sd(X_i) (Minkowski inequality), with equality for
+--               fully correlated errors, so Σ sd_i is an honest upper bound. Null when any
+--               contributing ride has no sd.
+-- No rides at all is an exact zero.
+create function private.measured_total(p_rides bigint, p_known bigint, p_sum double precision,
+                                       p_sd_missing bigint, p_sd_sum double precision, p_min_order integer)
+returns jsonb
+language sql
+immutable
+set search_path = ''
+as $$
+  select case
+    when p_rides = 0 then '{"value": 0, "confidence": "high", "sd": 0}'::jsonb
+    when p_known = 0 then '{"value": null, "confidence": null, "sd": null}'::jsonb
+    else pg_catalog.jsonb_build_object(
+           'value', p_sum,
+           'confidence', case p_min_order when 3 then 'high' when 2 then 'medium' else 'low' end,
+           'sd', case when p_sd_missing = 0 then coalesce(p_sd_sum, 0) end)
+  end
+$$;
+revoke execute on function private.measured_total(bigint, bigint, double precision, bigint, double precision, integer) from public;
+grant execute on function private.measured_total(bigint, bigint, double precision, bigint, double precision, integer) to authenticated;
+
+-- A stored MeasuredValue normalised to {value, confidence, sd}, or all null.
+create function private.measured_or_null(p jsonb) returns jsonb
+language sql
+immutable
+set search_path = ''
+as $$
+  select case when private.num(p -> 'value') is null then '{"value": null, "confidence": null, "sd": null}'::jsonb
+              else pg_catalog.jsonb_build_object('value', private.num(p -> 'value'), 'confidence', p ->> 'confidence',
+                                                 'sd', private.num(p -> 'sd')) end
+$$;
+revoke execute on function private.measured_or_null(jsonb) from public;
+grant execute on function private.measured_or_null(jsonb) to authenticated;
+
+-- Totals for the caller's rides, optionally filtered by start time and bike. Measured totals are
+-- MeasuredValues (see measured_total); clock durations and counts are plain numbers (§3.1). The
+-- lean records are the largest maxima measured with at least medium confidence, each with its
+-- own ride's confidence and sd.
 create function public.get_personal_stats(
   p_from timestamptz default null, p_to timestamptz default null, p_bike_id uuid default null)
 returns jsonb
@@ -633,6 +923,9 @@ as $$
   with r as (
     select x.*,
            private.num(x.summary #> '{distanceM,sd}') as distance_sd,
+           private.confidence_order(x.summary #>> '{distanceM,confidence}') as distance_order,
+           private.num(x.summary #> '{elevation,gainM,sd}') as gain_sd,
+           private.confidence_order(x.summary #>> '{elevation,gainM,confidence}') as gain_order,
            x.summary #>> '{lean,maxLeftRad,confidence}' as lean_left_conf,
            x.summary #>> '{lean,maxRightRad,confidence}' as lean_right_conf
       from public.rides x
@@ -643,18 +936,28 @@ as $$
   )
   select pg_catalog.jsonb_build_object(
     'rideCount', count(*),
-    'distanceM', coalesce(sum(r.distance_m), 0),
-    -- Ride distance errors are independent, so the total's 1-sigma is the root-sum-square;
-    -- unknown when any ride with a distance lacks an sd.
-    'distanceSdM', case when count(*) filter (where r.distance_m is not null and r.distance_sd is null) = 0
-                        then sqrt(coalesce(sum(r.distance_sd ^ 2), 0)) end,
+    'distanceM', private.measured_total(count(*), count(r.distance_m), sum(r.distance_m),
+                   count(*) filter (where r.distance_m is not null and r.distance_sd is null),
+                   sum(r.distance_sd) filter (where r.distance_m is not null),
+                   min(r.distance_order) filter (where r.distance_m is not null)),
+    'ridesWithUnknownDistance', count(*) filter (where r.distance_m is null),
+    'elevationGainM', private.measured_total(count(*), count(r.elevation_gain_m), sum(r.elevation_gain_m),
+                        count(*) filter (where r.elevation_gain_m is not null and r.gain_sd is null),
+                        sum(r.gain_sd) filter (where r.elevation_gain_m is not null),
+                        min(r.gain_order) filter (where r.elevation_gain_m is not null)),
+    'ridesWithUnknownElevationGain', count(*) filter (where r.elevation_gain_m is null),
     'movingTimeS', coalesce(sum(r.moving_time_s), 0),
     'elapsedS', coalesce(sum(r.elapsed_s), 0),
-    'elevationGainM', coalesce(sum(r.elevation_gain_m), 0),
     'cornerCount', coalesce(sum(r.corner_count), 0),
     -- Only lean maxima measured with at least medium confidence count as a personal record.
-    'maxLeanLeftRad', max(r.max_lean_left_rad) filter (where r.lean_left_conf in ('high', 'medium')),
-    'maxLeanRightRad', max(r.max_lean_right_rad) filter (where r.lean_right_conf in ('high', 'medium')),
+    'maxLeanLeftRad', private.measured_or_null(
+       (pg_catalog.array_agg(r.summary #> '{lean,maxLeftRad}' order by r.max_lean_left_rad desc)
+          filter (where r.lean_left_conf in ('high', 'medium') and r.max_lean_left_rad is not null))[1]),
+    'maxLeanRightRad', private.measured_or_null(
+       (pg_catalog.array_agg(r.summary #> '{lean,maxRightRad}' order by r.max_lean_right_rad desc)
+          filter (where r.lean_right_conf in ('high', 'medium') and r.max_lean_right_rad is not null))[1]),
+    'leanRecordBasisRideCount', count(*) filter (where (r.lean_left_conf in ('high', 'medium') and r.max_lean_left_rad is not null)
+                                                     or (r.lean_right_conf in ('high', 'medium') and r.max_lean_right_rad is not null)),
     'groupRideCount', count(*) filter (where r.group_ride_id is not null),
     'lowConfidenceRideCount', count(*) filter (where r.overall_confidence = 'low'),
     'firstRideAt', min(r.started_at),
@@ -669,15 +972,20 @@ grant execute on function public.get_personal_stats(timestamptz, timestamptz, uu
 
 grant execute on function private.raise_api_error(text, integer, text, jsonb) to authenticated;
 
--- Weekly/monthly/daily buckets in each ride's own local time zone. Trait averages use only rides
--- whose trait confidence is at least medium (CONTRACTS §3.2 / §5.3).
+-- Daily/weekly/monthly buckets in each ride's own local time zone. Trait averages use only rides
+-- whose trait confidence is at least medium (CONTRACTS §3.2 / §5.3), and trait_ride_counts says
+-- how many rides each average rests on. Distance and elevation carry the same honest uncertainty
+-- as get_personal_stats (Σ sd, minimum confidence, unknown rides counted, never treated as 0).
 create function public.get_personal_trends(
   p_from timestamptz, p_to timestamptz, p_bucket text default 'week')
 returns table (
-  bucket_start date, ride_count integer, distance_m double precision, moving_time_s double precision,
-  elevation_gain_m double precision, corner_count integer,
+  bucket_start date, ride_count integer,
+  distance_m double precision, distance_sd_m double precision, distance_confidence text, rides_with_unknown_distance integer,
+  moving_time_s double precision,
+  elevation_gain_m double precision, elevation_gain_sd_m double precision, elevation_gain_confidence text,
+  corner_count integer,
   braking_smoothness numeric, acceleration_smoothness numeric, cornering_smoothness numeric,
-  corner_consistency numeric, overall_smoothness numeric)
+  corner_consistency numeric, overall_smoothness numeric, trait_ride_counts jsonb)
 language plpgsql
 stable
 security invoker
@@ -693,28 +1001,48 @@ begin
   end if;
   return query
   with r as (
-    select x.*, sp.profile,
-           date_trunc(p_bucket, x.started_at at time zone x.timezone)::date as b
+    select x.distance_m, x.moving_time_s, x.elevation_gain_m, x.corner_count,
+           private.num(x.summary #> '{distanceM,sd}') as distance_sd,
+           private.confidence_order(x.summary #>> '{distanceM,confidence}') as distance_order,
+           private.num(x.summary #> '{elevation,gainM,sd}') as gain_sd,
+           private.confidence_order(x.summary #>> '{elevation,gainM,confidence}') as gain_order,
+           date_trunc(p_bucket, x.started_at at time zone x.timezone)::date as b,
+           t.trait
       from public.rides x
       left join public.riding_style_profiles sp on sp.ride_id = x.id and sp.scope = 'RIDE'
+      -- One row per ride: the five trait scores that count (confidence ≥ medium) as a jsonb object.
+      cross join lateral (
+        select pg_catalog.jsonb_object_agg(k, private.num(sp.profile #> array['traits', k, 'score'])) as trait
+          from pg_catalog.unnest(array['brakingSmoothness', 'accelerationSmoothness', 'corneringSmoothness',
+                                       'cornerConsistency', 'overallSmoothness']) k
+         where sp.profile #>> array['traits', k, 'confidence'] in ('high', 'medium')
+           and private.num(sp.profile #> array['traits', k, 'score']) is not null) t
      where x.user_id = (select auth.uid()) and x.started_at >= p_from and x.started_at < p_to
   )
   select r.b,
          count(*)::integer,
-         coalesce(sum(r.distance_m), 0),
+         sum(r.distance_m),
+         case when count(*) filter (where r.distance_m is not null and r.distance_sd is null) = 0
+              then sum(r.distance_sd) filter (where r.distance_m is not null) end,
+         case min(r.distance_order) filter (where r.distance_m is not null) when 3 then 'high' when 2 then 'medium' when 1 then 'low' end,
+         (count(*) filter (where r.distance_m is null))::integer,
          coalesce(sum(r.moving_time_s), 0),
-         coalesce(sum(r.elevation_gain_m), 0),
+         sum(r.elevation_gain_m),
+         case when count(*) filter (where r.elevation_gain_m is not null and r.gain_sd is null) = 0
+              then sum(r.gain_sd) filter (where r.elevation_gain_m is not null) end,
+         case min(r.gain_order) filter (where r.elevation_gain_m is not null) when 3 then 'high' when 2 then 'medium' when 1 then 'low' end,
          coalesce(sum(r.corner_count), 0)::integer,
-         round(avg(private.num(r.profile #> '{traits,brakingSmoothness,score}'))
-               filter (where r.profile #>> '{traits,brakingSmoothness,confidence}' in ('high', 'medium'))::numeric, 1),
-         round(avg(private.num(r.profile #> '{traits,accelerationSmoothness,score}'))
-               filter (where r.profile #>> '{traits,accelerationSmoothness,confidence}' in ('high', 'medium'))::numeric, 1),
-         round(avg(private.num(r.profile #> '{traits,corneringSmoothness,score}'))
-               filter (where r.profile #>> '{traits,corneringSmoothness,confidence}' in ('high', 'medium'))::numeric, 1),
-         round(avg(private.num(r.profile #> '{traits,cornerConsistency,score}'))
-               filter (where r.profile #>> '{traits,cornerConsistency,confidence}' in ('high', 'medium'))::numeric, 1),
-         round(avg(private.num(r.profile #> '{traits,overallSmoothness,score}'))
-               filter (where r.profile #>> '{traits,overallSmoothness,confidence}' in ('high', 'medium'))::numeric, 1)
+         round(avg((r.trait ->> 'brakingSmoothness')::numeric), 1),
+         round(avg((r.trait ->> 'accelerationSmoothness')::numeric), 1),
+         round(avg((r.trait ->> 'corneringSmoothness')::numeric), 1),
+         round(avg((r.trait ->> 'cornerConsistency')::numeric), 1),
+         round(avg((r.trait ->> 'overallSmoothness')::numeric), 1),
+         pg_catalog.jsonb_build_object(
+           'brakingSmoothness', count(*) filter (where r.trait ? 'brakingSmoothness'),
+           'accelerationSmoothness', count(*) filter (where r.trait ? 'accelerationSmoothness'),
+           'corneringSmoothness', count(*) filter (where r.trait ? 'corneringSmoothness'),
+           'cornerConsistency', count(*) filter (where r.trait ? 'cornerConsistency'),
+           'overallSmoothness', count(*) filter (where r.trait ? 'overallSmoothness'))
     from r
    group by r.b
    order by r.b;
@@ -771,17 +1099,36 @@ set search_path = ''
 as $$
 declare
   v_uid uuid := private.require_user();
+  v_token_owner uuid;
   v_id uuid;
 begin
   if p_install_id is null or coalesce(p_platform, '') not in ('android', 'ios') then
     perform private.raise_api_error('VALIDATION_FAILED', 400, 'install id and platform (android|ios) are required',
       '{"fields": ["p_install_id", "p_platform"]}');
   end if;
-  -- An install or push token that moves to another account belongs to the new account only:
-  -- the previous owner must stop receiving pushes on this phone.
-  delete from public.devices d
-   where (d.install_id = p_install_id and d.user_id <> v_uid)
-      or (p_push_token is not null and d.push_token = p_push_token and d.install_id <> p_install_id);
+  -- One phone signing in to another account: the install (installId lives only on that phone)
+  -- moves to the new account, and the previous account stops receiving this phone's pushes.
+  delete from public.devices d where d.install_id = p_install_id and d.user_id <> v_uid;
+  -- A push token is bound to one install. Presenting another rider's token from a different
+  -- install is refused: it would cut them off from SOS and stop-request pushes and send ours to
+  -- their phone. The rider's own stale install (e.g. after reinstalling) just loses the token.
+  if p_push_token is not null then
+    select d.user_id into v_token_owner
+      from public.devices d
+     where d.push_token = p_push_token and d.install_id <> p_install_id;
+    if v_token_owner is not null and v_token_owner <> v_uid then
+      perform private.raise_api_error('CONFLICT', 409, 'this push token is registered to another install');
+    end if;
+    update public.devices d set push_token = null
+     where d.push_token = p_push_token and d.install_id <> p_install_id and d.user_id = v_uid;
+  end if;
+  -- Bounded per rider: a new install evicts the rider's least recently updated ones.
+  if not exists (select 1 from public.devices d where d.install_id = p_install_id) then
+    delete from public.devices d
+     where d.id in (select o.id from public.devices o where o.user_id = v_uid
+                     order by o.updated_at desc, o.id
+                    offset private.quota_limit('devicesPerUser') - 1);
+  end if;
   insert into public.devices as d (user_id, install_id, platform, model, app_version, push_token)
   values (v_uid, p_install_id, p_platform, p_model, p_app_version, p_push_token)
   on conflict (install_id) do update
@@ -1026,7 +1373,11 @@ as $$ select * from private.get_crew_members(p_crew_id) $$;
 revoke execute on function public.get_crew_members(uuid) from public;
 grant execute on function public.get_crew_members(uuid) to authenticated;
 
--- The group ride's current LEADER links it to one of their crews (null unlinks).
+-- The group ride's current LEADER links it to a crew (null unlinks). Linking shows the ride's
+-- metadata and roster (user ids, join and leave times) to every crew member, so it is allowed
+-- only while the ride is ACTIVE (riders who join afterwards see the link; riders of a finished
+-- ride never agreed to share it with that crew) and only for a crew the leader owns or
+-- administers. Unlinking is always allowed.
 create function private.link_group_ride_to_crew(p_group_ride_id uuid, p_crew_id uuid) returns void
 language plpgsql
 security definer
@@ -1040,9 +1391,14 @@ begin
                     and m.role = 'LEADER' and m.left_at is null) then
     perform private.raise_api_error('NOT_LEADER', 403, 'only the group ride leader can link it to a crew');
   end if;
-  if p_crew_id is not null and not exists (
-       select 1 from public.crew_members m where m.crew_id = p_crew_id and m.user_id = v_uid) then
-    perform private.raise_api_error('NOT_A_MEMBER', 403, 'not a member of this crew');
+  if p_crew_id is not null then
+    if not exists (select 1 from public.crew_members m
+                    where m.crew_id = p_crew_id and m.user_id = v_uid and m.role in ('OWNER', 'ADMIN')) then
+      perform private.raise_api_error('FORBIDDEN', 403, 'only a crew owner or admin can link a group ride to the crew');
+    end if;
+    if not exists (select 1 from public.group_rides g where g.id = p_group_ride_id and g.status = 'ACTIVE') then
+      perform private.raise_api_error('RIDE_ENDED', 410, 'an ended group ride cannot be linked to a crew');
+    end if;
   end if;
   update public.group_rides g set crew_id = p_crew_id where g.id = p_group_ride_id;
 end
@@ -1055,3 +1411,36 @@ language sql volatile security invoker set search_path = ''
 as $$ select private.link_group_ride_to_crew(p_group_ride_id, p_crew_id) $$;
 revoke execute on function public.link_group_ride_to_crew(uuid, uuid) from public;
 grant execute on function public.link_group_ride_to_crew(uuid, uuid) to authenticated;
+
+-- The invite code of an ACTIVE group ride, for its current participants only (to share it). The
+-- code admits anyone to the live 1 Hz positions, so it is not readable from group_rides by crew
+-- members or riders who left.
+create function private.get_group_ride_invite_code(p_group_ride_id uuid) returns text
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+declare
+  v_uid uuid := private.require_user();
+  v_code text;
+begin
+  if not exists (select 1 from public.group_ride_members m
+                  where m.group_ride_id = p_group_ride_id and m.user_id = v_uid and m.left_at is null) then
+    perform private.raise_api_error('NOT_A_MEMBER', 403, 'not a current member of this group ride');
+  end if;
+  select g.invite_code into v_code from public.group_rides g where g.id = p_group_ride_id and g.status = 'ACTIVE';
+  if v_code is null then
+    perform private.raise_api_error('RIDE_ENDED', 410, 'group ride has ended');
+  end if;
+  return v_code;
+end
+$$;
+revoke execute on function private.get_group_ride_invite_code(uuid) from public;
+grant execute on function private.get_group_ride_invite_code(uuid) to authenticated;
+
+create function public.get_group_ride_invite_code(p_group_ride_id uuid) returns text
+language sql stable security invoker set search_path = ''
+as $$ select private.get_group_ride_invite_code(p_group_ride_id) $$;
+revoke execute on function public.get_group_ride_invite_code(uuid) from public;
+grant execute on function public.get_group_ride_invite_code(uuid) to authenticated;

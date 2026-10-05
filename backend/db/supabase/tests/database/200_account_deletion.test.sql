@@ -3,7 +3,7 @@
 -- keeps other riders' history intact and queues their raw files in R2 for deletion.
 begin;
 set local search_path = extensions, public;
-select plan(18);
+select plan(20);
 
 -- Every text/jsonb/uuid column in public and private whose value contains p_id. The R2 outbox is
 -- excluded: it must hold raw/{userId}/ until the Worker has purged R2, then it is emptied.
@@ -114,9 +114,13 @@ select results_eq(
   'the rider''s raw files in R2 are queued for deletion (account prefix, ride prefix, segment)');
 select results_eq(
   $$select subject_hash, inventory from private.erasure_log$$,
-  $$select encode(sha256(convert_to(tests.id('alice')::text, 'UTF8')), 'hex'),
+  $$select private.erasure_subject_hash(tests.id('alice')),
            '{"rides": 1, "rawSegments": 1, "groupRides": 1, "crews": 1}'::jsonb$$,
-  'a non-identifying erasure record is kept (hash of the id and counts only)');
+  'a pseudonymous erasure record is kept (keyed hash of the id and counts only)');
+select isnt((select subject_hash from private.erasure_log), encode(sha256(convert_to(tests.id('alice')::text, 'UTF8')), 'hex'),
+            'the subject hash is keyed: someone holding only the user id cannot link the record to it');
+select is_empty($$select 1 from private.signup_allowlist where email like tests.id('alice')::text || '%'$$,
+                'the beta invitation (e-mail address) is erased too');
 select ok((select bool_and(e.erased_at > now() - interval '1 minute') from private.erasure_log e), 'the erasure record is timestamped');
 
 -- Deleting a rider who owns nothing shared also works (no group, no crew).

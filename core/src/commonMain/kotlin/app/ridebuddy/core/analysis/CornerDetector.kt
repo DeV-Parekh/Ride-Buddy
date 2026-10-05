@@ -38,6 +38,8 @@ object CornerDetector {
     const val ENTRY_FRACTION = 0.10
     const val PLATEAU = 0.95
     const val APEX_GAP_S = 1.0
+    const val APEX_REGION_FRACTION = 0.8
+    const val APEX_REGION_YAW_HZ = 0.5
 
     fun detect(speed: DoubleArray, yawRate: DoubleArray, latAccel: DoubleArray, tickHz: Double): List<CornerSegment> {
         val n = speed.size
@@ -122,6 +124,32 @@ object CornerDetector {
             lastExit = exit
         }
         return corners
+    }
+
+    /**
+     * The apex *region* of a corner, used to estimate the apex lean and radius: the contiguous run around the maximum
+     * of the curvature κ = |ψ̇|/v computed from [smoothYawRate] (a yaw rate low-passed well below the rider's body
+     * sway, ≈ 0.5 Hz) where κ ≥ [APEX_REGION_FRACTION]·κ_max.
+     *
+     * Why not the single apex tick: the apex is chosen where the measured κ is largest, and κ carries the same yaw
+     * noise as the kinematic lean (φ = atan(v·ψ̇/g₀)), so the lean *at* that tick is biased upward by the noise that
+     * selected it (≈ +3° in a pocket in simulation). A region defined by a heavily smoothed κ depends on the road
+     * geometry rather than on the noise, and averaging over it removes the selection bias (simulation: |bias| ≤ 0.1°,
+     * see README §4.1).
+     */
+    fun apexRegion(speed: DoubleArray, smoothYawRate: DoubleArray, entry: Int, exit: Int): IntRange {
+        val kappa = DoubleArray(exit - entry + 1) { k ->
+            val i = entry + k
+            if (smoothYawRate[i].isNaN() || speed[i].isNaN()) 0.0 else abs(smoothYawRate[i]) / max(speed[i], 1.0)
+        }
+        var argMax = 0
+        for (k in kappa.indices) if (kappa[k] > kappa[argMax]) argMax = k
+        val threshold = APEX_REGION_FRACTION * kappa[argMax]
+        var lo = argMax
+        while (lo - 1 >= 0 && kappa[lo - 1] >= threshold) lo--
+        var hi = argMax
+        while (hi + 1 < kappa.size && kappa[hi + 1] >= threshold) hi++
+        return (entry + lo)..(entry + hi)
     }
 
     /**

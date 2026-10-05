@@ -2,7 +2,7 @@
 -- group-ride archive upserts, the R2 delete outbox, retention purge, the size budget and flags.
 begin;
 set local search_path = extensions, public;
-select plan(31);
+select plan(38);
 
 select tests.remember('alice', tests.create_user('Alice'));
 select tests.remember('bob', tests.create_user('Bob'));
@@ -89,9 +89,12 @@ select tests.as_postgres();
 insert into public.group_ride_events (group_ride_id, sseq, kind, payload, created_at)
 values (tests.id('group'), 50, 'sos', '{"lat": 12.9, "lon": 77.6}', now() - interval '400 days');
 insert into private.erasure_log (subject_hash, erased_at) values (repeat('c', 64), now() - interval '366 days'), (repeat('d', 64), now());
+insert into private.usage_counters (user_id, quota, day, used) values
+  (tests.id('alice'), 'ridesPerDay', current_date - 30, 3), (tests.id('alice'), 'ridesPerDay', current_date, 1)
+on conflict do nothing;
 select tests.as_service_role();
-select is(public.purge_expired(), '{"erasureLog": 1, "groupRideEvents": 1}'::jsonb,
-          'purge_expired removes year-old events (they can hold SOS locations) and erasure records');
+select is(public.purge_expired(), '{"erasureLog": 1, "groupRideEvents": 1, "usageCounters": 1}'::jsonb,
+          'purge_expired removes year-old events (they can hold SOS locations), erasure records and old quota counters');
 select tests.as_postgres();
 select results_eq('select sseq from public.group_ride_events order by 1', array[1::bigint], 'recent events are kept');
 
@@ -108,18 +111,42 @@ insert into public.consents (user_id, purpose, granted, notice_version) values
   (tests.id('bob'), 'group_location_sharing', true, 'v1'),
   (tests.id('bob'), 'group_location_sharing', false, 'v1');
 select tests.as_service_role();
-select is(public.group_ride_eligibility(tests.id('alice')), '{"adultConfirmed": true, "groupLocationSharingConsent": true}'::jsonb,
-          'the Worker sees an adult who consented to live location sharing as eligible');
+select is(public.group_ride_eligibility(tests.id('alice')),
+          '{"adultConfirmed": true, "groupLocationSharingConsent": true, "rawUploadConsent": true}'::jsonb,
+          'the Worker sees an adult who consented to live location sharing (and raw upload) as eligible');
 select is(public.group_ride_eligibility(tests.id('bob')) ->> 'groupLocationSharingConsent', 'false',
           'a withdrawn location-sharing consent makes the rider ineligible');
 select tests.authenticate_as(tests.id('alice'));
 select throws_ok(format('select public.group_ride_eligibility(%L)', tests.id('bob')), '42501', null,
                  'riders cannot query other riders'' eligibility');
 
+-- ============================================================================ raw_upload consent
+select tests.as_postgres();
+truncate private.r2_delete_outbox;
+insert into public.consents (user_id, purpose, granted, notice_version) values (tests.id('alice'), 'raw_upload', false, 'v2');
+select is_empty(format('select 1 from public.ride_raw_segments where ride_id = %L', tests.id('ride')),
+                'withdrawing raw_upload consent deletes the rider''s raw segment records');
+select results_eq($$select kind, r2_key from private.r2_delete_outbox order by kind, r2_key$$,
+                  format($$values ('OBJECT'::text, 'raw/%1$s/%2$s/0000.rbr'::text), ('PREFIX', 'raw/%1$s/')$$, tests.id('alice'), tests.id('ride')),
+                  'and queues the objects and the rider''s whole prefix for deletion from R2');
+select tests.as_service_role();
+select is(public.group_ride_eligibility(tests.id('alice')) ->> 'rawUploadConsent', 'false',
+          'the Worker can see the withdrawal before presigning an upload');
+select lives_ok(format($$insert into public.ride_raw_segments (ride_id, segment_index, object_key, size_bytes, sha256, format_version)
+                         values (%1$L, 5, 'raw/%2$s/%1$s/0005.rbr', 100, repeat('0f', 32), '1.0')$$, tests.id('ride'), tests.id('alice')),
+                'a segment uploaded without consent does not make the Worker''s upsert fail');
+select tests.as_postgres();
+select is_empty(format('select 1 from public.ride_raw_segments where ride_id = %L', tests.id('ride')),
+                'but it is not recorded');
+select is((select count(*)::integer from private.r2_delete_outbox where r2_key = 'raw/' || tests.id('alice') || '/' || tests.id('ride') || '/0005.rbr'), 1,
+          'and its object is queued for deletion instead of being orphaned in R2');
+
 -- ============================================================================ feature flags
 select tests.as_service_role();
 select results_eq($$update public.feature_flags set enabled = true where key = 'crash_detection' returning enabled$$, array[true],
                   'the service role flips a flag');
+select throws_ok($$update public.feature_flags set rollout = '{"userIds": ["5eed0000-0000-4000-8000-000000000001"]}' where key = 'sentry'$$,
+                 '23514', null, 'flag rollouts are public, so they can never list user ids');
 select tests.authenticate_as(tests.id('alice'));
 select throws_ok($$update public.feature_flags set enabled = true where key = 'obd_bike_health'$$, '42501', null,
                  'riders cannot change flags');

@@ -3,7 +3,7 @@
 -- no-rankings rule (CONTRACTS §5.4). Discovered from the catalogs, so new objects are covered.
 begin;
 set local search_path = extensions, public;
-select plan(18);
+select plan(20);
 
 select is(
   array(select c.relname::text from pg_class c
@@ -77,6 +77,17 @@ select is(
         'ride_raw_segments:delete', 'ride_raw_segments:insert', 'ride_raw_segments:select', 'ride_raw_segments:update',
         'rides:select'],
   'the Worker (service_role) has exactly the table grants CONTRACTS §9 lists');
+
+select ok(not has_column_privilege('authenticated', 'public.group_rides', 'invite_code', 'select'),
+          'riders cannot read group-ride invite codes from the table (crew members could join live rides)');
+
+select is(
+  array(select c.relname || '.' || c2::text from pg_class c, unnest(array['server_secrets', 'signup_allowlist', 'app_settings',
+                                                                          'quota_limits', 'usage_counters']) c2
+         where c.relname = c2 and c.relnamespace = 'private'::regnamespace
+           and (has_table_privilege('anon', c.oid, 'select') or has_table_privilege('authenticated', c.oid, 'select')
+                or has_table_privilege('service_role', c.oid, 'select'))),
+  '{}'::text[], 'the server secret, sign-up allowlist and quota tables are readable by no API role');
 
 select is(
   array(select c.relname::text from pg_class c

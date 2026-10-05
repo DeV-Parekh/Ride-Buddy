@@ -1,10 +1,11 @@
 -- Crash events, OBD snapshots, DTC episodes and the anonymous OBD compatibility knowledge base.
 begin;
 set local search_path = extensions, public;
-select plan(23);
+select plan(27);
 
 select tests.remember('alice', tests.create_user('Alice'));
 select tests.remember('bob', tests.create_user('Bob'));
+select tests.remember('carol', tests.create_user('Carol'));
 select tests.remember('alice_ride', tests.uuid7('2026-10-04T01:00:00Z'));
 select tests.remember('bob_ride', tests.uuid7('2026-10-04T02:00:00Z'));
 select tests.submit_ride_as(tests.id('alice'), tests.ride_payload(tests.id('alice_ride')));
@@ -77,10 +78,19 @@ select is_empty($$select 1 from public.obd_compat_reports where user_id = tests.
                 'individual reports are visible only to their reporter');
 
 select tests.as_anon();
+select is_empty('select 1 from public.obd_compat_summary',
+                'a bike reported by fewer than 3 riders is not published (a rare bike plus a date could identify them)');
+select tests.authenticate_as(tests.id('carol'));
+insert into public.obd_compat_reports (make, model, year, connector, elm_protocol, supported_pids)
+values ('Royal Enfield', 'Guerrilla 450', 2026, 'OBD2_16PIN', 'ISO_15765_4_CAN_11_500', '{5}');
+select throws_ok($$insert into public.obd_compat_reports (make, model, connector, elm_protocol, supported_pids)
+                   values ('Royal Enfield', 'see https://spam.example', 'OBD2_16PIN', 'UNKNOWN', '{}')$$,
+                 '23514', null, 'make/model are bike names, not a free-text channel (no URLs)');
+select tests.as_anon();
 select results_eq(
-  $$select report_count, reporter_count, pid_support, dtc_read_ok_count from public.obd_compat_summary$$,
-  $$values (2, 2, '{"4": 1, "5": 2, "12": 2, "13": 2, "17": 1}'::jsonb, 1)$$,
-  'the public summary aggregates reports per bike (case-insensitive) with per-PID counts');
+  $$select report_count, reporter_count, pid_support, dtc_read_ok_count, last_reported_on from public.obd_compat_summary$$,
+  $$values (3, 3, '{"4": 1, "5": 3, "12": 2, "13": 2, "17": 1}'::jsonb, 1, date_trunc('month', now())::date)$$,
+  'with 3 riders the summary aggregates reports per bike (case-insensitive), dated to the month only');
 select hasnt_column('public', 'obd_compat_summary', 'user_id', 'the public summary has no user ids');
 select throws_ok('select * from public.obd_compat_reports', '42501', null, 'anon cannot read raw reports');
 
@@ -90,6 +100,17 @@ select 'Hero', 'Xpulse ' || i, 'OBD2_16PIN', 'UNKNOWN', '{}' from generate_serie
 select throws_ok($$insert into public.obd_compat_reports (make, model, connector, elm_protocol, supported_pids)
                    values ('Hero', 'Spam', 'OBD2_16PIN', 'UNKNOWN', '{}')$$,
                  '23514', 'too many OBD compatibility reports today', 'at most 20 reports per rider per day');
+
+-- Daily caps on rider-written tables (free-tier protection). Lowered here to keep the test fast.
+select tests.as_postgres();
+update private.quota_limits set max_value = 1 where name in ('crashEventsPerDay', 'obdSnapshotsPerDay', 'dtcEventsPerDay');
+select tests.authenticate_as(tests.id('bob'));
+insert into public.crash_events (detected_at, outcome) values (now(), 'CANCELLED_BY_RIDER');
+select is((tests.api_error($$insert into public.crash_events (detected_at, outcome) values (now(), 'CANCELLED_BY_RIDER')$$)) #>> '{details,limit}',
+          'crashEventsPerDay', 'crash events are capped per rider per day (RATE_LIMITED)');
+insert into public.obd_snapshots (captured_at, readings) values (now(), '{}');
+select is((tests.api_error($$insert into public.obd_snapshots (captured_at, readings) values (now(), '{}')$$)) #>> '{details,limit}',
+          'obdSnapshotsPerDay', 'OBD snapshots are capped per rider per day');
 
 select * from finish();
 rollback;

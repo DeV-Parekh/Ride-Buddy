@@ -101,21 +101,26 @@ end $$;
 -- Fixtures (SECURITY DEFINER so they work whatever role the test is currently using).
 -- ---------------------------------------------------------------------------------------------
 
--- A signed-up user. By default an adult who consented to ride recording, so submit_ride works.
+-- A signed-up user (allow-listed first: sign-up is invite-only during the beta). By default an
+-- adult who consented to ride recording, live location sharing and raw upload, so submit_ride,
+-- group-ride membership and raw segments work.
 create function tests.create_user(p_name text, p_adult boolean default true, p_consent boolean default true)
 returns uuid
 language plpgsql security definer set search_path = '' as $$
 declare
   v_id uuid := pg_catalog.gen_random_uuid();
+  v_email text := v_id::text || '@example.test';
 begin
+  insert into private.signup_allowlist (email) values (v_email);
   insert into auth.users (id, email, raw_user_meta_data)
-  values (v_id, pg_catalog.lower(p_name) || '@example.test', pg_catalog.jsonb_build_object('full_name', p_name));
+  values (v_id, v_email, pg_catalog.jsonb_build_object('full_name', p_name));
   if p_adult then
     update public.profiles set adult_confirmed = true where id = v_id;
   end if;
   if p_consent then
     insert into public.consents (user_id, purpose, granted, notice_version)
-    values (v_id, 'ride_recording', true, 'test-1');
+    select v_id, purpose, true, 'test-1'
+      from pg_catalog.unnest(array['ride_recording', 'group_location_sharing', 'raw_upload']) as purpose;
   end if;
   return v_id;
 end $$;

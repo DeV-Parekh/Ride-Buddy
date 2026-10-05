@@ -4,7 +4,7 @@
 -- target row proved intact afterwards.
 begin;
 set local search_path = extensions, public;
-select plan(48);
+select plan(61);
 
 select tests.remember('alice', tests.create_user('Alice'));
 select tests.remember('bob', tests.create_user('Bob'));
@@ -83,7 +83,7 @@ values ('raw_upload', true, '2026-10', repeat('ab', 32));
 insert into public.consents (purpose, granted, notice_version) values ('raw_upload', false, '2026-10');
 select results_eq(
   $$select purpose, granted from public.my_consents_current order by purpose$$,
-  $$values ('raw_upload'::text, false), ('ride_recording'::text, true)$$,
+  $$values ('group_location_sharing'::text, true), ('raw_upload'::text, false), ('ride_recording'::text, true)$$,
   'my_consents_current shows the latest decision per purpose (withdrawal wins)');
 select throws_ok($$update public.consents set granted = true$$, '42501', null, 'clients cannot update consents');
 select throws_ok($$delete from public.consents$$, '42501', null, 'clients cannot delete consents');
@@ -97,7 +97,7 @@ select throws_ok($$update public.consents set granted = true where user_id = tes
                  '42501', 'consents are append-only; insert a new row to change a consent',
                  'even the table owner cannot rewrite the consent log (trigger)');
 select tests.authenticate_as(tests.id('bob'));
-select results_eq($$select count(*)::integer from public.consents$$, array[1], 'a stranger sees only their own consents');
+select results_eq($$select count(*)::integer from public.consents$$, array[3], 'a stranger sees only their own consents');
 
 -- ============================================================================ privacy_zones
 select tests.authenticate_as(tests.id('alice'));
@@ -107,9 +107,9 @@ with x as (
 select tests.remember('zone1', id) from x;
 select ok(
   (select extensions.st_distance(center, mask_center) + radius_m <= mask_radius_m
-          and mask_radius_m between radius_m * 1.25 and radius_m * 1.75
+          and mask_radius_m between radius_m * 1.25 + 40 and radius_m * 1.75 + 40
      from public.privacy_zones where id = tests.id('zone1')),
-  'the mask circle contains the true zone and adds 25-75 % of the radius');
+  'the mask circle contains the true zone and adds 25-75 % of the radius plus the 40 m grid-snap bound');
 select ok(
   (select not extensions.st_equals(center::extensions.geometry, mask_center::extensions.geometry)
      from public.privacy_zones where id = tests.id('zone1')),
@@ -121,6 +121,29 @@ select set_config('tests.mask_wkt', (select extensions.st_astext(mask_center) fr
 update public.privacy_zones set label = 'Home sweet home' where id = tests.id('zone1');
 select is((select extensions.st_astext(mask_center) from public.privacy_zones where id = tests.id('zone1')),
           current_setting('tests.mask_wkt'), 'renaming a zone keeps its mask (no re-randomisation to average out)');
+-- Re-creating the same zone, or nudging it within its 0.0005° grid cell, reproduces the same mask:
+-- several independent masks of one home could be intersected to narrow down its centre.
+delete from public.privacy_zones where id = tests.id('zone1');
+with x as (
+  insert into public.privacy_zones (label, center, radius_m)
+  values ('Home', 'SRID=4326;POINT(77.6 12.98)', 200) returning id)
+select tests.remember('zone1', id) from x;
+select is((select extensions.st_astext(mask_center) from public.privacy_zones where id = tests.id('zone1')),
+          current_setting('tests.mask_wkt'), 'deleting and re-creating a zone reproduces its mask exactly');
+update public.privacy_zones set center = 'SRID=4326;POINT(77.60008 12.98009)' where id = tests.id('zone1');
+select is((select extensions.st_astext(mask_center) from public.privacy_zones where id = tests.id('zone1')),
+          current_setting('tests.mask_wkt'), 'nudging a zone by ~13 m within its grid cell keeps the same mask');
+select ok((select extensions.st_distance(center, mask_center) + radius_m <= mask_radius_m
+             from public.privacy_zones where id = tests.id('zone1')),
+          'and that mask still contains the nudged circle');
+-- Zones near the edge of a grid cell: the 40 m bound covers the worst snap distance.
+insert into public.privacy_zones (label, center, radius_m)
+select 'Edge ' || i, extensions.st_setsrid(extensions.st_makepoint(77.60025 + i * 0.00049, 0.00024 + i * 0.0005), 4326)::extensions.geography, 50
+  from generate_series(0, 3) i;
+select ok((select bool_and(extensions.st_distance(center, mask_center) + radius_m <= mask_radius_m)
+             from public.privacy_zones where label like 'Edge %'),
+          'masks of zones at grid-cell corners (worst-case snapping, near the equator) still contain them');
+delete from public.privacy_zones where label like 'Edge %';
 update public.privacy_zones set center = 'SRID=4326;POINT(77.61 12.99)' where id = tests.id('zone1');
 select ok(
   (select extensions.st_distance(center, mask_center) + radius_m <= mask_radius_m
@@ -170,6 +193,38 @@ select results_eq($$select user_id from public.devices where push_token = 'token
 select tests.as_service_role();
 select results_eq($$select count(*)::integer from public.devices where push_token = 'token-A'$$, array[1],
                   'the Worker can read push tokens');
+
+-- ============================================================================ avatars
+select tests.authenticate_as(tests.id('alice'));
+select lives_ok($$update public.profiles set avatar_url = 'https://lh3.googleusercontent.com/a/ACg8ocK_x-Yz=s96-c' where id = tests.id('alice')$$,
+                'a Google avatar URL is accepted');
+select throws_ok($$update public.profiles set avatar_url = 'https://tracker.example/pixel.png?u=1' where id = tests.id('alice')$$,
+                 '23514', null, 'any other avatar host is refused (it would be a tracking pixel for co-members)');
+select tests.as_postgres();
+insert into private.signup_allowlist (email) values ('erin@example.test');
+insert into auth.users (id, email, raw_user_meta_data)
+values ('0000e000-0000-4000-8000-000000000001', 'erin@example.test', '{"full_name": "Erin", "avatar_url": "https://tracker.example/p.gif"}');
+select is((select avatar_url from public.profiles where id = '0000e000-0000-4000-8000-000000000001'), null,
+          'a non-Google avatar in the sign-up metadata is dropped');
+
+-- ============================================================================ push-token takeover
+select tests.remember('install_bob2', gen_random_uuid());
+select tests.authenticate_as(tests.id('alice'));
+select is((tests.api_error(format('select public.register_device(%L, %L, null, null, %L)', gen_random_uuid(), 'android', 'token-A'))) - 'message' - 'hint',
+          '{"code": "CONFLICT", "details": {}, "httpStatus": 409}',
+          'presenting another rider''s push token from a different install is refused');
+select tests.as_postgres();
+select results_eq($$select user_id, install_id from public.devices where push_token = 'token-A'$$,
+                  $$values (tests.id('bob'), tests.id('install1'))$$, 'the token owner keeps their device and push token');
+select tests.authenticate_as(tests.id('bob'));
+select lives_ok(format('select public.register_device(%L, %L, null, null, %L)', tests.id('install_bob2'), 'android', 'token-A'),
+                'a rider''s own new install takes over their own token');
+select results_eq($$select install_id, push_token from public.devices order by push_token nulls last$$,
+                  $$values (tests.id('install_bob2'), 'token-A'::text), (tests.id('install1'), null::text)$$,
+                  'the rider''s stale install keeps its row but loses the token');
+select lives_ok($$select public.register_device(gen_random_uuid(), 'android') from generate_series(1, 12)$$,
+                'registering many installs works');
+select is((select count(*)::integer from public.devices), 10, 'each rider keeps at most 10 installs (the oldest are evicted)');
 
 -- ============================================================================ anonymous sign-ins
 select tests.authenticate_as_anonymous(tests.id('carol'));

@@ -3,12 +3,14 @@
 -- through the private membership helpers (no 42P17 recursion).
 begin;
 set local search_path = extensions, public;
-select plan(43);
+select plan(56);
 
 select tests.remember('leader', tests.create_user('Leader'));
 select tests.remember('member', tests.create_user('Member'));
 select tests.remember('stranger', tests.create_user('Stranger'));
 select tests.remember('crewmate', tests.create_user('Crewmate'));
+select tests.remember('minor', tests.create_user('Minor', p_adult => false));
+select tests.remember('noshare', tests.create_user('NoShare', p_consent => false));
 
 -- ============================================================================ crews
 select tests.authenticate_as(tests.id('leader'));
@@ -93,24 +95,70 @@ select is_empty('select 1 from public.group_rides', 'a stranger cannot see the g
 select is_empty('select 1 from public.group_ride_members', 'a stranger cannot see its members');
 select is_empty('select 1 from public.group_ride_events', 'a stranger cannot see its events');
 
+-- The invite code admits anyone to the live positions: only current participants get it.
+select tests.authenticate_as(tests.id('member'));
+select throws_ok($$select invite_code from public.group_rides$$, '42501', null,
+                 'invite_code is not readable from the table, even by a participant');
+select lives_ok($$select id, name, status, crew_id, created_by, drift_threshold_m, created_at, ended_at from public.group_rides$$,
+                'every other group_rides column is readable');
+select is(public.get_group_ride_invite_code(tests.id('ride')), 'K7M2QX', 'a current participant gets the code to share it');
+
+-- Linking to a crew: crew members who were not on the ride see its metadata and roster, never
+-- events or the invite code.
+select is((tests.api_error(format('select public.link_group_ride_to_crew(%L, %L)', tests.id('ride'), tests.id('crew')))) ->> 'code',
+          'NOT_LEADER', 'only the leader links a group ride to a crew');
+select tests.authenticate_as(tests.id('leader'));
+select lives_ok(format('select public.link_group_ride_to_crew(%L, %L)', tests.id('ride'), tests.id('crew')),
+                'the leader links the active ride to the crew they own');
+select tests.authenticate_as(tests.id('crewmate'));
+select results_eq($$select name from public.group_rides$$, array['Nandi Hills sunrise'], 'a crew member sees a crew-linked ride');
+select is_empty('select 1 from public.group_ride_events', 'but not its events (they can hold locations)');
+select throws_ok($$select invite_code from public.group_rides$$, '42501', null,
+                 'nor its invite code (it would let them join and receive every rider''s live position)');
+select is((tests.api_error(format('select public.get_group_ride_invite_code(%L)', tests.id('ride')))) ->> 'code',
+          'NOT_A_MEMBER', 'get_group_ride_invite_code refuses crew members who are not on the ride');
+-- A leader who is only a plain MEMBER of a crew cannot expose their ride to it.
+select tests.remember('ride2', tests.create_group_ride(tests.id('crewmate')));
+select is((tests.api_error(format('select public.link_group_ride_to_crew(%L, %L)', tests.id('ride2'), tests.id('crew')))) ->> 'code',
+          'FORBIDDEN', 'only a crew OWNER or ADMIN can link a ride to the crew');
+
+-- DPDP backstop: the Worker checks group_ride_eligibility() before adding a rider; the table
+-- refuses a new member of an active ride without 18+ confirmation or location-sharing consent.
+select tests.as_service_role();
+select is((tests.api_error(format($$insert into public.group_ride_members (group_ride_id, user_id, role, join_order)
+                                    values (%L, %L, 'MEMBER', 3)$$, tests.id('ride'), tests.id('noshare')))) #>> '{details,reason}',
+          'CONSENT_REQUIRED', 'a rider without live-location consent cannot be added to an active ride');
+select is((tests.api_error(format($$insert into public.group_ride_members (group_ride_id, user_id, role, join_order)
+                                    values (%L, %L, 'MEMBER', 3)$$, tests.id('ride'), tests.id('minor')))) #>> '{details,reason}',
+          'ADULT_CONFIRMATION_REQUIRED', 'a rider who has not confirmed 18+ cannot be added to an active ride');
+select tests.as_postgres();
+insert into public.consents (user_id, purpose, granted, notice_version) values (tests.id('member'), 'group_location_sharing', false, 'v2');
+select tests.as_service_role();
+select lives_ok(format($$insert into public.group_ride_members (group_ride_id, user_id, role, join_order)
+                         values (%L, %L, 'MEMBER', 2)
+                         on conflict (group_ride_id, user_id) do update set role = excluded.role$$, tests.id('ride'), tests.id('member')),
+                'an upsert of an existing member (re-join, end-of-ride archive) is never blocked by a later withdrawal');
+
 -- A member who left keeps read access to the history of a ride they took part in.
 select tests.as_service_role();
 update public.group_ride_members set left_at = now() where group_ride_id = tests.id('ride') and user_id = tests.id('member');
 update public.group_rides set status = 'ENDED', ended_at = now() where id = tests.id('ride');
 select lives_ok($$insert into public.group_rides (id, name, invite_code) values (gen_random_uuid(), 'Reuse', 'K7M2QX')$$,
                 'an ended ride frees its invite code');
+select lives_ok(format($$insert into public.group_ride_members (group_ride_id, user_id, role, join_order, left_at)
+                         values (%L, %L, 'MEMBER', 3, now())$$, tests.id('ride'), tests.id('noshare')),
+                'the archive of an ENDED ride is not blocked (membership was checked live by the Worker)');
 select tests.authenticate_as(tests.id('member'));
 select results_eq($$select count(*)::integer from public.group_ride_events$$, array[1], 'a member who left still reads the history');
 
--- Linking to a crew: crew members who were not on the ride see its metadata and roster, never events.
-select is((tests.api_error(format('select public.link_group_ride_to_crew(%L, %L)', tests.id('ride'), tests.id('crew')))) ->> 'code',
-          'NOT_LEADER', 'only the leader links a group ride to a crew');
+-- Linked after the ride ended: the leader may only unlink.
 select tests.authenticate_as(tests.id('leader'));
-select lives_ok(format('select public.link_group_ride_to_crew(%L, %L)', tests.id('ride'), tests.id('crew')),
-                'the leader links the ride to their crew');
-select tests.authenticate_as(tests.id('crewmate'));
-select results_eq($$select name from public.group_rides$$, array['Nandi Hills sunrise'], 'a crew member sees a crew-linked ride');
-select is_empty('select 1 from public.group_ride_events', 'but not its events (they can hold locations)');
+select is((tests.api_error(format('select public.link_group_ride_to_crew(%L, %L)', tests.id('ride'), tests.id('crew')))) ->> 'code',
+          'RIDE_ENDED', 'an ended ride cannot be linked to a crew afterwards (its riders never agreed to share it)');
+select lives_ok(format('select public.link_group_ride_to_crew(%L, null)', tests.id('ride')), 'the leader can still unlink it');
+select tests.authenticate_as(tests.id('member'));
+select is((tests.api_error(format('select public.get_group_ride_invite_code(%L)', tests.id('ride')))) ->> 'code',
+          'NOT_A_MEMBER', 'a rider who left no longer gets the invite code');
 
 -- Ownership succession: the OWNER leaves, the earliest ADMIN takes over; the last one out deletes the crew.
 select tests.authenticate_as(tests.id('leader'));

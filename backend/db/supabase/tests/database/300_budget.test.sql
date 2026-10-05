@@ -6,7 +6,11 @@ begin;
 set local search_path = extensions, public;
 select plan(3);
 
-select tests.remember('alice', tests.create_user('Alice'));
+-- Four riders, so the 30-new-rides-per-day quota does not interfere with the 40-ride measurement.
+select tests.remember('rider0', tests.create_user('Rider0'));
+select tests.remember('rider1', tests.create_user('Rider1'));
+select tests.remember('rider2', tests.create_user('Rider2'));
+select tests.remember('rider3', tests.create_user('Rider3'));
 
 -- Real corners vary; tests.corner() repeats values and would flatter TOAST compression. Scale
 -- every number except the index by a random factor in [0.9, 1.1) (full-precision doubles, which
@@ -30,7 +34,7 @@ end $$;
 -- Submits long ride number p_i (distinct id and start time).
 create function pg_temp.submit_long_ride(p_i integer) returns uuid
 language sql volatile as $$
-  select tests.submit_ride_as(tests.id('alice'), jsonb_set(jsonb_set(
+  select tests.submit_ride_as(tests.id('rider' || (p_i % 4)), jsonb_set(jsonb_set(
            tests.ride_payload(tests.uuid7('2026-08-01T01:00:00Z'::timestamptz + make_interval(hours => p_i)),
                               jsonb_build_object('corners', 148, 'routePoints', 1834,
                                                  'startedAt', '2026-08-01T01:00:00Z'::timestamptz + make_interval(hours => p_i))),

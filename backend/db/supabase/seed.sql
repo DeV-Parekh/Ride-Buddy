@@ -136,6 +136,10 @@ end $$;
 -- --------------------------------------------------------------------------------------------
 -- Riders (the sign-up trigger creates their profiles)
 -- --------------------------------------------------------------------------------------------
+-- Sign-up is invite-only during the beta: invite the fictional riders first.
+insert into private.signup_allowlist (email, note) values
+  ('asha@example.test', 'dev seed'), ('ravi@example.test', 'dev seed'), ('meera@example.test', 'dev seed');
+
 insert into auth.users (id, email, raw_user_meta_data) values
   ('5eed0000-0000-4000-8000-000000000001', 'asha@example.test',  '{"full_name": "Asha Rao"}'),
   ('5eed0000-0000-4000-8000-000000000002', 'ravi@example.test',  '{"full_name": "Ravi Kumar"}'),

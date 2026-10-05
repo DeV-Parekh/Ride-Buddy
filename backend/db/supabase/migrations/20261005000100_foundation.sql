@@ -277,17 +277,20 @@ declare
   v_quota text := tg_argv[0];
   v_limit bigint := private.quota_limit(tg_argv[0]);
   v_count bigint;
+  v_oldest timestamptz;
 begin
   perform pg_catalog.pg_advisory_xact_lock(
     pg_catalog.hashtext(tg_table_schema || '.' || tg_table_name || ':' || new.user_id::text));
   if tg_argv[1] = 'day' then
     execute pg_catalog.format(
-      'select count(*) from %I.%I where user_id = $1 and created_at > now() - interval ''1 day''',
+      'select count(*), min(created_at) from %I.%I where user_id = $1 and created_at > now() - interval ''1 day''',
       tg_table_schema, tg_table_name)
-      into v_count using new.user_id;
+      into v_count, v_oldest using new.user_id;
     if v_count >= v_limit then
+      -- The window frees a slot when its oldest row turns 24 h old.
       perform private.raise_api_error('RATE_LIMITED', 429, 'daily limit reached: ' || v_quota,
-        pg_catalog.jsonb_build_object('limit', v_quota, 'max', v_limit, 'retryAfterS', 86400));
+        pg_catalog.jsonb_build_object('limit', v_quota, 'max', v_limit,
+          'retryAfterS', greatest(1, ceil(extract(epoch from v_oldest + interval '1 day' - now())))::integer));
     end if;
   else
     execute pg_catalog.format('select count(*) from %I.%I where user_id = $1', tg_table_schema, tg_table_name)

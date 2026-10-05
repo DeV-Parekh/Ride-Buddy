@@ -46,20 +46,21 @@ The steps are:
 4. Apply the migrations and `seed.sql` to a fresh database (`rb_seed`), as `supabase db reset` would.
 5. Run Supabase's own linter ([splinter](https://github.com/supabase/splinter), pinned commit and SHA-256) against `rb_seed`. Any WARN or ERROR that is not allow-listed fails the run.
 
-What the suites cover (281 assertions in 12 files):
+What the suites cover (356 assertions in 13 files):
 
 | Suite | Covers |
 |---|---|
-| `010_schema_guards` | Guards discovered from the catalog: RLS on every table, a PK everywhere, no SECURITY DEFINER in `public`, a pinned `search_path` on every function, no PUBLIC/anon EXECUTE, exact anon / authenticated / service_role grants, `security_invoker` views, every FK indexed, every `auth.users` reference cascading or set-null, no rank/leaderboard columns or functions, flag defaults (OBD and crash detection OFF) |
-| `020_people_rls` | profiles, bikes, consents (append-only, even for the owner role), privacy zones (mask contains the zone, fixed per zone), emergency contacts (E.164, max 5, not even the Worker can read them), devices (`register_device` moves an install between accounts), anonymous sign-ins denied |
-| `030_crews_group_rides` | crew RPCs and roles, ownership succession, invite codes, Worker-only group writes, member / stranger / left-member / crew-member visibility, no policy recursion |
-| `100_submit_ride` | happy path, generated columns, storage rounding, idempotent re-submit, rideId hijack (`42501`), 14 invalid payloads → `VALIDATION_FAILED` with the field path, >2 MiB, >2000-point routes, zero-length routes, JSON null → SQL NULL, foreign bike, group injection (`NOT_A_MEMBER`), age and consent gates, direct-write denials, rolling profiles, delete cascade + R2 outbox |
-| `110_privacy_zones` | `route_shared` never comes within a zone (lines and vertices), multi-part trimming, re-trim on zone insert/delete, fully hidden rides, co-members only get trimmed routes |
-| `120_group_style_cards` | join order, bands only, no score/speed/rank anywhere in the output, highlights shared within 3 points, confidence and 2-rider eligibility, unsynced member, restarted rider, left member, stranger/anon denied |
-| `130_personal_stats` | totals with a root-sum-square distance uncertainty, filters, local-time weekly buckets, confidence-filtered trait averages, the DPDP inventory, per-user isolation |
-| `140_safety_obd` | crash events, OBD snapshots, DTC episodes (one open per code), compatibility reports (no full VIN, rate limit) and the anonymous public aggregate |
-| `200_account_deletion` | erasure leaves the user's id in **no** text/json/uuid column (checked from the catalog, not a hand-written list), shared history survives, crew succession, R2 keys queued, non-identifying erasure record |
-| `210_worker_housekeeping` | what the Worker does through PostgREST: segment records and key checks, archive upserts, the outbox claim/complete protocol, retention purge, `db_budget`, group-ride eligibility, flags |
+| `010_schema_guards` | Guards discovered from the catalog: RLS on every table, a PK everywhere, no SECURITY DEFINER in `public`, a pinned `search_path` on every function, no PUBLIC/anon EXECUTE, exact anon / authenticated / service_role grants, `security_invoker` views, every FK indexed, every `auth.users` reference cascading or set-null, no rank/leaderboard columns or functions, flag defaults (OBD and crash detection OFF), `group_rides.invite_code` not readable by riders, the secret/quota/allowlist tables readable by no API role |
+| `020_people_rls` | profiles, bikes, consents (append-only, even for the owner role), privacy zones (mask contains the zone, also at worst-case grid corners; re-creating or nudging a zone reproduces the same mask), avatars (Google host only), emergency contacts (E.164, max 5, not even the Worker can read them), devices (`register_device` moves an install between accounts, refuses another rider's push token, keeps at most 10 installs), anonymous sign-ins denied |
+| `030_crews_group_rides` | crew RPCs and roles, ownership succession, invite codes, Worker-only group writes, member / stranger / left-member / crew-member visibility, group-ride invite code hidden from the table (only current participants get it via RPC), linking only ACTIVE rides to crews the leader owns or administers, the 18+/live-location backstop on new members (and never on archive upserts), no policy recursion |
+| `100_submit_ride` | happy path, generated columns, storage rounding, hidden route ends (200–500 m, stable across re-submits; short rides share nothing), idempotent re-submit, rideId hijack (`42501`), 43 invalid payloads → `VALIDATION_FAILED` with the field path (incl. 1e400 numbers, 3000-level nesting, POSIX time zones, moving > elapsed, string indexes, oversized parts, style scores/bands/shares/lean out of contract), >2 MiB, >2000-point routes, zero-length routes, JSON null → SQL NULL, foreign bike, group injection (`NOT_A_MEMBER`), age and consent gates, daily ride/byte quotas (429) and the storage quota, direct-write denials, rolling profiles (validated too), delete cascade + R2 outbox |
+| `110_privacy_zones` | `route_shared` never comes within a zone (lines and vertices), multi-part trimming, re-trim on zone insert/delete restores exactly the same geometry, fully hidden rides, co-members only get trimmed routes, re-creating a home zone gives co-members the identical route, zone-change quota |
+| `120_group_style_cards` | join order, bands only, no score/speed/rank anywhere in the output, highlights shared within 3 points, confidence and 2-rider eligibility, unsynced member, restarted rider, left member, withdrawn `ride_recording` consent (empty card, no route), stranger/anon denied |
+| `130_personal_stats` | totals as MeasuredValues (Σ sd upper bound, minimum confidence, unknown rides counted and never treated as 0), lean records with their own confidence, filters, local-time weekly buckets with uncertainty and per-trait basis counts, confidence-filtered trait averages, the DPDP inventory, per-user isolation |
+| `140_safety_obd` | crash events, OBD snapshots, DTC episodes (one open per code), daily caps, compatibility reports (no full VIN, no URLs in names, rate limit) and the anonymous public aggregate (only bikes with ≥ 3 reporters, month precision) |
+| `150_signup_quotas` | closed-beta sign-up allowlist (refused, allowed case-insensitively, opened by an operator), bike and consent quotas (`RATE_LIMITED` 429), quota tables unreadable by every API role |
+| `200_account_deletion` | erasure leaves the user's id in **no** text/json/uuid column (checked from the catalog, not a hand-written list; this caught the allowlist e-mail), shared history survives, crew succession, R2 keys queued, pseudonymous erasure record with a keyed hash |
+| `210_worker_housekeeping` | what the Worker does through PostgREST: segment records and key checks, archive upserts, the outbox claim/complete protocol, retention purge (incl. quota counters), `db_budget`, group-ride eligibility (incl. `rawUploadConsent`), `raw_upload` withdrawal (records deleted, objects + prefix queued) and the consent gate on new segments, flags (no user ids in public rollouts) |
 | `300_budget` | size regression: a 148-corner, 1,834-point ride must cost ≤ 100 KB (measured about 86 KB) |
 
 ## Schema overview
@@ -71,9 +72,9 @@ All tables are in `public`, and every one has RLS. Enumerations are `text` + `CH
 | People | `profiles`, `bikes`, `consents`, `privacy_zones`, `emergency_contacts`, `devices` | `profiles` is created by a trigger on `auth.users`. `consents` is append-only, and the view `my_consents_current` shows the latest decision per purpose. `devices` holds the FCM push token (the "device push tokens" table). |
 | Rides | `rides`, `ride_corners`, `riding_style_profiles`, `ride_raw_segments` | `rides.summary` is the full RideSummary JSON, and its columns (distance, times, lean, placement, versions...) are **generated** from it, so they cannot drift. Corners are one TOAST-compressed `Corner[]` array per ride. Raw sensor files live in R2; `ride_raw_segments` records their keys. |
 | Groups | `crews`, `crew_members`, `group_rides`, `group_ride_members`, `group_ride_events` | Crews are persistent riding groups. A group ride is one live session; it is written by the Worker and can be linked to a crew. |
-| Safety and bike health | `crash_events`, `obd_snapshots`, `dtc_events`, `obd_compat_reports` (+ view `obd_compat_summary`) | Only sparse OBD snapshots are stored (3–5 per ride), never the 1 Hz stream. Compatibility reports are a community "which PIDs work on which bike" base, exposed only as an aggregate without user ids. |
-| Config | `feature_flags` | Readable by everyone; `obd_bike_health` and `crash_detection` default to off. |
-| Internal (`private`, not exposed) | `r2_delete_outbox`, `erasure_log` | The R2 keys still to delete, and the non-identifying erasure records. |
+| Safety and bike health | `crash_events`, `obd_snapshots`, `dtc_events`, `obd_compat_reports` (+ view `obd_compat_summary`) | Only sparse OBD snapshots are stored (3–5 per ride), never the 1 Hz stream. Compatibility reports are a community "which PIDs work on which bike" base, exposed only as an aggregate without user ids, for bikes reported by at least 3 riders, dated to the month. |
+| Config | `feature_flags` | Readable by everyone; `obd_bike_health` and `crash_detection` default to off. `rollout` may never contain user ids or e-mail addresses (CHECK). |
+| Internal (`private`, not exposed, no API role can read them) | `r2_delete_outbox`, `erasure_log`, `server_secrets`, `quota_limits`, `usage_counters`, `signup_allowlist`, `app_settings` | The R2 keys still to delete; the pseudonymous erasure records; the per-database HMAC key (generated by the migration, never in git); the tunable per-rider quotas and their daily counters; the closed-beta sign-up allowlist and mode. |
 
 Ownership is enforced by the structure, not just by policies:
 - `rides (bike_id, user_id) → bikes (id, user_id)`: a ride can only use the rider's own bike.
@@ -84,15 +85,16 @@ Ownership is enforced by the structure, not just by policies:
 
 | Function | Caller | Purpose |
 |---|---|---|
-| `submit_ride(p_payload)` | rider | The only write path into rides (CONTRACTS §10). Idempotent on `rideId`. Validates the payload, gates on 18+ and `ride_recording` consent, rounds corner numbers for storage, quantises the route to 6 decimals and trims `route_shared` by the rider's privacy zones. |
-| `upsert_style_profile(p_profile)` | rider | ROLLING_30D / ALL_TIME profiles computed on the device |
-| `get_group_style_cards(p_group_ride_id)` | members | Shared group analysis: one card per member in join order, bands not scores, no speeds, shared highlights |
-| `get_group_ride_routes(p_group_ride_id)` | members | Each member's privacy-trimmed route as GeoJSON, in join order |
-| `get_personal_stats(...)`, `get_personal_trends(...)` | rider | Progress against the rider's own history (no speed aggregates) |
+| `submit_ride(p_payload)` | rider | The only write path into rides (CONTRACTS §10). Idempotent on `rideId`. Validates the payload (every numeric range the schema reads, IANA time zones only, part sizes, the style profile's scores/bands/shares/lean), gates on 18+ and `ride_recording` consent, enforces the quotas below, rounds corner numbers for storage, quantises the route to 6 decimals and computes `route_shared` (hidden ends, then privacy zones). |
+| `upsert_style_profile(p_profile)` | rider | ROLLING_30D / ALL_TIME profiles computed on the device, validated like per-ride ones, ≤ 50 per day |
+| `get_group_style_cards(p_group_ride_id)` | members | Shared group analysis: one card per member in join order, bands not scores, no speeds, shared highlights. Members whose `ride_recording` consent is withdrawn show an empty card. |
+| `get_group_ride_routes(p_group_ride_id)` | members | Each member's privacy-trimmed route as GeoJSON, in join order (null after a `ride_recording` withdrawal) |
+| `get_group_ride_invite_code(p_group_ride_id)` | current participants | The invite code of an ACTIVE ride, to share it (`group_rides.invite_code` is not readable from the table) |
+| `get_personal_stats(...)`, `get_personal_trends(...)` | rider | Progress against the rider's own history (no speed aggregates). Distance and elevation totals are MeasuredValues `{value, confidence, sd}`, with counts of rides whose value is unknown. |
 | `get_my_data_inventory()` | rider | DPDP §11 summary of the data held about the caller |
-| `register_device(...)` | rider | Registers an install and its push token |
-| `create_crew`, `join_crew`, `set_crew_member_role`, `rotate_crew_invite_code`, `get_crew_members`, `link_group_ride_to_crew` | rider | Crews |
-| `claim_r2_deletes`, `complete_r2_deletes`, `purge_expired`, `db_budget`, `group_ride_eligibility` | Worker only | Housekeeping and the DPDP gate for joining a group ride |
+| `register_device(...)` | rider | Registers an install and its push token. Moves an install between accounts (same phone), refuses another rider's push token (`CONFLICT`), keeps the rider's 10 most recent installs. |
+| `create_crew`, `join_crew`, `set_crew_member_role`, `rotate_crew_invite_code`, `get_crew_members`, `link_group_ride_to_crew` | rider | Crews. Only an ACTIVE ride can be linked, by its leader, to a crew they own or administer; unlinking is always allowed. |
+| `claim_r2_deletes`, `complete_r2_deletes`, `purge_expired`, `db_budget`, `group_ride_eligibility` | Worker only | Housekeeping, and the DPDP gates: `group_ride_eligibility` returns `{adultConfirmed, groupLocationSharingConsent, rawUploadConsent}` |
 
 Errors use the CONTRACTS §12 codes. A function raises SQLSTATE `PGRST` with the §12 body, and PostgREST turns it into that HTTP status and body. supabase-js then shows `error.code === 'VALIDATION_FAILED'`, and so on. Ownership violations stay `42501`.
 
@@ -113,8 +115,9 @@ Errors use the CONTRACTS §12 codes. A function raises SQLSTATE `PGRST` with the
 | devices | – | select, update, delete; insert via RPC | – | select |
 | rides | – | select, delete, update `title`/`bike_id`; insert via `submit_ride` | via RPCs only | select |
 | ride_corners, riding_style_profiles | – | select (+ delete profiles) | via RPCs only | – |
-| ride_raw_segments | – | select | – | all |
-| group_rides, group_ride_members | – | select (member, ex-member, or linked crew) | select | all |
+| ride_raw_segments | – | select | – | all; a segment of a rider without `raw_upload` consent is not recorded and its object is queued for deletion |
+| group_rides | – | select every column except `invite_code` (member, ex-member, or linked crew) | select (same columns) | all |
+| group_ride_members | – | select (member, ex-member, or linked crew) | select | all; new members of ACTIVE rides need 18+ and live-location consent (trigger) |
 | group_ride_events | – | select (participants only) | select | all |
 | crews, crew_members | – | select; role-based update/delete; writes via RPCs | select | – |
 | obd_snapshots, obd_compat_reports | – (summary view: read) | select, insert, delete | – | – |
@@ -122,18 +125,47 @@ Errors use the CONTRACTS §12 codes. A function raises SQLSTATE `PGRST` with the
 
 ## Privacy and DPDP
 
-- **Privacy zones.** The shared copy of a route (`route_shared`) is the route minus the rider's zones. It is the only geometry anyone else ever gets. Each zone has a fixed mask drawn once from a CSPRNG: a circle enlarged by 25–75 % of its radius and offset at random, which still contains the true zone. With plain zones, 95 % of home locations could be recovered (Hassan et al., USENIX Security 2018). PostGIS buffers are inscribed polygons, so the mask radius is also inflated by 1/cos(π/32) + 1 m. Adding, moving or deleting a zone re-trims every one of the rider's rides.
-- **Consent and age.** `submit_ride` and `upsert_style_profile` require `profiles.adult_confirmed` and a granted `ride_recording` consent. Consents are append-only, with `notice_version` and `notice_sha256` as proof of which notice text was shown. The Worker can check `group_ride_eligibility` before a rider joins a group ride (live location consent).
+- **Hidden ends (privacy by default).** Zones are opt-in, yet rides usually start and end at home, and group members can be strangers. So `route_shared` always loses a head and a tail of 200–500 m each, measured along the route in its UTM zone. The lengths come from HMAC(server key, ride id): fixed per ride, so re-submits and zone re-trims cut the same lengths and nothing can be averaged out, and unpredictable to co-members, who know the ride id but not the key. A ride shorter than its two hidden ends shares no route.
+- **Privacy zones.** The shared copy of a route (`route_shared`) is then the route minus the rider's zones. It is the only geometry anyone else ever gets. Each zone has a mask that still contains the true zone: the centre snapped to a 0.0005° grid point g, then a circle enlarged by 25–75 % of the radius plus 40 m (the worst snap distance is 39.3 m) and offset from g, all drawn from HMAC(server key, user, g, radius). Re-creating a zone, or nudging it within its grid cell, therefore reproduces the SAME mask: a co-member watching routes before and after such edits gets no second, independent mask to intersect with the first. With plain zones, 95 % of home locations could be recovered (Hassan et al., USENIX Security 2018). PostGIS buffers are inscribed polygons, so the mask radius is also inflated by 1/cos(π/32) + 1 m. Adding, moving or deleting a zone re-trims every one of the rider's rides (at most 30 zone changes a day).
+- **Consent and age.** `submit_ride` and `upsert_style_profile` require `profiles.adult_confirmed` and a granted `ride_recording` consent. Consents are append-only, with `notice_version` and `notice_sha256` as proof of which notice text was shown. The Worker checks `group_ride_eligibility` before a rider creates or joins a group ride (18+ and live-location consent), and a trigger refuses a new member of an ACTIVE ride who fails either check (archive upserts and ENDED rides are exempt, so a later withdrawal can never break the archive).
+- **Withdrawal (DPDP §6(4)/(6)).** Appending a `granted = false` row stops the processing:
+  - `ride_recording`: no more submissions, and co-members no longer see the rider's style card or route (checked at read time, so a re-grant restores them). The rider's own rides stay until they delete them or their account.
+  - `raw_upload`: the rider's segment records are deleted, each object and the prefix `raw/{userId}/` are queued for deletion from R2, and a segment recorded later without consent is dropped and its object queued instead of being orphaned. `group_ride_eligibility` reports `rawUploadConsent` so the Worker can refuse to presign.
+  - `group_location_sharing`: new joins are refused (Worker check plus trigger). Removing the rider from a ride in progress is the Worker's job (see Known limitations).
 - **Erasure.** `DELETE /v1/me` in the Worker ends by deleting the `auth.users` row, and the database does the rest in the same transaction:
   - all owned rows cascade;
   - group-ride events about the user are deleted, and their id inside other events' payloads becomes the nil UUID;
   - shared references become NULL, so the other riders keep their group history and crews;
   - the R2 prefix `raw/{userId}/` is queued for deletion;
-  - a non-identifying erasure record (SHA-256 of the id plus counts) is kept for 365 days.
+  - the rider's beta invitation (their e-mail address in `signup_allowlist`) is removed;
+  - an erasure record (HMAC-SHA256 of the id under the server key, plus counts) is kept for 365 days. It is **pseudonymous**, not anonymous: whoever can read `private.server_secrets` can link it to a known id (which is how "did you erase me?" is answered); someone holding only an old user id, or a copy of the log, cannot. The DPDP notes for the lawyer must describe it that way.
 
   The same happens if an operator deletes the user in the dashboard.
 - **Retention.** `purge_expired()` removes group-ride events (which can hold SOS locations) and erasure records older than 365 days. pg_cron schedules it daily on Supabase.
 - **Legal check needed:** whether DPDP Rules 6(1)(e) and 8(3) require keeping one year of logs is unresolved. The research could only read search snippets (db.md §1.9).
+
+## Free-tier protection
+
+One account must never be able to fill the 500 MB database: Supabase then puts the whole project into read-only mode for every rider. Measured before this protection, one junk ride cost 2.0 MB, so about 250 calls from one Google account would have done it.
+
+- **Closed-beta sign-up.** Google sign-in is open to any Google account, so the sign-up trigger refuses addresses that are not in `private.signup_allowlist` (Supabase Auth then reports "Database error saving new user"). Operator steps, in the SQL editor:
+  ```sql
+  insert into private.signup_allowlist (email, note) values ('rider@gmail.com', 'beta wave 1');
+  update private.app_settings set value = 'open' where key = 'signup_mode';   -- later, to open sign-up
+  ```
+  Add the founder's own address before the first sign-in.
+- **Part caps in `submit_ride`.** Summary ≤ 48 KiB of JSON (a long ride's is ~10 KB), each corner ≤ 4 KiB (~0.9 KB real), style profile ≤ 16 KiB (~2 KB real), corners nested at most 6 levels, whole payload ≤ 2 MiB.
+- **Per-rider quotas** (`private.quota_limits`, tunable without a migration; daily ones reset at 00:00 UTC; `RATE_LIMITED` 429 with `details.limit`, `max` and `retryAfterS`):
+
+  | Quota | Limit |
+  |---|---|
+  | `ridesPerDay` / `rideSubmitsPerDay` / `rideSubmitBytesPerDay` | 30 new rides / 200 calls / 16 MiB of payload (re-submits rewrite every row, leaving dead tuples until vacuum) |
+  | `rideStorageBytesPerUser` | 24 MiB of stored rides, corners and style profiles (about 280 long rides); over it, `FORBIDDEN` with `details.reason = STORAGE_QUOTA_EXCEEDED` |
+  | `styleProfileUpsertsPerDay`, `privacyZoneChangesPerDay` | 50, 30 |
+  | `consentsPerDay`, `crashEventsPerDay`, `obdSnapshotsPerDay`, `dtcEventsPerDay` (rolling 24 h) | 100, 20, 100, 100 |
+  | `bikesPerUser`, `devicesPerUser` | 20 (`23514`), 10 (the oldest install is evicted) |
+
+  Existing caps stay: 10 privacy zones, 5 emergency contacts, 20 OBD compatibility reports a day, 20 owned crews, 100 crew members.
 
 ## Free-tier size budget
 
@@ -213,6 +245,13 @@ jobs:
 - **Backups.** The free plan has none. Run a weekly `supabase db dump --workdir backend/db` from a scheduled workflow and encrypt the output (age or GPG) before storing it. It contains personal data.
 
 ## Known limitations
+
+- The migrations were edited in place by the audit fixes. Nothing has been pushed to a hosted project yet (supabase.com is blocked here); once anything is pushed, further changes must go in new migration files.
+- **Follow-ups outside this folder** (the database only provides the data and the backstops):
+  - Worker: check `rawUploadConsent` from `group_ride_eligibility` before presigning `POST /v1/rides/{id}/raw-segments` (today the DB backstop drops such segments after upload and queues the object for deletion).
+  - Worker: re-check `group_ride_eligibility` when a rider (re)connects the WebSocket, so a rider who withdrew live-location consent mid-ride stops sending and receiving positions; the app should also leave the ride when the consent is withdrawn.
+  - Worker: the daily cron should call `db_budget()` and alert above `alertAtBytes`.
+  - App: select explicit `group_rides` columns (`select=*` now fails because `invite_code` is not granted) and use `get_group_ride_invite_code`; handle `RATE_LIMITED` / `STORAGE_QUOTA_EXCEEDED`; send an IANA time zone (`ZoneId.systemDefault()` can be a `GMT+05:30` custom id when the user set a manual offset, which `submit_ride` refuses).
 
 - The tests run against a shim of Supabase's `auth` schema, not a real Supabase stack, because this machine has no Docker. The SQL is the same and the files are `supabase test db`-compatible, but `supabase db reset` / `db push` against a real project has not been run from here (supabase.com is blocked). `config.toml` was loaded and type-checked by Supabase CLI 2.119.0.
 - Tested locally on PostgreSQL 16.14 + PostGIS 3.4.2. Supabase uses 17 + PostGIS 3.3.7. Only functions available in PostGIS ≤ 3.3 are used. The PG 17 CI job above has not been run yet.

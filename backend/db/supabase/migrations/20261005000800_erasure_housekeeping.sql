@@ -4,16 +4,19 @@
 -- then deletes the auth user through the Supabase Admin API. Deleting the auth.users row:
 --   1. fires private.erase_user_data() (BEFORE DELETE) which removes or scrubs the user's traces
 --      in shared group-ride history, queues an R2 prefix delete as a safety net and writes a
---      non-identifying erasure log entry;
+--      pseudonymous erasure log entry;
 --   2. cascades to every user-owned table (all user FKs are ON DELETE CASCADE), and sets the
 --      shared references (group_rides.created_by, crews.created_by, event actor/subject,
 --      obd_compat_reports.user_id) to NULL so other riders keep their history.
 -- The same happens if an operator deletes the user from the Supabase dashboard.
 
--- Non-identifying record that an erasure happened (DPDP Rules 6(1)(e)/8(3) appear to require
--- one-year logs; needs legal confirmation, db.md §1.9). subject_hash = sha256(user id); a UUIDv4
--- has 122 random bits, so the hash cannot be reversed by enumeration, but a user who later asks
--- "did you erase me?" can be answered. No location, content or contact data. Purged after 365 days.
+-- Record that an erasure happened (DPDP Rules 6(1)(e)/8(3) appear to require one-year logs; needs
+-- legal confirmation, db.md §1.9). No location, content or contact data; purged after 365 days.
+-- subject_hash = HMAC-SHA256(server key, user id), not a plain hash: co-members and crew members
+-- learned the user id from rosters and style cards, and with a plain sha256 anyone holding an old
+-- id (or a copy of this table) could confirm the erasure. With the key only someone who can read
+-- private.server_secrets can link a hash to an id, which still answers "did you erase me?".
+-- It is PSEUDONYMOUS personal data, not anonymous: the DPDP notes must say so (db.md §1.9).
 create table private.erasure_log (
   id           bigint generated always as identity primary key,
   subject_hash text not null check (subject_hash ~ '^[0-9a-f]{64}$'),
@@ -23,6 +26,14 @@ create table private.erasure_log (
 create index erasure_log_erased_at_idx on private.erasure_log (erased_at);
 revoke all on private.erasure_log from public, anon, authenticated;
 grant select on private.erasure_log to service_role;
+
+create function private.erasure_subject_hash(p_user_id uuid) returns text
+language sql
+stable
+security definer
+set search_path = ''
+as $$ select pg_catalog.encode(private.server_hmac('erasure:' || p_user_id::text), 'hex') $$;
+revoke execute on function private.erasure_subject_hash(uuid) from public;
 
 create function private.erase_user_data(p_user_id uuid) returns void
 language plpgsql
@@ -54,8 +65,12 @@ begin
   -- Safety net for raw files the Worker might have missed (e.g. dashboard deletions).
   perform private.enqueue_r2_delete('PREFIX', 'raw/' || p_user_id || '/');
 
+  -- The beta sign-up invitation holds the e-mail address: it goes too (re-joining needs a new one).
+  delete from private.signup_allowlist l
+   where l.email = (select lower(btrim(u.email)) from auth.users u where u.id = p_user_id);
+
   insert into private.erasure_log (subject_hash, inventory)
-  values (encode(sha256(convert_to(p_user_id::text, 'UTF8')), 'hex'), v_inventory);
+  values (private.erasure_subject_hash(p_user_id), v_inventory);
 end
 $$;
 revoke execute on function private.erase_user_data(uuid) from public;
@@ -115,9 +130,11 @@ $$;
 revoke execute on function public.complete_r2_deletes(bigint[]) from public;
 grant execute on function public.complete_r2_deletes(bigint[]) to service_role;
 
--- DPDP gate for live location sharing (ARCHITECTURE §6): before adding a rider to a group ride,
--- the Worker checks the 18+ self-declaration and the latest group_location_sharing consent.
--- The Worker has no grant on consents, so a definer function answers just these two booleans.
+-- DPDP gates the Worker enforces (ARCHITECTURE §6): before adding a rider to a group ride it
+-- checks the 18+ self-declaration and the latest group_location_sharing consent (a trigger on
+-- group_ride_members is the backstop); before presigning a raw upload it checks raw_upload
+-- (the ride_raw_segments trigger is the backstop). The Worker has no grant on consents, so a
+-- definer function answers just these booleans.
 create function private.group_ride_eligibility(p_user_id uuid) returns jsonb
 language sql
 stable
@@ -126,7 +143,8 @@ set search_path = ''
 as $$
   select pg_catalog.jsonb_build_object(
     'adultConfirmed', coalesce((select p.adult_confirmed from public.profiles p where p.id = p_user_id), false),
-    'groupLocationSharingConsent', private.has_consent(p_user_id, 'group_location_sharing'))
+    'groupLocationSharingConsent', private.has_consent(p_user_id, 'group_location_sharing'),
+    'rawUploadConsent', private.has_consent(p_user_id, 'raw_upload'))
 $$;
 revoke execute on function private.group_ride_eligibility(uuid) from public;
 grant execute on function private.group_ride_eligibility(uuid) to service_role;
@@ -138,7 +156,7 @@ revoke execute on function public.group_ride_eligibility(uuid) from public;
 grant execute on function public.group_ride_eligibility(uuid) to service_role;
 
 -- Retention: erasure log 365 days; archived group-ride events 365 days (they can hold SOS and
--- last-known locations). Returns what was removed.
+-- last-known locations); quota usage counters 7 days. Returns what was removed.
 create function private.purge_expired() returns jsonb
 language plpgsql
 security definer
@@ -147,12 +165,15 @@ as $$
 declare
   v_erasure integer;
   v_events integer;
+  v_counters integer;
 begin
   delete from private.erasure_log l where l.erased_at < now() - interval '365 days';
   get diagnostics v_erasure = row_count;
   delete from public.group_ride_events e where e.created_at < now() - interval '365 days';
   get diagnostics v_events = row_count;
-  return pg_catalog.jsonb_build_object('erasureLog', v_erasure, 'groupRideEvents', v_events);
+  delete from private.usage_counters u where u.day < (now() at time zone 'UTC')::date - 7;
+  get diagnostics v_counters = row_count;
+  return pg_catalog.jsonb_build_object('erasureLog', v_erasure, 'groupRideEvents', v_events, 'usageCounters', v_counters);
 end
 $$;
 revoke execute on function private.purge_expired() from public;

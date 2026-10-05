@@ -109,6 +109,8 @@ internal class RideAnalyzer(
     private lateinit var leanKin: DoubleArray
     private lateinit var movingOffset: DoubleArray
     private lateinit var bodyYawSpan: BooleanArray
+    /** Yaw rate low-passed at [CornerDetector.APEX_REGION_YAW_HZ], used only to locate apex regions. */
+    private lateinit var yawSmooth: DoubleArray
     private var leanMethod = LeanMethod.KINEMATIC
     private val notes = LinkedHashSet<DataQualityNote>()
     private val positions: List<FixRecord> = p.gnss.fixes.filter { it.positionAccepted }
@@ -282,6 +284,9 @@ internal class RideAnalyzer(
         val yawIn = DoubleArray(n) { if (interpolate[it]) Double.NaN else tr.yawRaw[it] }
         yaw = SignalPrep.zeroPhaseLowPass(SignalPrep.fillShortGaps(yawIn, (3.0 * hz).toInt()), 1.5, hz)
         yawSd = DoubleArray(n) { tr.yawSd[it] }
+        yawSmooth = SignalPrep.zeroPhaseLowPass(
+            SignalPrep.fillShortGaps(yaw, (3.0 * hz).toInt()), CornerDetector.APEX_REGION_YAW_HZ, hz,
+        )
 
         aLat = DoubleArray(n) { if (v[it].isNaN() || yaw[it].isNaN()) Double.NaN else v[it] * yaw[it] }
         aLatSd = DoubleArray(n) {
@@ -546,11 +551,24 @@ internal class RideAnalyzer(
         tr.has(i, TickFlags.MOVING) && !lean[i].isNaN() && !v[i].isNaN() && v[i] >= LeanModel.LOW_CONFIDENCE_SPEED_MPS &&
             leanSd[i] <= 0.087 && !bodyYawSpan[i]
 
+    /**
+     * Lean sustained on one side ([sign] +1 right, −1 left): at each tick the minimum of the eligible signed lean over
+     * a centred window of 2·[LEAN_SUSTAIN_HALF_S] + 1 tick. Its maximum is the "max lean" of the ride and of a corner.
+     * The window must be long enough that a maximum is not just the largest noise excursion (a pocket's yaw noise is
+     * correlated over ≈ 0.5 s): with 0.75 s the simulated per-corner max-lean bias is ≤ 0.7° in every placement,
+     * against +3° for the single-tick maximum.
+     */
+    private fun sustainedLean(sign: Double): DoubleArray {
+        val masked = DoubleArray(n) { if (leanEligible(it) && sign * lean[it] > 0) sign * lean[it] else Double.NEGATIVE_INFINITY }
+        return slidingMin(masked, (LEAN_SUSTAIN_HALF_S * hz).roundToInt())
+    }
+
+    private val sustainedRight by lazy { sustainedLean(1.0) }
+    private val sustainedLeft by lazy { sustainedLean(-1.0) }
+
     private fun leanSummary(): LeanSummary {
-        val half = (0.25 * hz).roundToInt()
         fun side(sign: Double): MeasuredValue {
-            val masked = DoubleArray(n) { if (leanEligible(it) && sign * lean[it] > 0) sign * lean[it] else Double.NEGATIVE_INFINITY }
-            val sustained = slidingMin(masked, half)
+            val sustained = if (sign > 0) sustainedRight else sustainedLeft
             var best = -1
             for (i in 0 until n) if (sustained[i].isFinite() && sustained[i] > 0 && (best < 0 || sustained[i] > sustained[best])) best = i
             if (best < 0) return MeasuredValue.UNAVAILABLE
@@ -635,19 +653,18 @@ internal class RideAnalyzer(
         for ((index, s) in segments.withIndex()) {
             val dir = if (s.sign > 0) TurnDirection.RIGHT else TurnDirection.LEFT
             var minSpeedIdx = s.entryIdx
-            var maxLeanIdx = -1
             var length = 0.0
             for (k in s.entryIdx..s.exitIdx) {
                 if (!v[k].isNaN() && (v[minSpeedIdx].isNaN() || v[k] < v[minSpeedIdx])) minSpeedIdx = k
-                if (!lean[k].isNaN() && (maxLeanIdx < 0 || abs(lean[k]) > abs(lean[maxLeanIdx]))) maxLeanIdx = k
                 if (!v[k].isNaN()) length += v[k] * dt
             }
             val minSpeed = v[minSpeedIdx]
             val lowSpeed = minSpeed.isNaN() || minSpeed < LeanModel.MIN_SPEED_MPS
             val apex = s.apexIdx
-            val apexYaw = abs(yaw[apex])
-            val radius = if (apexYaw > 1e-6 && !v[apex].isNaN()) min(v[apex] / apexYaw, MAX_RADIUS_M) else MAX_RADIUS_M
-            val radiusSd = radius * sqrt(sq(vSd[apex] / max(v[apex], 0.5)) + sq(yawSd[apex] / max(apexYaw, 1e-3)))
+            // Apex lean and radius are averaged over the apex region, not read at the apex tick (selection bias, see
+            // CornerDetector.apexRegion).
+            val region = CornerDetector.apexRegion(v, yawSmooth, s.entryIdx, s.exitIdx)
+            val (radius, radiusSd) = apexRadius(region)
             val crossCheckOk = gnssCrossCheck(s)
             var cornerCap = cap(apex)
             if (!crossCheckOk) cornerCap = cornerCap.cap(Confidence.MEDIUM)
@@ -666,11 +683,11 @@ internal class RideAnalyzer(
                 exitSd += longSd[k]
                 exitN++
             }
-            val maxLeanMv = if (lowSpeed || maxLeanIdx < 0) MeasuredValue.UNAVAILABLE else leanMv(maxLeanIdx).let {
-                MeasuredValue.of(it.value?.let { l -> abs(l) }, it.confidence?.cap(cornerCap), it.sd)
-            }
             val apexSpeedMv = speedMv(apex)
-            val apexLeanMv = if (lowSpeed) MeasuredValue.UNAVAILABLE else leanMv(apex)
+            val apexLeanMv = if (lowSpeed) MeasuredValue.UNAVAILABLE else apexLean(apex, region)
+            val maxLeanMv = if (lowSpeed) MeasuredValue.UNAVAILABLE else cornerMaxLean(s, apexLeanMv).let {
+                MeasuredValue.of(it.value, it.confidence?.cap(cornerCap), it.sd)
+            }
             val confidence = minOf(
                 apexSpeedMv.confidence ?: Confidence.LOW,
                 if (lowSpeed) Confidence.LOW else apexLeanMv.confidence ?: Confidence.LOW,
@@ -721,7 +738,7 @@ internal class RideAnalyzer(
                     radiusM = radius,
                     entrySpeedMps = v[s.entryIdx],
                     apexSpeedMps = v[apex],
-                    apexLeanAbsRad = abs(lean[apex]),
+                    apexLeanAbsRad = apexLeanMv.value?.let { abs(it) } ?: Double.NaN,
                     leanRateRms = leanRateRms,
                     latJerkRms = latJerkRms,
                     score = score,
@@ -731,6 +748,77 @@ internal class RideAnalyzer(
             )
         }
         return Pair(corners, stats)
+    }
+
+    /**
+     * Lean at the apex. KINEMATIC lean is computed from the same yaw rate that located the apex, so it is averaged
+     * over the apex region ([regionLean]); ATTITUDE lean comes from the tilt, whose errors do not select the apex,
+     * so the apex tick's own value is unbiased and is used directly.
+     */
+    private fun apexLean(apex: Int, region: IntRange): MeasuredValue =
+        if (leanMethod == LeanMethod.ATTITUDE) leanMv(apex) else regionLean(region)
+
+    /**
+     * Mean lean over an apex region with the mean sd (the model-error part of the sd is systematic, so averaging does
+     * not shrink it) and the strictest confidence of its ticks (a cap anywhere in the region applies).
+     */
+    private fun regionLean(region: IntRange): MeasuredValue {
+        var sum = 0.0
+        var sdSum = 0.0
+        var count = 0
+        var confidence = Confidence.HIGH
+        for (i in region) {
+            val mv = leanMv(i)
+            val c = mv.confidence ?: continue
+            sum += lean[i]
+            sdSum += leanSd[i]
+            count++
+            confidence = confidence.cap(c)
+        }
+        if (count == 0) return MeasuredValue.UNAVAILABLE
+        return MeasuredValue.of(round4(sum / count), confidence, round4(sdSum / count))
+    }
+
+    /**
+     * Corner maximum lean: the largest lean sustained for 0.75 s within the corner ([sustainedLean], the same
+     * definition as the ride maximum), and never less than the apex-region lean. Falls back to the apex-region lean
+     * when no window of the corner is eligible (e.g. a long sd from a bag).
+     */
+    private fun cornerMaxLean(s: CornerSegment, apexLean: MeasuredValue): MeasuredValue {
+        val sustained = if (s.sign > 0) sustainedRight else sustainedLeft
+        var best = -1
+        for (k in s.entryIdx..s.exitIdx) {
+            if (sustained[k].isFinite() && sustained[k] > 0 && (best < 0 || sustained[k] > sustained[best])) best = k
+        }
+        val apexAbs = apexLean.value?.let { abs(it) }
+        if (best < 0 || apexAbs != null && apexAbs >= sustained[best]) {
+            return MeasuredValue.of(apexAbs, apexLean.confidence, apexLean.sd)
+        }
+        val mv = leanMv(best)
+        return MeasuredValue.of(round4(sustained[best]), mv.confidence, mv.sd)
+    }
+
+    /** Apex radius v̄/|ψ̄̇| over the apex region and its sd, capped at [MAX_RADIUS_M] (then reported LOW). */
+    private fun apexRadius(region: IntRange): Pair<Double, Double> {
+        var vSum = 0.0
+        var yawSum = 0.0
+        var vSdSum = 0.0
+        var yawSdSum = 0.0
+        var count = 0
+        for (i in region) {
+            if (v[i].isNaN() || yaw[i].isNaN()) continue
+            vSum += v[i]
+            yawSum += abs(yaw[i])
+            vSdSum += vSd[i].takeIf { it.isFinite() } ?: 0.0
+            yawSdSum += yawSd[i].takeIf { it.isFinite() } ?: 0.0
+            count++
+        }
+        if (count == 0 || yawSum / count <= 1e-6) return Pair(MAX_RADIUS_M, 0.0)
+        val vMean = vSum / count
+        val yawMean = yawSum / count
+        val radius = min(vMean / yawMean, MAX_RADIUS_M)
+        val sd = radius * sqrt(sq(vSdSum / count / max(vMean, 0.5)) + sq(yawSdSum / count / max(yawMean, 1e-3)))
+        return Pair(radius, sd)
     }
 
     /** Corner braking summary; the pattern rules live in [BrakingPatterns]. */
@@ -824,6 +912,7 @@ internal class RideAnalyzer(
         const val MAX_INTERPOLATED_BODY_YAW_S = 2.5
         const val DISTANCE_SCALE_SD = 0.003 // Doppler scale/latency/grade residual (research §4.3, estimate)
         const val MAX_RADIUS_M = 2000.0
+        const val LEAN_SUSTAIN_HALF_S = 0.35 // ± 7 ticks at 20 Hz: a 0.75 s window
         const val HIST_BIN_DEG = 5.0
         const val HIST_BINS = 13
         fun round1(x: Double) = kotlin.math.round(x * 10) / 10
