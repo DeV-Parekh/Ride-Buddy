@@ -7,7 +7,7 @@ import app.ridebuddy.core.RideResult
 /**
  * Replays decoded segments through a fresh [RideProcessor] at their original `tNs` (no wall-clock pacing,
  * CONTRACTS §6.7). Samples of all streams and segments are merged in time order, user pause/resume and service
- * restarts are re-applied from the event log, and the ride ends at the last segment's END `lastTNs` (or the last
+ * restarts and accelerometer/gyroscope accuracy changes are re-applied from the event log, and the ride ends at the last segment's END `lastTNs` (or the last
  * sample). The result is deterministic for a given core version.
  */
 object RbrReplay {
@@ -24,6 +24,7 @@ object RbrReplay {
                     "user_pause" -> items.add(Item(t, 0) { it.pause(t) })
                     "user_resume" -> items.add(Item(t, 0) { it.resume(t) })
                     "service_restarted" -> items.add(Item(t, 0) { it.noteServiceRestart() })
+                    RbrFormat.EVENT_SENSOR_ACCURACY -> RbrFormat.accuracyEvent(t, e)?.let { a -> items.add(Item(t, 0) { it.onAccuracy(a) }) }
                 }
             }
             seg.gnss.forEach { s -> items.add(Item(s.tNs, 1) { it.onGnss(s) }) }

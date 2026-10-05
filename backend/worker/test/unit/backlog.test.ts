@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildBacklogFrames } from "../../src/group/backlog";
+import { BacklogThrottle, buildBacklogFrames } from "../../src/group/backlog";
 import type { StoredEvent } from "../../src/group/types";
 
 function events(from: number, to: number, noteLength = 10): StoredEvent[] {
@@ -38,5 +38,39 @@ describe("buildBacklogFrames", () => {
 
   it("returns no frames when there is nothing to send", () => {
     expect(buildBacklogFrames([], 10, 1, 100, 65_536)).toEqual([]);
+  });
+});
+
+describe("BacklogThrottle", () => {
+  it("sends at most once per cooldown, coalescing deferred requests to the smallest lastSseq", () => {
+    const throttle = new BacklogThrottle(10_000, 6_000, 600_000);
+    expect(throttle.request("u", 50, 0)).toBe("send");
+    throttle.recordSent("u", 100, 0);
+    expect(throttle.request("u", 40, 1_000)).toBe("deferred");
+    expect(throttle.request("u", 70, 2_000)).toBe("deferred");
+    expect(throttle.due(9_999)).toEqual([]);
+    expect(throttle.due(10_000)).toEqual([{ userId: "u", lastSseq: 40 }]);
+    throttle.recordSent("u", 100, 10_000);
+    expect(throttle.due(30_000)).toEqual([]);
+    expect(throttle.request("other", 1, 1_000)).toBe("send");
+  });
+
+  it("refuses once the rows budget of the window is spent, and resets with the next window", () => {
+    const throttle = new BacklogThrottle(10_000, 6_000, 600_000);
+    expect(throttle.allows("u", 0)).toBe(true);
+    throttle.recordSent("u", 2_100, 0);
+    throttle.recordSent("u", 2_100, 10_000);
+    expect(throttle.allows("u", 20_000)).toBe(true);
+    throttle.recordSent("u", 2_100, 20_000);
+    expect(throttle.allows("u", 30_000)).toBe(false);
+    expect(throttle.allows("u", 600_000)).toBe(true);
+  });
+
+  it("drops a pending backlog when cancelled", () => {
+    const throttle = new BacklogThrottle(10_000, 6_000, 600_000);
+    throttle.recordSent("u", 1, 0);
+    throttle.request("u", 3, 1);
+    throttle.cancelPending("u");
+    expect(throttle.due(20_000)).toEqual([]);
   });
 });

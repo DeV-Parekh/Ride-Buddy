@@ -503,6 +503,7 @@ zstd would give roughly 20–30% smaller files, but it is not built into iOS. It
   - 404 `NOT_FOUND`
   - 410 `RIDE_ENDED`
   - 426 `UPGRADE_REQUIRED` (missing upgrade or subprotocol)
+  - 429 `RATE_LIMITED` with `Retry-After` (v1.3: abuse penalty after a 4029 close; the client waits that long)
 - **There is one live connection per (ride, user).** A new connection closes the older one with close code 4010.
 - The DO uses the Hibernatable WebSocket API:
   - `ctx.acceptWebSocket(ws, [userId])`
@@ -528,7 +529,7 @@ zstd would give roughly 20–30% smaller files, but it is not built into iOS. It
 | type | Fields | Notes |
 |---|---|---|
 | `hello` | `cseq`, `protocol: 1`, `installId`, `displayName` (≤ 40), `platform: "android"\|"ios"`, `appVersion`, `lastSseq` (0 = fresh), `pushToken` (FCM token or null), `tsMs` | MUST be the first frame, within 10 s (else close 4008). `protocol ≠ 1` → close 4009. |
-| `pos` | `tsMs` (GNSS fix UTC), `lat`, `lon`, `hAccM`, `speedMps`, `speedAccMps?`, `courseRad?`, `altM?`, `moving: bool`, `batteryPct?`, `placement?` | No `cseq` and no ack; the latest wins. Sent at 1 Hz while moving and every 5 s while stopped. The server drops a `pos` with `tsMs` ≤ that member's last `tsMs`, or more than 300 s from server time (one `STALE_POSITION` error per minute at most). |
+| `pos` | `tsMs` (GNSS fix UTC), `lat`, `lon`, `hAccM`, `speedMps`, `speedAccMps?`, `courseRad?`, `altM?`, `moving: bool`, `batteryPct?`, `placement?` | No `cseq` and no ack; the latest wins. Sent at 1 Hz while moving and every 5 s while stopped. The server drops a `pos` with `tsMs` ≤ that member's last `tsMs`, or more than 300 s from server time (one `STALE_POSITION` error per minute at most). v1.3: the ordering rule is waived after a fix stamped > 5 s ahead of the server clock (a phone clock that then corrected itself). Fix age (drift freshness, eligibility, uncertainty) is measured on the server clock: `min(receive time, tsMs + offset)`, where offset = how far the phone clock was behind at `hello` (from `hello.tsMs`, 0..300 s). |
 | `stop_request` | `cseq`, `alertId`, `reason: FUEL\|BREAK\|MECHANICAL\|REGROUP\|EMERGENCY\|OTHER`, `note?` (≤ 140), `lat`, `lon`, `tsMs` | Raises a `STOP_REQUEST` alert |
 | `sos` | `cseq`, `alertId`, `kind: CRASH_DETECTED\|MANUAL`, `lat`, `lon`, `hAccM`, `tsMs`, `details?` (`{peakAccelMps2?, speedBeforeMps?}`) | Raises an `SOS` alert. The device sends it after the crash countdown expires or after a manual SOS. |
 | `alert_ack` | `cseq`, `alertId` | "I've seen it." The server emits `alert_acked`. |
@@ -536,7 +537,7 @@ zstd would give roughly 20–30% smaller files, but it is not built into iOS. It
 | `regroup_set` | `cseq`, `regroupId`, `name` (≤ 60), `lat`, `lon`, `radiusM` (50..2000) | LEADER or SWEEP only. At most 10 active. |
 | `regroup_clear` | `cseq`, `regroupId` | LEADER or SWEEP only |
 | `config_update` | `cseq`, `driftThresholdM?` (500..20000), `offlineAlertAfterS?` (60..600) | LEADER only |
-| `resync` | `cseq`, `lastSseq` | The client saw an sseq gap. The server replies with `ack` and then `backlog`. |
+| `resync` | `cseq`, `lastSseq` | The client saw an sseq gap. The server replies with `ack` and then `backlog`. v1.3: at most one backlog per rider per 10 s (a resync inside that time is acked and its backlog follows after it, coalesced from the smallest `lastSseq`), and at most 6,000 backlog rows per rider per 10 min; beyond that the ack is `ok: false` `RATE_LIMITED`. The same budget covers the `hello` backlog. |
 | `leave` | `cseq` | The member is marked LEFT. The server acks and then closes with 1000. |
 | `end_ride` | `cseq` | LEADER only. Emits `ride_ended`, then closes everyone with 4011. |
 | `signal` (v1.1) | `cseq`, `signalId` (UUID), `code: OK\|SLOW_DOWN\|HAZARD_AHEAD\|POTHOLES_AHEAD\|ANIMAL_ON_ROAD\|POOR_VISIBILITY\|FUEL_LOW`, `lat?`, `lon?` | Chat-free quick signal, durable event `signal` to all. Idempotent on `signalId`. Never pushed. |
@@ -621,6 +622,8 @@ zstd would give roughly 20–30% smaller files, but it is not built into iOS. It
 6. A drifted member who goes OFFLINE keeps the DRIFT alert active, with its last-known data.
 7. Straight-line distance is a documented limitation. It is not road distance.
 
+Drift stability (v1.3, amendment A8; replaces rule 2's choice of the main group): the **main group** is the component with the most eligible members that are *not* currently drifted; ties go to the larger component, then the leader's, then the lowest joinOrder. With nobody drifted this is rule 2. A drifted member is never cleared against drifted members only: when the main group has no non-drifted eligible member, that member's timers freeze. (Without this, riders of the real group dropping out of eligibility, e.g. in a tunnel, made the drifted pack the largest component: stragglers were cleared while kilometres behind and the leader's pack was raised.)
+
 Drift refinements (v1.1, amendment A3; these replace rules 4 and 5 where they differ):
 - **Freshness gate.** A member's raise/clear timers only advance while that member's own fix is ≤ `staleAfterS` (15 s) old. With an older fix the timers freeze; they are not reset.
 - **Uncertainty-aware raise.** With `uᵢ = hAccMᵢ + speedMpsᵢ × fixAgeSᵢ`, the raise condition is `distanceToGroupM − u_m − u_g* > driftThresholdM`, where g* is the nearest main-group member. Clear uses the plain distance (rule 5).
@@ -628,9 +631,9 @@ Drift refinements (v1.1, amendment A3; these replace rules 4 and 5 where they di
 - **Re-raise cooldown** `driftReraiseCooldownS` = 60 s after a clear. A DRIFT cancelled by the leader is not raised again until the rider has rejoined (clear condition met).
 - `Alert.details` for DRIFT adds `componentId` (smallest userId of the separated component) and `componentSize`, so clients can show one notification per split.
 
-**STOP_REQUEST.** It expires with `EXPIRED` after `stopRequestTtlS` (900 s). One active stop request per member is allowed: a new one replaces the old, clearing it with `CANCELLED`. The 20-active-alert limit (§7.7) applies to STOP_REQUEST only: an SOS is never refused.
+**STOP_REQUEST.** It expires with `EXPIRED` after `stopRequestTtlS` (900 s). One active stop request per member is allowed: a new one replaces the old, clearing it with `CANCELLED`. The 20-active-alert limit (§7.7) applies to STOP_REQUEST only: an SOS is never refused. v1.3 (amendment A10): at most 6 stop requests per member per 10 min, counted server-side across reconnects; beyond that the ack is `ok: false` `RATE_LIMITED`.
 
-**SOS.** It never expires. It is cleared only by the subject or the leader.
+**SOS.** It never expires. It is cleared only by the subject or the leader. v1.3 (amendment A10): an SOS is never refused, but a member has at most one active SOS: a new one (new `alertId`) supersedes the previous one, which is cleared `CANCELLED` by the subject. Only the first 3 SOS per member per 10 min are pushed; later ones are still raised and broadcast.
 
 **Alarm.** While the ride is active and any member is connected, the DO sets an alarm every 10 s. The alarm drives presence, drift confirm and clear timers, TTLs, and FCM retries. When nobody is connected, the alarm is set only for the next real deadline (stop-request expiry, OFFLINE alert, FCM retry, inactivity or max-duration end), because each alarm is a billed request and a row write.
 
@@ -639,10 +642,12 @@ Drift refinements (v1.1, amendment A3; these replace rules 4 and 5 where they di
 **Lifecycle.**
 - The ride auto-ends (`INACTIVITY`) when no member has been connected for 6 h. It auto-ends (`MAX_DURATION`) 48 h after the first connection.
 - After it ends, the Worker archives members and events to Supabase (§10). The DO deletes its storage 24 h later.
+- v1.3 (amendment A9): the archive also writes the ride's final `name` and `drift_threshold_m`. Archived event payloads carry no rider positions: `member_offline.lastPos` and `signal.lat/lon` are null, and `alert_raised` alerts other than SOS lose `lat`, `lon` and position details (`lastPos`, `hAccM`, `peakAccelMps2`, `speedBeforeMps`). An SOS keeps its location as the record of a safety incident.
+- v1.3 (amendment A9): erasure during a live ride (`DELETE /v1/me`) redacts the DO's retained events, alerts and regroup points in place. Events about the user keep their `sseq` (the log stays gapless) but lose the name (`"Former rider"`), positions, note and style card, and the user's id becomes the nil UUID everywhere. The archive drops events whose actor or subject is the nil UUID.
 
 **Push (FCM HTTP v1).**
 - Triggers: `alert_raised` of kind STOP_REQUEST, SOS or DRIFT, and `ride_ended`.
-- Recipients: each member who has a `pushToken` and is not ONLINE (OFFLINE, or STALE because a stale socket may be half-open), excluding the raiser, at least once per alert (the notification `tag` de-duplicates on the phone). DRIFT goes only to LEADER, SWEEP and the subject, and leaders/sweeps are pushed once per separated component.
+- Recipients: each member who has a `pushToken` and is not ONLINE (OFFLINE, or STALE because a stale socket may be half-open), excluding the raiser (for `ride_ended`: the member who ended it), at least once per alert (the notification `tag` de-duplicates on the phone). DRIFT goes only to LEADER, SWEEP and the subject, and leaders/sweeps are pushed once per separated component.
 - Message: `android.priority = HIGH`, `ttl` = 900 s (STOP_REQUEST, DRIFT) or 3600 s (SOS, ride_ended). FCM keeps at most 4 collapse keys per device, so `collapse_key` = the kind (`STOP_REQUEST`, `DRIFT`, `RIDE_ENDED`), and SOS has none (never collapsed). `android.notification.tag = alertId` (the groupRideId for ride_ended); `channel_id` = `sos_alerts` for SOS, else `group_alerts` (amendment A2).
 - Data: `{type: "group_alert", groupRideId, alertId, kind, subjectUserId}` plus a notification title and body.
 
@@ -670,7 +675,7 @@ Drift refinements (v1.1, amendment A3; these replace rules 4 and 5 where they di
 - 30 members per ride.
 - `pos`: token bucket of 2/s with a burst of 5. Excess frames are dropped, and a `RATE_LIMITED` error is sent at most once per minute.
 - Control frames: 20/min.
-- Sustained more than 3× the limit for 60 s → close 4029.
+- More than 3× the combined limit (420 frames) within one 60 s window → close 4029 at once (v1.3: no longer at the end of the window). The server then refuses this member's upgrades with HTTP 429 `RATE_LIMITED` + `Retry-After` for 60 s, doubling for each repeat within an hour, up to 15 min (amendment A10).
 - 20 active alerts per ride. 10 regroup points.
 
 **Close codes:**
@@ -704,15 +709,15 @@ Drift refinements (v1.1, amendment A3; these replace rules 4 and 5 where they di
 | Method and path | Body | Success | Notes and errors |
 |---|---|---|---|
 | `GET /v1/health` | — | 200 `{ok: true, version, serverTimeMs}` | No auth |
-| `POST /v1/group-rides` | `{name (1..60), driftThresholdM? (500..20000, default 2000)}` | 201 `{groupRide, inviteCode, wsUrl}` | The caller becomes LEADER. Inserts `group_rides` and `group_ride_members` in Supabase, then initialises the DO. `inviteCode` is 6 characters from `23456789ABCDEFGHJKMNPQRSTUVWXYZ`, unique among active rides. |
-| `POST /v1/group-rides/join` | `{inviteCode}` (case-insensitive) | 200 `{groupRide, role, wsUrl}` | Idempotent. 404 `INVITE_NOT_FOUND`, 410 `RIDE_ENDED`, 409 `GROUP_FULL` |
+| `POST /v1/group-rides` | `{name (1..60), driftThresholdM? (integer 500..20000, default 2000)}` | 201 `{groupRide, inviteCode, wsUrl}` | v1.3: 403 `FORBIDDEN` with `details.reason` `ADULT_CONFIRMATION_REQUIRED` or `CONSENT_REQUIRED` (checked with `group_ride_eligibility`, also on join); 429 `RATE_LIMITED` (`details.limit: "groupRidesPerDay"`, `Retry-After`) beyond 20 rides per user per UTC day. The caller becomes LEADER. Inserts `group_rides` and `group_ride_members` in Supabase, then initialises the DO. `inviteCode` is 6 characters from `23456789ABCDEFGHJKMNPQRSTUVWXYZ`, unique among active rides. |
+| `POST /v1/group-rides/join` | `{inviteCode}` (case-insensitive) | 200 `{groupRide, role, wsUrl}` | Idempotent. 404 `INVITE_NOT_FOUND`, 410 `RIDE_ENDED`, 409 `GROUP_FULL`, 403 `FORBIDDEN` (v1.3, eligibility as for create) |
 | `GET /v1/group-rides/{id}` | — | 200 `{groupRide, members: [{userId, displayName, role, joinOrder, status, joinedAt}]}` | Members only (403 `NOT_A_MEMBER`). Live status comes from the DO. |
-| `PATCH /v1/group-rides/{id}` | `{name?, driftThresholdM?, offlineAlertAfterS?}` | 200 `{groupRide}` | Leader only (403 `NOT_LEADER`). The DO emits `config_changed`. |
+| `PATCH /v1/group-rides/{id}` | `{name?, driftThresholdM?, offlineAlertAfterS?}` (integers, v1.3; also in `config_update`) | 200 `{groupRide}` | Leader only (403 `NOT_LEADER`). The DO emits `config_changed`. |
 | `PUT /v1/group-rides/{id}/members/{userId}/role` | `{role: LEADER\|SWEEP\|MEMBER}` | 200 `{userId, role}` | Leader only. Setting a new LEADER demotes the caller to MEMBER. |
 | `DELETE /v1/group-rides/{id}/members/{userId}` | — | 204 | Leader removes anyone, or a member removes themself. The socket is closed with 4003. |
 | `POST /v1/group-rides/{id}/end` | — | 200 `{groupRide}` | Leader only. Idempotent. |
 | `GET /v1/group-rides/{id}/ws` | — | 101 | §7 |
-| `POST /v1/rides/{rideId}/raw-segments` | `{segmentIndex (0..999), sizeBytes (1..33554432), sha256 (64 hex), contentMd5 (base64 MD5, 24 chars; v1.1), formatVersion: "1.0"}` | 200 `{uploadUrl, method: "PUT", headers: {"content-type": "application/vnd.ridebuddy.rbr", "content-length": "<sizeBytes>", "content-md5": "<contentMd5>"}, objectKey, expiresAt}` | Presigned with SigV4 (aws4fetch, `allHeaders`). It signs host, content-type, content-length and content-md5, so R2 rejects a wrong size or a corrupted body; valid ≤ 900 s. The client MUST send exactly these headers. The key is under the caller's own prefix, so no ride lookup is needed. 413 `PAYLOAD_TOO_LARGE`. |
+| `POST /v1/rides/{rideId}/raw-segments` | `{segmentIndex (0..999), sizeBytes (1..33554432), sha256 (64 hex), contentMd5 (base64 MD5, 24 chars; v1.1), formatVersion: "1.0"}` | 200 `{uploadUrl, method: "PUT", headers: {"content-type": "application/vnd.ridebuddy.rbr", "content-length": "<sizeBytes>", "content-md5": "<contentMd5>"}, objectKey, expiresAt}` | Presigned with SigV4 (aws4fetch, `allHeaders`). It signs host, content-type, content-length and content-md5, so R2 rejects a wrong size or a corrupted body; valid ≤ 900 s. The client MUST send exactly these headers. The key is under the caller's own prefix. v1.3 (amendment A11): 409 `RIDE_NOT_SYNCED` unless the caller owns a `rides` row with this id (submit the summary first, ARCHITECTURE §2.1), and 429 `RATE_LIMITED` (`details.limit` `rawObjectsPerDay` or `rawBytesPerDay`, `Retry-After`) beyond 150 distinct objects or 768 MiB presigned per user per UTC day (re-signing the same key counts once, at its largest size). 413 `PAYLOAD_TOO_LARGE`. |
 | `POST /v1/rides/{rideId}/raw-segments/complete` | `{segments: [{segmentIndex, sizeBytes, sha256, contentMd5?}]}` | 200 `{segments: [{segmentIndex, objectKey, verified: true}]}` | Lists the ride's objects through the R2 binding and checks each size (and MD5 when `contentMd5` is given). 409 `UPLOAD_INCOMPLETE` with `details.segments: [{segmentIndex, problem: MISSING\|SIZE_MISMATCH\|MD5_MISMATCH}]`. Upserts `ride_raw_segments` through PostgREST. 409 `RIDE_NOT_SYNCED` if the ride row is missing. Idempotent. |
 | `GET /v1/rides/{rideId}/raw-segments/{segmentIndex}` | — | 200 `{downloadUrl, expiresAt}` | Owner only, because the key is under the caller's prefix. 404 if absent. |
 | `DELETE /v1/rides/{rideId}/raw-segments` | — | 204 | Deletes the R2 objects and the `ride_raw_segments` rows |
@@ -720,7 +725,7 @@ Drift refinements (v1.1, amendment A3; these replace rules 4 and 5 where they di
 
 Worker secrets and bindings:
 - Secrets: `SUPABASE_URL`, `SUPABASE_SECRET_KEY` (an `sb_secret_…` key, or legacy service_role), `SUPABASE_JWKS_URL`, `SUPABASE_JWT_ISSUER`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_ACCOUNT_ID`, `R2_BUCKET`, `FCM_PROJECT_ID`, `FCM_SERVICE_ACCOUNT_JSON`, `API_PUBLIC_HOST`
-- Bindings: `GROUP_RIDE` (Durable Object namespace, SQLite-backed class `GroupRide`), `RAW_BUCKET` (R2 bucket)
+- Bindings: `GROUP_RIDE` (Durable Object namespace, SQLite-backed class `GroupRide`), `USER_QUOTA` (v1.3: SQLite-backed class `UserQuota`, one per user, daily quotas), `RAW_BUCKET` (R2 bucket)
 
 ---
 
@@ -828,7 +833,7 @@ The WebSocket `error` frame and failed `ack` frames use the same `code` values.
 | `PAYLOAD_TOO_LARGE` | 413 | |
 | `UPGRADE_REQUIRED` | 426 | |
 | `RATE_LIMITED` | 429 | |
-| `INTERNAL` | 500 | |
+| `INTERNAL` | 500 | Also a request Supabase rejected with a 4xx other than 408/429 (not retryable; v1.3) |
 | `UPSTREAM_UNAVAILABLE` | 503 | Supabase, R2 or FCM unreachable |
 
 WebSocket-only codes:
@@ -849,3 +854,8 @@ WebSocket-only codes:
   - `ride_corners` is one row per ride holding `Corner[]` (measured 0.23 KB per corner vs 2.06 KB for a row per corner), with storage rounding by unit suffix.
   - RPCs: public invoker wrappers over private definer functions; `PGRST` errors with §12 codes; consent/age gates and bike/group ownership checks in `submit_ride`; extra `get_group_style_cards` columns; new RPCs and Worker-only housekeeping RPCs.
   - New tables `crews`, `crew_members`, `obd_compat_reports` (+ view `obd_compat_summary`); new columns on `profiles`, `bikes`, `consents`, `privacy_zones`, `group_rides`, `obd_snapshots`. Co-member names come through RPCs, not a `profiles` policy.
+- **v1.3 (2026-10-05)**: Worker fixer, from the second Worker audit. Additive on the wire except where a limit now refuses.
+  - §7.1/§7.7: 4029 fires as soon as a 60 s window exceeds 420 frames, followed by an upgrade penalty (HTTP 429 + `Retry-After`, 60 s doubling to 15 min).
+  - §7.3: fix ordering waived after a future-dated fix; fix age on the server clock (offset from `hello.tsMs`); `resync`/`hello` backlog cooldown and rows budget.
+  - §7.5: A8 sticky main group (most non-drifted members) and no clearing against drifted members only; A9 archive minimisation (no rider positions except SOS; final name and drift threshold) and in-place redaction on live erasure; A10 one active SOS per member, SOS push budget, stop-request budget; `ride_ended` push skips online members and the ender.
+  - §8: eligibility gate on create/join; integer config fields; raw presign requires the `rides` row; A11 per-user daily quotas (`UserQuota` Durable Object); 4xx from Supabase maps to `INTERNAL`.

@@ -92,7 +92,9 @@ class AttitudeEskfTest {
             val lean = 40 * DEG
             val yawRate = G0 * kotlin.math.tan(lean) / v
             val mount = Quaternion.fromEuler(0.3, -0.4, 0.2)
-            val eskf = AttitudeEskf()
+            // Fixed measurement noise for both runs: this test isolates the centripetal compensation (the adaptive
+            // noise scaling would partly mask the trap of the naive filter).
+            val eskf = AttitudeEskf(adaptiveAccelNoise = false)
             eskf.initialise(mount.inverseRotate(Vec3.Z), 1 * DEG, 0.1 * DEG)
             val r = DeterministicRandom(2)
             var psi = 0.0

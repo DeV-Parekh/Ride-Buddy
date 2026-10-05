@@ -238,6 +238,33 @@ create trigger ride_raw_segments_check_key
   before insert or update on public.ride_raw_segments
   for each row execute function private.ride_raw_segments_check_key();
 
+-- raw_upload consent backstop (DPDP §6): the Worker records a segment only after the client
+-- uploaded it, so refusing the row would leave an orphan object in R2 that nothing references.
+-- Instead a segment of a rider without a current raw_upload consent is not recorded and its
+-- object is queued for deletion. Runs after ride_raw_segments_check_key (trigger name order), so
+-- only a validated key is ever queued. A missing ride is left to the FK (RIDE_NOT_SYNCED).
+create function private.ride_raw_segments_consent_gate() returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_owner uuid;
+begin
+  select r.user_id into v_owner from public.rides r where r.id = new.ride_id;
+  if v_owner is null or private.has_consent(v_owner, 'raw_upload') then
+    return new;
+  end if;
+  perform private.enqueue_r2_delete('OBJECT', new.object_key);
+  return null;
+end
+$$;
+revoke execute on function private.ride_raw_segments_consent_gate() from public;
+
+create trigger ride_raw_segments_consent_gate
+  before insert on public.ride_raw_segments
+  for each row execute function private.ride_raw_segments_consent_gate();
+
 create function private.ride_raw_segments_after_delete() returns trigger
 language plpgsql
 security definer
@@ -265,13 +292,58 @@ create policy ride_raw_segments_no_anonymous on public.ride_raw_segments as rest
   using (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true);
 
 -- =============================================================================================
--- Privacy-zone trimming of shared routes (db.md §1.5).
--- ST_Buffer returns a polygon INSCRIBED in the circle (quad_segs=8 -> 32-gon), whose edges come
--- r·(1 − cos(π/32)) ≈ 0.0048·r inside it. Inflating the radius by 1/cos(π/32) puts the polygon
--- outside the circle; +1 m covers the projection used by geography buffering.
--- Measured: without inflation a kept vertex was 198.93 m from a 200 m zone centre; with it 200.89 m.
+-- Shared routes (db.md §1.5). route_shared = route minus a hidden head and tail, minus the
+-- owner's privacy-zone masks.
 -- =============================================================================================
-create function private.compute_route_shared(p_route extensions.geography, p_user_id uuid)
+
+-- EPSG code of the WGS 84 / UTM zone containing the centroid of p_geom (EPSG 326xx north, 327xx
+-- south). Within one zone the UTM scale error is under 0.1 %, so lengths there are metric.
+create function private.utm_srid(p_geom extensions.geometry) returns integer
+language sql
+immutable
+set search_path = ''
+as $$
+  select case when extensions.st_y(extensions.st_centroid(p_geom)) >= 0 then 32600 else 32700 end
+         + least(60, greatest(1, floor((extensions.st_x(extensions.st_centroid(p_geom)) + 180) / 6)::integer + 1))
+$$;
+revoke execute on function private.utm_srid(extensions.geometry) from public;
+
+-- Hidden head and tail, privacy by default: most riders define no zones (they are opt-in), yet a
+-- ride usually starts and ends at home, and group members can be strangers who got the invite
+-- code from a chat. Endpoints are what de-anonymises activity routes (Hassan et al., USENIX
+-- Security 2018). So every shared route loses a head of 200-500 m and a tail of 200-500 m,
+-- measured along the route. The lengths come from HMAC(server key, ride id): they are fixed per
+-- ride (a re-submit or a zone re-trim cuts the same lengths, so they cannot be averaged out) and
+-- unpredictable to co-members, who know the ride id but not the key. A ride shorter than its
+-- head + tail shares nothing.
+create function private.route_without_endpoints(p_route extensions.geography, p_ride_id uuid)
+returns extensions.geometry
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+declare
+  v_srid integer := private.utm_srid(p_route::extensions.geometry);
+  v_metric extensions.geometry := extensions.st_transform(p_route::extensions.geometry, v_srid);
+  v_length_m double precision := extensions.st_length(v_metric);
+  v_head_m double precision := 200.0 + 300.0 * private.keyed_unit('route-head:' || p_ride_id::text);
+  v_tail_m double precision := 200.0 + 300.0 * private.keyed_unit('route-tail:' || p_ride_id::text);
+begin
+  if v_length_m <= v_head_m + v_tail_m then
+    return null;
+  end if;
+  return extensions.st_quantizecoordinates(extensions.st_transform(
+           extensions.st_linesubstring(v_metric, v_head_m / v_length_m, 1.0 - v_tail_m / v_length_m), 4326), 6);
+end
+$$;
+revoke execute on function private.route_without_endpoints(extensions.geography, uuid) from public;
+
+-- Zone masks. ST_Buffer returns a polygon INSCRIBED in the circle (quad_segs=8 -> 32-gon), whose
+-- edges come r·(1 − cos(π/32)) ≈ 0.0048·r inside it. Inflating the radius by 1/cos(π/32) puts the
+-- polygon outside the circle; +1 m covers the projection used by geography buffering.
+-- Measured: without inflation a kept vertex was 198.93 m from a 200 m zone centre; with it 200.89 m.
+create function private.compute_route_shared(p_route extensions.geography, p_user_id uuid, p_ride_id uuid)
 returns extensions.geography
 language plpgsql
 stable
@@ -285,15 +357,18 @@ begin
   if p_route is null then
     return null;
   end if;
+  v_trimmed := private.route_without_endpoints(p_route, p_ride_id);
+  if v_trimmed is null then
+    return null;
+  end if;
   select extensions.st_union(
            extensions.st_buffer(z.mask_center, z.mask_radius_m / cos(pi() / 32) + 1.0, 'quad_segs=8')::extensions.geometry)
     into v_mask
     from public.privacy_zones z
    where z.user_id = p_user_id;
-  if v_mask is null then
-    return extensions.st_multi(p_route::extensions.geometry)::extensions.geography;
+  if v_mask is not null then
+    v_trimmed := extensions.st_difference(v_trimmed, v_mask);
   end if;
-  v_trimmed := extensions.st_difference(p_route::extensions.geometry, v_mask);
   -- Everything inside zones: nothing to share.
   if extensions.st_isempty(v_trimmed) then
     return null;
@@ -306,7 +381,7 @@ begin
   return extensions.st_multi(v_trimmed)::extensions.geography;
 end
 $$;
-revoke execute on function private.compute_route_shared(extensions.geography, uuid) from public;
+revoke execute on function private.compute_route_shared(extensions.geography, uuid, uuid) from public;
 
 -- Editing zones re-trims every one of the owner's rides; otherwise adding a home zone after 50
 -- rides would leave 50 stale shared routes (db.md pitfall 5). ~32 ms per ride (measured).
@@ -324,7 +399,7 @@ begin
     return 0;
   end if;
   update public.rides r
-     set route_shared = private.compute_route_shared(r.route, p_user_id)
+     set route_shared = private.compute_route_shared(r.route, p_user_id, r.id)
    where r.user_id = p_user_id and r.route is not null;
   get diagnostics v_count = row_count;
   return v_count;
@@ -337,15 +412,19 @@ language plpgsql
 security definer
 set search_path = ''
 as $$
+declare
+  v_user_id uuid := case when tg_op = 'DELETE' then old.user_id else new.user_id end;
 begin
-  if tg_op = 'DELETE' then
-    perform private.refresh_routes_shared(old.user_id);
-  elsif tg_op = 'INSERT' then
-    perform private.refresh_routes_shared(new.user_id);
-  elsif new.mask_center::text is distinct from old.mask_center::text
-        or new.mask_radius_m is distinct from old.mask_radius_m then
-    perform private.refresh_routes_shared(new.user_id);
+  if tg_op = 'UPDATE' and new.mask_center::text is not distinct from old.mask_center::text
+     and new.mask_radius_m is not distinct from old.mask_radius_m then
+    return null; -- label-only edit: nothing to re-trim
   end if;
+  -- Every zone change rewrites route_shared on all the rider's rides (dead tuples until vacuum),
+  -- so changes are rate-limited. Skipped during account erasure, when the auth row is gone.
+  if exists (select 1 from auth.users u where u.id = v_user_id) then
+    perform private.consume_quota(v_user_id, 'privacyZoneChangesPerDay');
+  end if;
+  perform private.refresh_routes_shared(v_user_id);
   return null;
 end
 $$;
@@ -354,3 +433,35 @@ revoke execute on function private.privacy_zones_after_change() from public;
 create trigger privacy_zones_after_change
   after insert or update or delete on public.privacy_zones
   for each row execute function private.privacy_zones_after_change();
+
+-- =============================================================================================
+-- Consent withdrawal (DPDP §6(4), §6(6)): processing for that purpose stops when the rider
+-- appends a granted = false row.
+--   raw_upload             the rider's raw files are deleted: segment records go (each queues its
+--                          object) and the prefix raw/{user}/ is queued for incomplete uploads.
+--   ride_recording         submit_ride/upsert_style_profile refuse; get_group_style_cards and
+--                          get_group_ride_routes stop showing the rider's card and route to
+--                          co-members (checked at read time, so a later re-grant restores them).
+--   group_location_sharing the Worker's group_ride_eligibility() check refuses new joins and the
+--                          group_ride_members trigger refuses new memberships.
+-- =============================================================================================
+create function private.consents_after_withdrawal() returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if new.purpose = 'raw_upload' then
+    delete from public.ride_raw_segments s
+     using public.rides r
+     where r.id = s.ride_id and r.user_id = new.user_id;
+    perform private.enqueue_r2_delete('PREFIX', 'raw/' || new.user_id || '/');
+  end if;
+  return null;
+end
+$$;
+revoke execute on function private.consents_after_withdrawal() from public;
+
+create trigger consents_after_withdrawal
+  after insert on public.consents
+  for each row when (not new.granted) execute function private.consents_after_withdrawal();

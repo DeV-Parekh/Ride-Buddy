@@ -10,7 +10,10 @@ create table public.profiles (
   id               uuid primary key references auth.users (id) on delete cascade,
   display_name     text not null default 'Rider'
                    check (char_length(btrim(display_name)) between 1 and 60 and display_name = btrim(display_name)),
-  avatar_url       text check (avatar_url is null or (avatar_url ~ '^https://' and char_length(avatar_url) <= 1024)),
+  -- Only Google's avatar host: co-members' apps load this URL, so an arbitrary host would work as a
+  -- tracking pixel revealing their IP address and when they opened a group screen.
+  avatar_url       text check (avatar_url is null or (avatar_url ~ '^https://lh[3-6]\.googleusercontent\.com/[A-Za-z0-9/_=.~%+-]*$'
+                                                      and char_length(avatar_url) <= 1024)),
   adult_confirmed  boolean not null default false,
   adult_confirmed_at timestamptz,
   locale           text not null default 'en-IN' check (locale ~ '^[a-z]{2,3}(-[A-Z]{2})?$'),
@@ -50,7 +53,31 @@ create trigger profiles_before_write
   before insert or update on public.profiles
   for each row execute function private.profiles_before_write();
 
--- Sign-up hook. Kept trivial: a failing trigger here would block sign-up (Supabase docs).
+-- =============================================================================================
+-- Closed-beta sign-up gate. Google sign-in is open to every Google account, and every account can
+-- write rides, so during the beta only allow-listed e-mail addresses may sign up (free-tier
+-- protection; db.md §1.7). An operator adds riders with
+--   insert into private.signup_allowlist (email) values ('rider@gmail.com');
+-- and opens sign-up with
+--   update private.app_settings set value = 'open' where key = 'signup_mode';
+-- =============================================================================================
+create table private.app_settings (
+  key   text primary key check (key in ('signup_mode')),
+  value text not null,
+  check (key <> 'signup_mode' or value in ('allowlist', 'open'))
+);
+revoke all on private.app_settings from public, anon, authenticated, service_role;
+insert into private.app_settings (key, value) values ('signup_mode', 'allowlist');
+
+create table private.signup_allowlist (
+  email    text primary key check (email = lower(btrim(email)) and email ~ '^[^@\s]+@[^@\s]+$'),
+  note     text check (note is null or char_length(note) <= 200),
+  added_at timestamptz not null default now()
+);
+revoke all on private.signup_allowlist from public, anon, authenticated, service_role;
+
+-- Sign-up hook. Apart from the beta gate it is kept trivial: an error here makes Supabase Auth
+-- refuse the sign-up ("Database error saving new user"), which is exactly what the gate wants.
 create function private.handle_new_auth_user() returns trigger
 language plpgsql
 security definer
@@ -63,7 +90,12 @@ declare
     'Rider'));
   v_avatar text := new.raw_user_meta_data ->> 'avatar_url';
 begin
-  if v_avatar is not null and (v_avatar !~ '^https://' or char_length(v_avatar) > 1024) then
+  if coalesce((select a.value from private.app_settings a where a.key = 'signup_mode'), 'allowlist') <> 'open'
+     and not exists (select 1 from private.signup_allowlist l where l.email = lower(btrim(coalesce(new.email, '')))) then
+    raise exception 'sign-up is by invitation during the beta' using errcode = '42501';
+  end if;
+  if v_avatar is not null and (v_avatar !~ '^https://lh[3-6]\.googleusercontent\.com/[A-Za-z0-9/_=.~%+-]*$'
+                               or char_length(v_avatar) > 1024) then
     v_avatar := null;
   end if;
   insert into public.profiles (id, display_name, avatar_url)
@@ -142,6 +174,9 @@ create trigger bikes_single_default
 create trigger bikes_touch_updated_at
   before update on public.bikes
   for each row execute function private.touch_updated_at();
+create trigger bikes_quota
+  before insert on public.bikes
+  for each row execute function private.enforce_row_quota('bikesPerUser', 'total');
 
 alter table public.bikes enable row level security;
 revoke all on public.bikes from anon, authenticated, service_role;
@@ -198,6 +233,10 @@ revoke execute on function private.consents_block_update() from public;
 create trigger consents_block_update
   before update on public.consents
   for each row execute function private.consents_block_update();
+-- Consents cannot be deleted, so their growth is bounded per day instead.
+create trigger consents_quota
+  before insert on public.consents
+  for each row execute function private.enforce_row_quota('consentsPerDay', 'day');
 
 alter table public.consents enable row level security;
 revoke all on public.consents from anon, authenticated, service_role;
@@ -257,29 +296,34 @@ create table public.privacy_zones (
 );
 create index privacy_zones_user_id_idx on public.privacy_zones (user_id);
 
--- Mask: e ~ U(0.25, 0.75)·r, c' uniform in the disc of radius e around the true centre c
--- (bearing U(0, 2π), distance e·√U(0,1)), mask radius r + e. Because |c − c'| ≤ e, the true
--- circle lies inside the mask circle. The mask is drawn once per zone (re-drawn only when the
--- zone itself moves or grows): re-randomising per ride would let an attacker average it out.
+-- Mask (db.md §1.5, Hassan et al., USENIX Security 2018). The true centre c is snapped to a grid
+-- point g (0.0005° in lat and lon, so |c − g| ≤ 39.3 m, the half-diagonal of a cell at the
+-- equator). With u1, u2, u3 = HMAC(server key, user, g, r) mapped to [0, 1):
+--   e = (0.25 + 0.5·u1)·r,  c' = g moved e·√u2 along bearing 2π·u3,  mask radius R = r + e + 40 m.
+-- The true circle lies inside the mask: |c − c'| ≤ |c − g| + |g − c'| ≤ 39.3 + e ≤ R − r.
+-- The mask depends only on (user, g, r) and the server key, never on fresh randomness. Deleting and
+-- re-creating a zone, or nudging it within its cell, reproduces the SAME mask, so a co-member who
+-- watches shared routes before and after such edits cannot intersect several independent masks to
+-- narrow down the true centre. The key keeps the mask unpredictable to everyone else.
 create function private.privacy_zones_set_mask() returns trigger
 language plpgsql
+security definer
 set search_path = ''
 as $$
 declare
-  v_extra double precision;
-  v_offset double precision;
+  c_grid_deg constant double precision := 0.0005;
+  c_snap_bound_m constant double precision := 40.0;
+  v_lat double precision := round(extensions.st_y(new.center::extensions.geometry) / c_grid_deg) * c_grid_deg;
+  v_lon double precision := round(extensions.st_x(new.center::extensions.geometry) / c_grid_deg) * c_grid_deg;
+  v_seed text := new.user_id::text || ':' || to_char(v_lat, 'FM990.0000') || ':' || to_char(v_lon, 'FM9990.0000')
+                 || ':' || new.radius_m::text;
+  v_extra double precision := (0.25 + 0.5 * private.keyed_unit('zone-extent:' || v_seed)) * new.radius_m;
 begin
-  if tg_op = 'UPDATE'
-     and new.center::text = old.center::text and new.radius_m = old.radius_m then
-    new.mask_center := old.mask_center;
-    new.mask_radius_m := old.mask_radius_m;
-    new.updated_at := now();
-    return new;
-  end if;
-  v_extra := (0.25 + 0.5 * private.random_unit()) * new.radius_m;
-  v_offset := v_extra * sqrt(private.random_unit());
-  new.mask_center := extensions.st_project(new.center, v_offset, 2 * pi() * private.random_unit());
-  new.mask_radius_m := new.radius_m + v_extra;
+  new.mask_center := extensions.st_project(
+    extensions.st_setsrid(extensions.st_makepoint(v_lon, v_lat), 4326)::extensions.geography,
+    v_extra * sqrt(private.keyed_unit('zone-offset:' || v_seed)),
+    2 * pi() * private.keyed_unit('zone-bearing:' || v_seed));
+  new.mask_radius_m := new.radius_m + v_extra + c_snap_bound_m;
   if tg_op = 'UPDATE' then
     new.updated_at := now();
   end if;

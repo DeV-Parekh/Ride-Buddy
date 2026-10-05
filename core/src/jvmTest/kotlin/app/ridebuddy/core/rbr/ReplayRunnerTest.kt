@@ -10,6 +10,9 @@ import app.ridebuddy.core.model.RidingStyleProfile
 import app.ridebuddy.core.sensor.AccelSample
 import app.ridebuddy.core.sensor.GnssFix
 import app.ridebuddy.core.sensor.GyroSample
+import app.ridebuddy.core.sensor.SensorAccuracy
+import app.ridebuddy.core.sensor.SensorAccuracyEvent
+import app.ridebuddy.core.sensor.SensorKind
 import app.ridebuddy.core.sim.RideSimulator
 import app.ridebuddy.core.sim.Scenarios
 import app.ridebuddy.core.sim.SimOptions
@@ -25,7 +28,7 @@ import kotlin.test.assertTrue
 
 /**
  * A ride recorded the way the engine does it — samples go through [RbrWriter] (segment rollover every 2 minutes,
- * pause/resume events) and the *stored* samples are fed to the device's [RideProcessor] — replays from the files to
+ * pause/resume and sensor-accuracy events) and the *stored* samples and events are fed to the device's [RideProcessor] — replays from the files to
  * exactly the same RideResult (ARCHITECTURE §7, CONTRACTS §6.7).
  */
 class ReplayRunnerTest {
@@ -48,6 +51,10 @@ class ReplayRunnerTest {
             val resumeAt = pauseAt + 30_000_000_000L
             var paused = false
             var resumed = false
+            val unreliableAt = options.t0Ns + 100_000_000_000L
+            val reliableAt = unreliableAt + 30_000_000_000L
+            var unreliable = false
+            var reliable = false
             fun open(t0: Long) {
                 val f = FileOutputStream(File(dir, "%04d.rbr".format(segment)))
                 file = f
@@ -71,6 +78,14 @@ class ReplayRunnerTest {
                     if (t - segmentStart >= 120_000_000_000L) {
                         roll(t, last = false)
                         open(t)
+                    }
+                    if (!unreliable && t >= unreliableAt) {
+                        unreliable = true
+                        device.onAccuracy(writer!!.addAccuracy(SensorAccuracyEvent(unreliableAt + 123, SensorKind.GYRO, SensorAccuracy.UNRELIABLE)))
+                    }
+                    if (unreliable && !reliable && t >= reliableAt) {
+                        reliable = true
+                        device.onAccuracy(writer!!.addAccuracy(SensorAccuracyEvent(reliableAt + 456, SensorKind.GYRO, SensorAccuracy.HIGH)))
                     }
                     if (!paused && t >= pauseAt) {
                         paused = true
@@ -96,6 +111,9 @@ class ReplayRunnerTest {
             val replayed = ReplayRunner.replay(files.shuffled(java.util.Random(1)), config)
             assertEquals(json(onDevice), json(replayed))
             assertTrue(onDevice.summary.durations.userPausedS in 29.9..30.1)
+            val segments = files.map { RbrReader.read(it.readBytes()) }
+            val accuracyEvents = segments.flatMap { seg -> seg.events.filter { seg.eventType(it) == RbrFormat.EVENT_SENSOR_ACCURACY } }
+            assertEquals(2, accuracyEvents.size)
             // Replaying twice is deterministic too.
             assertEquals(json(replayed), json(ReplayRunner.replayDirectory(dir, config)))
         } finally {

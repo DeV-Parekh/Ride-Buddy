@@ -69,9 +69,6 @@ class RideProcessor(val config: RideConfig) {
         private set
     private var paused = false
     private var serviceRestarts = 0
-    private var magCount = 0L
-    private var attitudeCount = 0L
-    private val lastAccuracy = HashMap<SensorKind, SensorAccuracyEvent>()
 
     fun onAccel(s: AccelSample) = ingest(SensorKind.ACCEL, s)
     fun onGyro(s: GyroSample) = ingest(SensorKind.GYRO, s)
@@ -79,18 +76,30 @@ class RideProcessor(val config: RideConfig) {
     fun onBaro(s: BaroSample) = ingest(SensorKind.BARO, s)
     fun onObd(s: ObdSample) = ingest(SensorKind.OBD, s)
 
-    /** Magnetometer: recorded by the engine only; core does not use it (research §9). */
-    fun onMag(s: MagSample) {
-        if (s.tNs > 0) magCount++
-    }
+    /**
+     * Magnetometer: accepted for API completeness and recorded by the engine, but not used by core — heading is not
+     * needed and a magnetometer next to a motorcycle engine is unreliable (research §9).
+     */
+    @Suppress("UNUSED_PARAMETER")
+    fun onMag(s: MagSample) = Unit
 
-    /** Game rotation vector: diagnostic only (an OEM black box without centripetal compensation, research §9). */
-    fun onAttitude(s: AttitudeSample) {
-        if (s.tNs > 0) attitudeCount++
-    }
+    /**
+     * OS game rotation vector: accepted for API completeness and recorded by the engine, but not used — it is an OEM
+     * black box without centripetal compensation, so its roll is wrong in every corner (research §9).
+     */
+    @Suppress("UNUSED_PARAMETER")
+    fun onAttitude(s: AttitudeSample) = Unit
 
+    /**
+     * OS sensor-accuracy change. An accelerometer or gyroscope reported as UNRELIABLE caps every IMU-derived metric
+     * at LOW until it reports a better accuracy (flag [app.ridebuddy.core.analysis.TickFlags.IMU_UNRELIABLE]).
+     * Other sensors' accuracy does not affect core. Like pause/resume, the change is ordered with the samples by time.
+     */
     fun onAccuracy(e: SensorAccuracyEvent) {
-        lastAccuracy[e.sensor] = e
+        if (result != null) return
+        if (e.sensor != SensorKind.ACCEL && e.sensor != SensorKind.GYRO) return
+        controls.addLast(Control(e.tNs, ControlKind.ACCURACY, e))
+        drainAvailable()
     }
 
     /**
@@ -102,32 +111,43 @@ class RideProcessor(val config: RideConfig) {
     fun pause(tNs: Long) {
         if (result != null || paused) return
         paused = true
-        controls.addLast(Control(tNs, pause = true))
+        controls.addLast(Control(tNs, ControlKind.PAUSE))
         drainAvailable()
     }
 
     fun resume(tNs: Long) {
         if (result != null || !paused) return
         paused = false
-        controls.addLast(Control(tNs, pause = false))
+        controls.addLast(Control(tNs, ControlKind.RESUME))
         drainAvailable()
     }
 
-    private class Control(val tNs: Long, val pause: Boolean)
+    private enum class ControlKind { PAUSE, RESUME, ACCURACY }
 
-    private val controls = ArrayDeque<Control>()
+    private class Control(val tNs: Long, val kind: ControlKind, val accuracy: SensorAccuracyEvent? = null)
 
-    /** Release merged samples up to [upToNs], applying pause/resume controls at their place in time. */
+    /** Controls in arrival order; each is applied once every stream has passed its time (see [drainAvailable]). */
+    private val controls = ArrayList<Control>()
+
+    /**
+     * Release merged samples up to [upToNs], applying controls at their place in time. Controls are applied in time
+     * order (stable for equal times); a control older than samples already released is applied immediately.
+     */
     private fun drainAvailable(upToNs: Long = merger.watermarkNs(), filter: (Any) -> Boolean = { true }) {
         while (true) {
-            val c = controls.firstOrNull()
+            val i = controls.indices.minByOrNull { controls[it].tNs }
+            val c = i?.let { controls[it] }
             if (c == null || c.tNs > upToNs) {
                 merger.drain(upToNs) { k, s -> if (filter(s)) dispatch(k, s) }
                 return
             }
             merger.drain(c.tNs) { k, s -> if (filter(s)) dispatch(k, s) }
-            controls.removeFirst()
-            if (c.pause) pipeline.pause(c.tNs) else pipeline.resume(c.tNs)
+            controls.removeAt(i)
+            when (c.kind) {
+                ControlKind.PAUSE -> pipeline.pause(c.tNs)
+                ControlKind.RESUME -> pipeline.resume(c.tNs)
+                ControlKind.ACCURACY -> c.accuracy?.let { pipeline.onImuAccuracy(it.sensor, it.accuracy) }
+            }
         }
     }
 

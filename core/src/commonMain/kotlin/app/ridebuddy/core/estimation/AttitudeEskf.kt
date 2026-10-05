@@ -23,6 +23,7 @@ class AttitudeEskf(
     private val gyroNoiseDensity: Double = 2.5e-4, // σ_g, rad/s/√Hz (Android CDD HiFi limit 0.014 °/s/√Hz)
     private val biasRandomWalk: Double = 2e-5, // σ_bw, rad/s²/√Hz (estimate)
     private val scaleFactorSd: Double = 0.01, // gyro scale-factor error after OS calibration (research §11: 1–2 %)
+    private val adaptiveAccelNoise: Boolean = true,
 ) {
     var q: Quaternion = Quaternion.IDENTITY
         private set
@@ -34,6 +35,16 @@ class AttitudeEskf(
         private set
 
     private var consecutiveAccelRejections = 0
+
+    /**
+     * Adaptive scale of the accelerometer-update noise (covariance matching, Mehra 1970): the mean normalised
+     * innovation squared of a consistent filter equals the measurement dimension (3). When the phone's motion is
+     * less rigid than the model assumes (a swinging bag), the NIS runs high, R is scaled up, and the filter's tilt
+     * uncertainty — which feeds the yaw-rate and lean sd — stays honest. Bounded to [1, 10].
+     */
+    var accelNoiseScale = 1.0
+        private set
+    private var meanNis = Double.NaN
 
     /** Unit "down" vector expressed in the phone frame: d̂ = R(q)ᵀ e_z. */
     fun down(): Vec3 = q.inverseRotate(Vec3.Z)
@@ -132,8 +143,9 @@ class AttitudeEskf(
         val hTheta = Mat3.skew(d).toMatrix() * -G0
         val h = Matrix(3, 6)
         for (i in 0 until 3) for (j in 0 until 3) h[i, j] = hTheta[i, j]
-        var rm = r.toMatrix()
+        var rm = r.toMatrix() * accelNoiseScale
         val nis = nis(h, rm, innovation)
+        adaptNoiseScale(nis)
         if (nis > CHI2_3_999) {
             consecutiveAccelRejections++
             if (consecutiveAccelRejections < FORCE_ACCEPT_AFTER) return UpdateOutcome.REJECTED
@@ -232,6 +244,14 @@ class AttitudeEskf(
         bias += Vec3(dx[3, 0], dx[4, 0], dx[5, 0])
     }
 
+    private fun adaptNoiseScale(nisAtCurrentScale: Double) {
+        if (!adaptiveAccelNoise || !nisAtCurrentScale.isFinite()) return
+        // NIS of the unscaled model ≈ NIS × current scale (R dominates S for the accelerometer update).
+        val raw = nisAtCurrentScale * accelNoiseScale
+        meanNis = if (meanNis.isNaN()) raw else meanNis + NIS_SMOOTHING * (raw.coerceAtMost(NIS_CLIP) - meanNis)
+        accelNoiseScale = (meanNis / ACCEL_DOF).coerceIn(1.0, MAX_NOISE_SCALE)
+    }
+
     /** Yaw is unobservable without heading aiding; cap its variance at π² so P stays well conditioned. */
     private fun clampYawVariance() {
         val d = down()
@@ -251,6 +271,10 @@ class AttitudeEskf(
         const val CHI2_3_999 = 16.27
         const val CHI2_1_999 = 10.83
         const val FORCE_ACCEPT_AFTER = 20
+        private const val ACCEL_DOF = 3.0
+        private const val NIS_SMOOTHING = 0.01 // ≈ 10 s at 10 Hz
+        private const val NIS_CLIP = 50.0
+        private const val MAX_NOISE_SCALE = 10.0
         private const val MAX_YAW_VAR = PI * PI
         private const val COVARIANCE_BATCH_S = 0.05
     }

@@ -360,7 +360,7 @@ internal class RideAnalyzer(
     private fun cap(i: Int, imu: Boolean = true, gnss: Boolean = true): Confidence {
         var c = Confidence.HIGH
         if (imu && tr.has(i, TickFlags.PLACEMENT_UNSETTLED)) c = c.cap(Confidence.MEDIUM)
-        if (imu && tr.has(i, TickFlags.LOW_IMU_RATE)) c = c.cap(Confidence.LOW)
+        if (imu && (tr.has(i, TickFlags.LOW_IMU_RATE) || tr.has(i, TickFlags.IMU_UNRELIABLE))) c = c.cap(Confidence.LOW)
         if (gnss && tr.has(i, TickFlags.GNSS_GAP)) c = c.cap(Confidence.LOW)
         if (tr.has(i, TickFlags.MOCK)) c = Confidence.LOW
         return c

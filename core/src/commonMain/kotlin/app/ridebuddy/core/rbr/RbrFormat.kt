@@ -1,6 +1,13 @@
 package app.ridebuddy.core.rbr
 
+import app.ridebuddy.core.sensor.SensorAccuracy
+import app.ridebuddy.core.sensor.SensorAccuracyEvent
+import app.ridebuddy.core.sensor.SensorKind
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 
 /**
  * The raw ride file format `.rbr` v1.0 (CONTRACTS §6): magic, version, a JSON header that describes every stream
@@ -34,6 +41,23 @@ object RbrFormat {
     /** Writers flush a DATA record per stream at least every 5 s or at 4096 samples (CONTRACTS §6.3). */
     const val FLUSH_INTERVAL_NS = 5_000_000_000L
     const val FLUSH_MAX_SAMPLES = 4096
+
+    /**
+     * EVENTS line for an OS sensor-accuracy change: `{"t":…,"type":"sensor_accuracy","sensor":"GYRO","accuracy":"UNRELIABLE"}`
+     * (`sensor` and `accuracy` are the [SensorKind] and [SensorAccuracy] names).
+     */
+    const val EVENT_SENSOR_ACCURACY = "sensor_accuracy"
+
+    /** The extra fields of a `sensor_accuracy` event line for [e]. */
+    fun accuracyFields(e: SensorAccuracyEvent): Map<String, JsonElement> =
+        mapOf("sensor" to JsonPrimitive(e.sensor.name), "accuracy" to JsonPrimitive(e.accuracy.name))
+
+    /** Decodes a `sensor_accuracy` event line at boot time [tNs]; null when its fields are missing or unknown. */
+    fun accuracyEvent(tNs: Long, e: JsonObject): SensorAccuracyEvent? {
+        val sensor = (e["sensor"] as? JsonPrimitive)?.contentOrNull?.let { n -> SensorKind.entries.firstOrNull { it.name == n } }
+        val accuracy = (e["accuracy"] as? JsonPrimitive)?.contentOrNull?.let { n -> SensorAccuracy.entries.firstOrNull { it.name == n } }
+        return if (sensor != null && accuracy != null) SensorAccuracyEvent(tNs, sensor, accuracy) else null
+    }
 
     private fun col(name: String, scale: Double, unit: String, nullable: Boolean = false) = RbrColumn(name, scale, unit, nullable)
     private val time = col("t", 1.0, "us")

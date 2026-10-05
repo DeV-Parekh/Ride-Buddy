@@ -181,19 +181,19 @@ class PlacementDetector(declared: Placement?) {
  * averaged over ≈ 1 s so that a backpack swinging like a pendulum (0.6–1.2 Hz, ±15°) or a head check (out and back
  * in ≈ 0.6 s) does not count:
  *
- *  - rotation: the rotation of the phone about the bike's lateral axis — the horizontal gyro rate without its
- *    component about the forward axis (which carries the bike's roll and a bag's sideways swing) — accumulated as a
- *    rotation vector; the mean over the newest second differs from the mean over the second 2–3 s earlier by more
- *    than 40° for 0.5 s. Taking the phone out of a pocket or putting it on a mount pitches it by tens of degrees for
- *    good. Rotation about the vertical is indistinguishable from the bike yawing with the phone's gyro alone; a pure
- *    twist in the pocket is absorbed by the forward-axis regression's forgetting instead;
+ *  - rotation: the tilt-changing rotation of the phone relative to the bike — the horizontal gyro rate minus the
+ *    bike's kinematic roll rate about the forward axis — accumulated as a rotation vector; the mean over the newest
+ *    second differs from the mean over the second 4–5 s earlier by more than 40° for 0.5 s, with the bike upright in
+ *    both seconds (so roll-in and roll-out cancel). Moving the phone between pockets or onto a mount tilts it by tens
+ *    of degrees for good. Rotation about the vertical is indistinguishable from the bike yawing with the phone's gyro
+ *    alone; a pure twist in the pocket is absorbed by the forward-axis regression's forgetting instead;
  *  - orientation: the down vector in the phone frame, smoothed over ≈ 1.5 s in "reference" states where the bike is
  *    upright (straight and steady, or stopped), differs by more than 25° between two reference states. Leaning in
  *    corners rotates d̂ too, so corners are never compared directly. This catches changes the gyro missed (e.g.
  *    during an IMU gap).
  */
 class PlacementChangeDetector {
-    private class Entry(val ageBaseS: Double, val cumulative: Vec3)
+    private class Entry(val ageBaseS: Double, val cumulative: Vec3, val upright: Boolean)
 
     private val window = ArrayDeque<Entry>()
     private var clockS = 0.0
@@ -213,19 +213,34 @@ class PlacementChangeDetector {
     var orientationChanges = 0
         private set
 
+    /** Last evaluated rotation between the averaged ends of the window (rad); NaN when not evaluated (diagnostics). */
+    var lastRotationRad = Double.NaN
+        private set
+
     /**
-     * Feed the rotation of the phone about the bike's lateral axis over one tick: [residualRadps] = ω_h − x̂(ω_h·x̂)
-     * (phone frame). Returns true when a placement change is detected.
+     * Feed the tilt-changing rotation of the phone relative to the bike over one tick: [residualRadps] = ω_h − x̂·φ̇
+     * (horizontal angular rate minus the bike's roll rate, phone frame); [upright] = the bike is not leaned.
+     * Returns true when a placement change is detected.
      */
-    fun onRotation(dtS: Double, residualRadps: Vec3): Boolean {
+    fun onRotation(dtS: Double, residualRadps: Vec3, upright: Boolean): Boolean {
         clockS += dtS
         cumulative += residualRadps * dtS
-        window.addLast(Entry(clockS, cumulative))
+        window.addLast(Entry(clockS, cumulative, upright))
         while (window.isNotEmpty() && clockS - window.first().ageBaseS > ROTATION_WINDOW_S) window.removeFirst()
         if (window.isEmpty() || clockS - window.first().ageBaseS < ROTATION_WINDOW_S - 0.1) return false
-        val old = mean { clockS - it.ageBaseS >= ROTATION_WINDOW_S - AVERAGE_S }
-        val new = mean { clockS - it.ageBaseS <= AVERAGE_S }
-        aboveS = if (old != null && new != null && (new - old).norm() > ROTATION_THRESHOLD_RAD) aboveS + dtS else 0.0
+        val oldSecond: (Entry) -> Boolean = { clockS - it.ageBaseS >= ROTATION_WINDOW_S - AVERAGE_S }
+        val newSecond: (Entry) -> Boolean = { clockS - it.ageBaseS <= AVERAGE_S }
+        // Compare only upright ends: the bike's roll-in and roll-out cancel between them, so an imperfect removal of
+        // the bike's roll cannot accumulate into a false change.
+        if (window.any { (oldSecond(it) || newSecond(it)) && !it.upright }) {
+            aboveS = 0.0
+            lastRotationRad = Double.NaN
+            return false
+        }
+        val old = mean(oldSecond)
+        val new = mean(newSecond)
+        lastRotationRad = if (old != null && new != null) (new - old).norm() else Double.NaN
+        aboveS = if (lastRotationRad > ROTATION_THRESHOLD_RAD) aboveS + dtS else 0.0
         if (aboveS < ROTATION_HOLD_S) return false
         resetRotation()
         reference = null
@@ -236,7 +251,7 @@ class PlacementChangeDetector {
         return true
     }
 
-    private inline fun mean(select: (Entry) -> Boolean): Vec3? {
+    private fun mean(select: (Entry) -> Boolean): Vec3? {
         var sum = Vec3.ZERO
         var n = 0
         for (e in window) if (select(e)) {
@@ -293,7 +308,7 @@ class PlacementChangeDetector {
 
     companion object {
         val THRESHOLD_RAD = 25.0 * kotlin.math.PI / 180
-        const val ROTATION_WINDOW_S = 3.0
+        const val ROTATION_WINDOW_S = 5.0 // brackets a move of up to ≈ 3 s with an averaged second on each side
         const val AVERAGE_S = 1.0
         val ROTATION_THRESHOLD_RAD = 40.0 * kotlin.math.PI / 180
         const val ROTATION_HOLD_S = 0.5

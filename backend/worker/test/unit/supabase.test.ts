@@ -74,4 +74,12 @@ describe("SupabaseClient", () => {
     expect(eq("invite_code", "A&B=C")).toBe("invite_code=eq.A%26B%3DC");
     expect(inList("id", ["a", "b"])).toBe("id=in.(a,b)");
   });
+  it("marks only transient upstream failures as retryable", () => {
+    expect(new UpstreamError(503, "x").retryable).toBe(true);
+    expect(new UpstreamError(429, "x").retryable).toBe(true);
+    expect(new UpstreamError(408, "x").retryable).toBe(true);
+    expect(new UpstreamError(400, "x", "22P02").retryable).toBe(false);
+    expect(new UpstreamError(404, "x", "PGRST202").retryable).toBe(false);
+    expect(new UpstreamError(409, "x", "23505").retryable).toBe(false);
+  });
 });

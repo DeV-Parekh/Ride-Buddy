@@ -56,7 +56,7 @@ class SimSurvey {
                     val l = lm.leanRad.value ?: continue
                     if (ts > tr.tS.last()) continue
                     val i = tr.indexAt(ts)
-                    if (kotlin.math.abs(l - tr.leanEff[i]) > 0.25) println("    LEANERR t=%.2f live=%.3f truth=%.3f v=%.1f yaw=%s yawT=%.3f conf=%s".format(ts, l, tr.leanEff[i], tr.speed[i], lm.yawRateRadps, tr.yawRate[i], lm.leanRad.confidence))
+                    if (kotlin.math.abs(l - tr.leanEff[i]) > 0.25 && ts > 60) println("    LEANERR t=%.2f live=%.3f truth=%.3f v=%.1f yaw=%s yawT=%.3f conf=%s".format(ts, l, tr.leanEff[i], tr.speed[i], lm.yawRateRadps, tr.yawRate[i], lm.leanRad.confidence))
                 }
             }
             if (System.getenv("RB_SPEEDERR") != null) {

@@ -5,8 +5,12 @@
 create table public.feature_flags (
   key         text primary key check (key ~ '^[a-z_]{1,40}$'),
   enabled     boolean not null,
-  -- Optional staged rollout, e.g. {"minAppVersion": "0.3.0", "userIds": ["..."]}; interpreted by the app.
-  rollout     jsonb not null default '{}'::jsonb check (jsonb_typeof(rollout) = 'object' and pg_column_size(rollout) <= 4096),
+  -- Optional staged rollout, interpreted by the app, e.g. {"minAppVersion": "0.3.0", "percent": 10}
+  -- (the app enables the flag when hash(userId + key) mod 100 < percent). The table is readable
+  -- without sign-in, so it must never list user ids or e-mail addresses (CHECK below).
+  rollout     jsonb not null default '{}'::jsonb
+              check (jsonb_typeof(rollout) = 'object' and pg_column_size(rollout) <= 4096
+                     and rollout::text !~* '(userids|emails|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|@)'),
   description text check (description is null or char_length(description) <= 200),
   updated_at  timestamptz not null default now()
 );

@@ -60,6 +60,7 @@ object TickFlags {
     const val MODE_RESET = 2048 // speed filter mode switched at this tick (RTS chain break)
     const val PAUSED_BEFORE = 4096 // a user pause or long gap precedes this tick (RTS chain break)
     const val SPEED_VALID = 8192 // the speed filter was initialised at this tick
+    const val IMU_UNRELIABLE = 16384 // the OS reports the accelerometer or gyroscope accuracy as UNRELIABLE
 }
 
 /**

@@ -4,7 +4,7 @@
 --   change: ~3-5 rows per ride), never the 1 Hz stream, which stays in .rbr stream 8 (db.md §1.4).
 -- * obd_compat_reports records which signals an adapter could read on which bike. It is the
 --   community knowledge base for the `obd_bike_health` flag; it is exposed only as an aggregate
---   with no user ids (obd_compat_summary).
+--   with no user ids (obd_compat_summary), and only for bikes reported by at least 3 riders.
 
 -- =============================================================================================
 -- crash_events (ARCHITECTURE §2.3): what happened after each crash candidate.
@@ -30,6 +30,9 @@ create index crash_events_ride_idx on public.crash_events (ride_id, user_id) whe
 create trigger crash_events_touch_updated_at
   before update on public.crash_events
   for each row execute function private.touch_updated_at();
+create trigger crash_events_quota
+  before insert on public.crash_events
+  for each row execute function private.enforce_row_quota('crashEventsPerDay', 'day');
 
 alter table public.crash_events enable row level security;
 revoke all on public.crash_events from anon, authenticated, service_role;
@@ -74,6 +77,10 @@ create index obd_snapshots_user_bike_idx on public.obd_snapshots (user_id, bike_
 create index obd_snapshots_bike_idx on public.obd_snapshots (bike_id, user_id) where bike_id is not null;
 create index obd_snapshots_ride_idx on public.obd_snapshots (ride_id, user_id) where ride_id is not null;
 
+create trigger obd_snapshots_quota
+  before insert on public.obd_snapshots
+  for each row execute function private.enforce_row_quota('obdSnapshotsPerDay', 'day');
+
 alter table public.obd_snapshots enable row level security;
 revoke all on public.obd_snapshots from anon, authenticated, service_role;
 grant select, delete on public.obd_snapshots to authenticated;
@@ -117,6 +124,9 @@ create index dtc_events_bike_idx on public.dtc_events (bike_id, user_id) where b
 create trigger dtc_events_touch_updated_at
   before update on public.dtc_events
   for each row execute function private.touch_updated_at();
+create trigger dtc_events_quota
+  before insert on public.dtc_events
+  for each row execute function private.enforce_row_quota('dtcEventsPerDay', 'day');
 
 alter table public.dtc_events enable row level security;
 revoke all on public.dtc_events from anon, authenticated, service_role;
@@ -144,10 +154,12 @@ create policy dtc_events_no_anonymous on public.dtc_events as restrictive for al
 create table public.obd_compat_reports (
   id             uuid primary key default gen_random_uuid(),
   user_id        uuid default auth.uid() references auth.users (id) on delete set null,
-  make           text not null check (char_length(btrim(make)) between 1 and 40),
-  model          text not null check (char_length(btrim(model)) between 1 and 60),
+  -- Make/model/variant end up in a public aggregate, so they are restricted to the characters
+  -- bike names use (letters, digits, space and . ' + & / ( ) -): no URLs, e-mail addresses or markup.
+  make           text not null check (char_length(btrim(make)) between 1 and 40 and make ~ '^[[:alnum:] .''+&/()-]+$'),
+  model          text not null check (char_length(btrim(model)) between 1 and 60 and model ~ '^[[:alnum:] .''+&/()-]+$'),
   year           smallint check (year between 1950 and 2100),
-  variant        text check (variant is null or char_length(btrim(variant)) between 1 and 60),
+  variant        text check (variant is null or (char_length(btrim(variant)) between 1 and 60 and variant ~ '^[[:alnum:] .''+&/()-]+$')),
   -- Diagnostic connector on the bike, upper-case token, e.g. OBD2_16PIN, RE_6PIN, OTHER.
   connector      text not null check (connector ~ '^[A-Z0-9_]{2,40}$'),
   -- ELM327 protocol actually negotiated (ATDPN mapping).
@@ -207,6 +219,9 @@ create trigger obd_compat_reports_limit
 
 -- Aggregate over everyone's reports, without user ids. A definer function in `private` does the
 -- cross-user read; the public view is security_invoker (splinter 0010 forbids definer views).
+-- k-anonymity: a bike/protocol/connector group is published only once at least 3 distinct riders
+-- reported it (a rare bike reported by one rider, plus a date, could identify them), and the last
+-- report date is coarsened to its month.
 create function private.obd_compat_aggregate()
 returns table (
   make text, model text, year smallint, elm_protocol text, connector text,
@@ -228,9 +243,10 @@ as $$
            count(*)::integer as report_count,
            count(distinct b.user_id)::integer as reporter_count,
            count(*) filter (where b.dtc_read_ok)::integer as dtc_read_ok_count,
-           max(b.created_at)::date as last_reported_on
+           date_trunc('month', max(b.created_at))::date as last_reported_on
       from base b
      group by b.make_key, b.model_key, b.year, b.elm_protocol, b.connector
+    having count(distinct b.user_id) >= 3
   ),
   pids as (
     select x.make_key, x.model_key, x.year, x.elm_protocol, x.connector,

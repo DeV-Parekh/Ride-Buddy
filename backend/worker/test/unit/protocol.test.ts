@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { ackFrame, decodeClientFrame, errorFrame, isControlType } from "../../src/group/protocol";
+import { ackFrame, decodeClientFrame, errorFrame, fitWelcome, isControlType, type WelcomeInput } from "../../src/group/protocol";
+import { DEFAULT_CONFIG } from "../../src/group/limits";
+import type { MemberState } from "../../src/group/types";
 
 const ID = "0192f3e7-7c1a-7b4e-9a2d-3f5e6a7b8c9d";
 const valid: Record<string, Record<string, unknown>> = {
@@ -105,5 +107,39 @@ describe("server frames", () => {
       type: "ack", ackCseq: 6, ok: false, error: { code: "NOT_LEADER", message: "m" },
     });
     expect(JSON.parse(errorFrame("BAD_MESSAGE", "x", true))).toEqual({ type: "error", code: "BAD_MESSAGE", message: "x", fatal: true });
+  });
+});
+
+describe("fitWelcome (64 KiB server frames)", () => {
+  const card = { rideId: null, bands: { brakingSmoothness: "GOOD" as const, overallSmoothness: "FAIR" as const }, brakingTiming: null, leanP95Rad: 0.4 };
+  function input(members: number, left: number, alerts: number): WelcomeInput {
+    const memberStates: MemberState[] = Array.from({ length: members + left }, (_, i) => ({
+      userId: `${ID.slice(0, -4)}${String(i).padStart(4, "0")}`, displayName: "R".repeat(40), role: "MEMBER", joinOrder: i + 1,
+      status: i < members ? "ONLINE" : "LEFT", lastSeenMs: 1, pos: null, drifted: false, distanceToGroupM: null, styleCard: card,
+    }));
+    return {
+      ackCseq: 1, serverTimeMs: 1, latestSseq: 1,
+      groupRide: { id: ID, name: "x", status: "ACTIVE", leaderUserId: ID, config: DEFAULT_CONFIG },
+      you: { userId: ID, role: "MEMBER" }, members: memberStates,
+      activeAlerts: Array.from({ length: alerts }, () => ({ alertId: ID, kind: "SOS" as const, subjectUserId: ID, raisedBy: ID, raisedAtMs: 1, lat: 1, lon: 1, details: { kind: "MANUAL" }, ackedBy: Array(30).fill(ID), active: true })),
+      regroupPoints: [],
+    };
+  }
+
+  it("sends the full snapshot when it fits", () => {
+    expect(fitWelcome(input(3, 0, 1)).trimmed).toBeNull();
+  });
+
+  it("drops style cards, then members who left, but never an alert", () => {
+    const small = 10_000; // measured: 30 members 12.6 kB with cards, 9.2 kB without
+    const cardsOnly = fitWelcome(input(30, 0, 1), small);
+    expect(cardsOnly.trimmed).toBe("styleCards");
+    expect(JSON.parse(cardsOnly.frame).members.every((m: MemberState) => m.styleCard === null)).toBe(true);
+    const leftToo = fitWelcome(input(20, 60, 2), small);
+    expect(leftToo.trimmed).toBe("styleCards,leftMembers");
+    const frame = JSON.parse(leftToo.frame);
+    expect(frame.members).toHaveLength(20);
+    expect(frame.activeAlerts).toHaveLength(2);
+    expect(fitWelcome(input(30, 0, 100), small).trimmed).toBe("styleCards,leftMembers,oversize");
   });
 });

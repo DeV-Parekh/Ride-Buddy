@@ -9,6 +9,7 @@ import app.ridebuddy.core.sensor.GyroSample
 import app.ridebuddy.core.sensor.MagSample
 import app.ridebuddy.core.sensor.ObdSample
 import app.ridebuddy.core.sensor.ObdSignal
+import app.ridebuddy.core.sensor.SensorAccuracyEvent
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -100,6 +101,16 @@ class RbrWriter(val header: RbrHeader, private val sink: (ByteArray) -> Unit) {
      * Append an event line `{"t": µs since t0BootNs, "type": …, …fields}` (CONTRACTS §6.3, e.g. `user_pause`,
      * `placement_changed`, `crash_candidate`).
      */
+    /**
+     * Records an OS sensor-accuracy change as a `sensor_accuracy` event and returns it with its time quantised to the
+     * stored microsecond, which is what the engine passes to [app.ridebuddy.core.RideProcessor.onAccuracy] so a replay
+     * applies it at the same place.
+     */
+    fun addAccuracy(e: SensorAccuracyEvent): SensorAccuracyEvent {
+        addEvent(e.tNs, RbrFormat.EVENT_SENSOR_ACCURACY, RbrFormat.accuracyFields(e))
+        return e.copy(tNs = header.t0BootNs + micros(e.tNs) * 1000)
+    }
+
     fun addEvent(tNs: Long, type: String, fields: Map<String, JsonElement> = emptyMap()) {
         check(!closed) { "segment closed" }
         val obj = JsonObject(linkedMapOf<String, JsonElement>("t" to JsonPrimitive(micros(tNs)), "type" to JsonPrimitive(type)) + fields)

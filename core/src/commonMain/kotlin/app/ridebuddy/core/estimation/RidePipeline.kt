@@ -23,6 +23,8 @@ import app.ridebuddy.core.sensor.GnssFix
 import app.ridebuddy.core.sensor.GyroSample
 import app.ridebuddy.core.sensor.ObdSample
 import app.ridebuddy.core.sensor.ObdSignal
+import app.ridebuddy.core.sensor.SensorAccuracy
+import app.ridebuddy.core.sensor.SensorKind
 import kotlin.math.abs
 import kotlin.math.atan
 import kotlin.math.atan2
@@ -134,6 +136,8 @@ internal class RidePipeline(private val config: RideConfig) {
     private var bodyYawRunS = 0.0
     private val yawNoise = YawNoiseEstimator()
     private val yawSlow = OnePole(1.0)
+    private var correctionLean = Double.NaN
+    private val yawCorrection = OnePole(CORRECTION_LEAN_TAU_S)
     private var straightS = 0.0
     private var prevLean = Double.NaN
     private var leanRate = 0.0
@@ -263,6 +267,19 @@ internal class RidePipeline(private val config: RideConfig) {
         advanceTicks(tNs)
     }
 
+    private var accelUnreliable = false
+    private var gyroUnreliable = false
+
+    /** OS accuracy of the accelerometer or gyroscope; UNRELIABLE flags ticks [TickFlags.IMU_UNRELIABLE]. */
+    fun onImuAccuracy(sensor: SensorKind, accuracy: SensorAccuracy) {
+        val unreliable = accuracy == SensorAccuracy.UNRELIABLE
+        when (sensor) {
+            SensorKind.ACCEL -> accelUnreliable = unreliable
+            SensorKind.GYRO -> gyroUnreliable = unreliable
+            else -> Unit
+        }
+    }
+
     fun pause(tNs: Long) {
         if (paused || startNs == null) return
         advanceTicks(tNs)
@@ -348,6 +365,7 @@ internal class RidePipeline(private val config: RideConfig) {
             flags = flags or TickFlags.LOW_IMU_RATE
             lowRateTicks++
         }
+        if (accelUnreliable || gyroUnreliable) flags = flags or TickFlags.IMU_UNRELIABLE
 
         // 2. Attitude initialisation (quasi-static window preferred).
         if (!eskf.initialised) initWindow.tryInitialise(endNs, eskf)
@@ -372,7 +390,7 @@ internal class RidePipeline(private val config: RideConfig) {
 
         // 4. Speed filter mode and prediction.
         val xHat = if (axis.isValid && down != null) axis.estimate!!.rejectFrom(down).normalized() else null
-        val yawRaw = bikeYawRate(yawVertical, omega, down, xHat, prevLean)
+        val yawRaw = bikeYawRate(yawVertical, omega, down, xHat, correctionLean)
         // A tick without accelerometer samples (delivery gap) holds the last forward acceleration for up to
         // MAX_ACCEL_HOLD_S with inflated noise, instead of dropping the speed filter to GNSS-only (which would
         // reset its bias state).
@@ -494,6 +512,13 @@ internal class RidePipeline(private val config: RideConfig) {
         // A straight road for statistics: the yaw rate averaged over ~1 s is small (body sway averages out) and has
         // been for STRAIGHT_HOLD_S, so only the first ≈ 0.3 s of a turn-in can slip in.
         if (!yawRate.isNaN()) yawSlow.update(yawRate, dt)
+        // Lean used by the next tick's pitch-sway correction (see bikeYawRate): from the yaw rate smoothed over
+        // ≈ 0.3 s, so body sway (≥ 0.6 Hz) cannot feed back into the yaw rate through its own lean estimate while
+        // roll-in is still followed.
+        if (!yawRate.isNaN()) yawCorrection.update(yawRate, dt)
+        correctionLean = if (yawRate.isNaN() || v.isNaN() || v < LeanModel.MIN_SPEED_MPS) Double.NaN else {
+            atan(v * yawCorrection.value / G0).coerceIn(-MAX_CORRECTION_LEAN_RAD, MAX_CORRECTION_LEAN_RAD)
+        }
         val straightNow = !yawRate.isNaN() && abs(yawSlow.value) < STRAIGHT_YAW_SLOW
         straightS = if (straightNow) straightS + dt else 0.0
         val straightRoad = straightS >= STRAIGHT_HOLD_S
@@ -573,12 +598,12 @@ internal class RidePipeline(private val config: RideConfig) {
         }
         val upright = down != null && (steadyStraight || still)
         var placementChanged = down != null && changeDetector.onTick(dt, down, upright)
-        // Rotation that tilts the phone relative to the bike about the lateral axis: the horizontal angular rate
-        // without its component about the forward axis (bike roll, a bag's sideways swing). Rotation about the
-        // vertical cannot be told apart from the bike yawing with the phone's gyro alone; a pure twist in the pocket
-        // is absorbed by the forward-axis regression's forgetting instead.
-        if (!placementChanged && omegaH != null && xHat != null) {
-            placementChanged = changeDetector.onRotation(dt, omegaH - xHat * (omegaH dot xHat))
+        // Tilt-changing rotation relative to the bike (see PlacementChangeDetector). The roll term needs the forward
+        // axis; without it (e.g. the regression has just noticed the move) the upright gating alone cancels the roll.
+        if (!placementChanged && omegaH != null) {
+            val bikeUpright = leanKin.isNaN() || abs(leanKin) < UPRIGHT_LEAN_RAD
+            val residual = if (xHat != null) omegaH - xHat * leanRate else omegaH
+            placementChanged = changeDetector.onRotation(dt, residual, bikeUpright)
         }
         if (placementChanged) onPlacementStepChange(endNs)
         if (placementDetector.placement != lastPlacement) {
@@ -650,8 +675,9 @@ internal class RidePipeline(private val config: RideConfig) {
      * enter. Its purpose is the rider's body: a pitch sway of a thigh or torso about the bike's lateral axis
      * y_b = cos φ·ŷ_h + sin φ·d̂ would leak sin φ·ω_s into the plain vertical projection ω·d̂ when leaned, and is
      * cancelled exactly here when φ is the chassis lean (equivalently, ψ̇ = ω·z_b / cos φ with z_b the bike's own
-     * vertical axis). φ is the previous tick's effective lean raised by a nominal tyre-width factor (k = 0.15).
-     * Without a valid forward axis the plain vertical projection is used.
+     * vertical axis). φ is the effective lean from the yaw rate smoothed over ≈ 0.3 s (so the rider's sway cannot feed
+     * back through a noisy lean) raised by a nominal tyre-width factor (k = 0.15). Without a valid forward axis the plain
+     * vertical projection is used.
      */
     private fun bikeYawRate(yawVertical: Double, omega: Vec3?, down: Vec3?, xHat: Vec3?, leanEff: Double): Double {
         if (yawVertical.isNaN() || omega == null || down == null || xHat == null || leanEff.isNaN()) return yawVertical
@@ -882,7 +908,7 @@ internal class RidePipeline(private val config: RideConfig) {
                     val f = aSum / aN.toDouble()
                     val h = f.rejectFrom(d)
                     val xHat = out.axis?.rejectFrom(d)?.takeIf { it.norm() > 1e-6 }?.normalized()
-                    val yawRaw = bikeYawRate(w dot d, w, d, xHat, out.leanKin)
+                    val yawRaw = bikeYawRate(w dot d, w, d, xHat, correctionLean)
                     val aImu = if (xHat != null) h dot xHat else 0.0
                     sp.predict(dt, aImu, params.speedAccelPsd)
                     val v = max(0.0, sp.v)
@@ -971,7 +997,7 @@ internal class RidePipeline(private val config: RideConfig) {
         var c = Confidence.HIGH
         val f = signals.flags
         if (f and TickFlags.PLACEMENT_UNSETTLED != 0) c = c.cap(Confidence.MEDIUM)
-        if (f and TickFlags.LOW_IMU_RATE != 0) c = c.cap(Confidence.LOW)
+        if (f and (TickFlags.LOW_IMU_RATE or TickFlags.IMU_UNRELIABLE) != 0) c = c.cap(Confidence.LOW)
         if (mockSeen) c = Confidence.LOW
         return c
     }
@@ -996,6 +1022,7 @@ internal class RidePipeline(private val config: RideConfig) {
         const val BODY_YAW_HOLD_NS = 500_000_000L
         const val STRAIGHT_YAW_SLOW = 0.05 // rad/s, 1 s-averaged yaw rate on a straight road
         const val STRAIGHT_HOLD_S = 2.0
+        const val UPRIGHT_LEAN_RAD = 0.1 // ≈ 6°
         const val YAW_NOISE_MAX_SLOW = 0.1 // rad/s
         const val MAX_BODY_YAW_HOLD_S = 1.5 // a head check (≈ 0.6 s) plus the 0.5 s hold
         const val COURSE_MIN_SPEED = 5.0
@@ -1008,6 +1035,8 @@ internal class RidePipeline(private val config: RideConfig) {
         const val MOUNT_MODEL_SD = 0.01 // rad: mount flex and road crown (estimate)
         const val NOMINAL_TYRE_K = 0.15
         const val MAX_AXIS_YAW_LEAN = 1.1 // rad (63°)
+        const val MAX_CORRECTION_LEAN_RAD = 0.96 // 55°
+        const val CORRECTION_LEAN_TAU_S = 0.3
     }
 }
 

@@ -14,6 +14,9 @@ import app.ridebuddy.core.sensor.AccelSample
 import app.ridebuddy.core.sensor.BaroSample
 import app.ridebuddy.core.sensor.GnssFix
 import app.ridebuddy.core.sensor.GyroSample
+import app.ridebuddy.core.sensor.SensorAccuracy
+import app.ridebuddy.core.sensor.SensorAccuracyEvent
+import app.ridebuddy.core.sensor.SensorKind
 import app.ridebuddy.core.sim.RideSimulator
 import app.ridebuddy.core.sim.Scenarios
 import app.ridebuddy.core.sim.SimEval
@@ -158,6 +161,57 @@ class StreamRobustnessTest {
         assertTrue(abs(d.userPausedS - 60.0) < 0.1, "userPausedS ${d.userPausedS}")
         assertTrue(abs(d.elapsedS - ((end - startNs) / 1e9 - 60.0)) < 1.0, "elapsed ${d.elapsedS} excludes the pause")
         assertTrue(abs(d.elapsedS - d.movingTimeS - d.stoppedTimeS) < 1e-6)
+    }
+
+    @Test
+    fun anUnreliableGyroCapsImuMetricsAtLowWhileItLasts() {
+        // The OS reports the gyroscope UNRELIABLE from 150 s to 210 s of the ride (wall time from the first sample).
+        val (samples, end) = delivered
+        val startNs = tNs(samples.first())
+        val fromNs = startNs + 150_000_000_000L
+        val toNs = startNs + 210_000_000_000L
+        val p = RideProcessor(RideConfig("r", options.bootToUtcNs))
+        var marked = false
+        var cleared = false
+        val live = ArrayList<app.ridebuddy.core.model.LiveMetrics>()
+        var nextPoll = startNs
+        for (s in samples) {
+            val t = tNs(s)
+            if (!marked && t >= fromNs) {
+                p.onAccuracy(SensorAccuracyEvent(fromNs, SensorKind.GYRO, SensorAccuracy.UNRELIABLE))
+                marked = true
+            }
+            if (!cleared && t >= toNs) {
+                p.onAccuracy(SensorAccuracyEvent(toNs, SensorKind.GYRO, SensorAccuracy.MEDIUM))
+                cleared = true
+            }
+            // A magnetometer accuracy change does not affect core.
+            if (t == fromNs + 5_000_000_000L) p.onAccuracy(SensorAccuracyEvent(t, SensorKind.MAG, SensorAccuracy.UNRELIABLE))
+            when (s) {
+                is AccelSample -> p.onAccel(s)
+                is GyroSample -> p.onGyro(s)
+                is GnssFix -> p.onGnss(s)
+                is BaroSample -> p.onBaro(s)
+            }
+            if (t >= nextPoll) {
+                live.add(p.liveMetrics())
+                nextPoll += 500_000_000L
+            }
+        }
+        val r = p.finish(end)
+        // Live: LOW throughout the stretch (allowing for the 2 s GNSS-latency watermark), not LOW everywhere else.
+        val during = live.filter { it.tNs in fromNs + 2_000_000_000L..toNs && it.leanRad.value != null }
+        val outside = live.filter { (it.tNs < fromNs || it.tNs > toNs + 3_000_000_000L) && it.leanRad.value != null }
+        assertTrue(during.size > 50 && during.all { it.leanRad.confidence == Confidence.LOW }, "live lean LOW while the gyro is unreliable")
+        assertTrue(outside.count { it.leanRad.confidence != Confidence.LOW } > outside.size / 2, "confidence is not capped outside the stretch")
+        // Post-ride: corners inside the stretch are LOW; the IMU-independent distance is unaffected.
+        // Corner offsets count from the ride start (the first sample); a 2 s margin covers that small difference.
+        val inside = r.corners.filter { it.entry.offsetS >= 152.0 && it.exit.offsetS <= 208.0 }
+        val elsewhere = r.corners.filter { it.exit.offsetS < 148.0 || it.entry.offsetS > 212.0 }
+        assertTrue(inside.isNotEmpty() && inside.all { it.confidence == Confidence.LOW }, "corners in the stretch are LOW")
+        assertTrue(elsewhere.any { it.confidence != Confidence.LOW })
+        val reference = process(samples, end)
+        assertEquals(reference.summary.distanceM, r.summary.distanceM)
     }
 
     @Test

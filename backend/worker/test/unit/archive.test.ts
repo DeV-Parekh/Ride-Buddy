@@ -87,6 +87,23 @@ describe("archiveRide", () => {
   });
 });
 
+describe("archiveRide privacy and config (amendment A9)", () => {
+  it("writes the final name and drift threshold, drops live-erased (nil UUID) events and strips positions", async () => {
+    const { client, calls } = recordingClient(["u1", "u2"]);
+    const pos = { tsMs: 1, lat: 12.98, lon: 77.6, hAccM: 5, speedMps: 10, courseRad: null, moving: true, batteryPct: 80 };
+    const events: StoredEvent[] = [
+      { sseq: 1, tsMs: 0, event: { kind: "member_joined", userId: NIL_UUID, displayName: "Former rider", role: "MEMBER", joinOrder: 2 } },
+      { sseq: 2, tsMs: 1, event: { kind: "member_offline", userId: "u2", lastSeenMs: 1, lastPos: pos } },
+      { sseq: 3, tsMs: 2, event: { kind: "signal", signalId: "s", userId: "u2", code: "OK", lat: 12.98, lon: 77.6 } },
+    ];
+    await archiveRide(client, { ...ride, name: "Renamed", config: { ...DEFAULT_CONFIG, driftThresholdM: 3500 } }, [member("u1", 1), member("u2", 2)], events);
+    expect(calls[0]!.body).toMatchObject({ status: "ENDED", name: "Renamed", drift_threshold_m: 3500 });
+    const rows = calls.filter((c) => c.url.includes("group_ride_events")).flatMap((c) => c.body as Array<{ sseq: number; payload: unknown }>);
+    expect(rows.map((r) => r.sseq)).toEqual([2, 3]);
+    expect(JSON.stringify(rows)).not.toContain("12.98");
+  });
+});
+
 describe("scrubIds", () => {
   it("returns the same object when nothing matches", () => {
     const event = { kind: "member_online" as const, userId: "u1" };

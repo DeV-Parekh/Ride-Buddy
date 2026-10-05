@@ -2,9 +2,10 @@
 --
 -- * group_rides / group_ride_members / group_ride_events are written ONLY by the Worker
 --   (service_role, CONTRACTS §9). Members read them under RLS.
--- * crews are managed by riders through RLS + RPCs (migration 0700). A group ride can be linked to
---   a crew by its leader; crew members can then see that ride's metadata and roster, but never its
---   events (locations), routes or style cards, which stay with the riders who took part.
+-- * crews are managed by riders through RLS + RPCs (migration 0700). An ACTIVE group ride can be
+--   linked by its leader to a crew they own or administer; crew members can then see that ride's
+--   metadata and roster, but never its invite code (it would let them join and receive live
+--   positions), events (locations), routes or style cards, which stay with the riders who took part.
 -- * Membership checks go through SECURITY DEFINER helpers in `private`; a policy on
 --   group_ride_members that read group_ride_members directly would recurse (42P17).
 -- * No rankings anywhere (CONTRACTS §5.4): listings are in join order.
@@ -177,6 +178,39 @@ create table public.group_ride_members (
 -- The composite PK does not index user_id (policy filter + auth.users cascade).
 create index group_ride_members_user_id_idx on public.group_ride_members (user_id);
 
+-- DPDP backstop for live location sharing (ARCHITECTURE §6, CONTRACTS §8): the Worker checks
+-- group_ride_eligibility() before adding a rider; this refuses the row if it ever forgets. It
+-- applies only to NEW members of an ACTIVE ride. An upsert of an existing member (re-join, the
+-- end-of-ride archive) and the archive of an ENDED ride are left alone, so a consent withdrawn
+-- after the ride can never make the archive fail and lose the other riders' history.
+create function private.group_ride_members_require_eligibility() returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if exists (select 1 from public.group_ride_members m
+              where m.group_ride_id = new.group_ride_id and m.user_id = new.user_id)
+     or not exists (select 1 from public.group_rides g where g.id = new.group_ride_id and g.status = 'ACTIVE') then
+    return new;
+  end if;
+  if not coalesce((select p.adult_confirmed from public.profiles p where p.id = new.user_id), false) then
+    perform private.raise_api_error('FORBIDDEN', 403, 'the rider has not confirmed they are 18 or older',
+      '{"reason": "ADULT_CONFIRMATION_REQUIRED"}');
+  end if;
+  if not private.has_consent(new.user_id, 'group_location_sharing') then
+    perform private.raise_api_error('FORBIDDEN', 403, 'the rider has not consented to live location sharing',
+      '{"reason": "CONSENT_REQUIRED", "purpose": "group_location_sharing"}');
+  end if;
+  return new;
+end
+$$;
+revoke execute on function private.group_ride_members_require_eligibility() from public;
+
+create trigger group_ride_members_require_eligibility
+  before insert on public.group_ride_members
+  for each row execute function private.group_ride_members_require_eligibility();
+
 create table public.group_ride_events (
   group_ride_id   uuid not null references public.group_rides (id) on delete cascade,
   sseq            bigint not null check (sseq >= 1),
@@ -224,7 +258,11 @@ grant execute on function private.my_visible_group_ride_ids() to authenticated;
 
 alter table public.group_rides enable row level security;
 revoke all on public.group_rides from anon, authenticated, service_role;
-grant select on public.group_rides to authenticated;
+-- Every column except invite_code: RLS also lets members of a linked crew read the row, and the
+-- Worker's join endpoint needs only the code. Current participants get the code through
+-- get_group_ride_invite_code() (migration 0700). Clients must select explicit columns.
+grant select (id, created_by, crew_id, name, status, drift_threshold_m, created_at, ended_at, updated_at)
+  on public.group_rides to authenticated;
 grant select, insert, update, delete on public.group_rides to service_role;
 
 create policy group_rides_select_visible on public.group_rides for select to authenticated

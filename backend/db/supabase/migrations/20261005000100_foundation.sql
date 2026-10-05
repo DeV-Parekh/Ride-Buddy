@@ -129,17 +129,174 @@ as $$
 $$;
 revoke execute on function private.is_uuid_text(jsonb) from public;
 
--- Uniform double in [0, 1) from the CSPRNG behind gen_random_uuid() (pg_strong_random), unlike
--- random(), whose xoshiro state is predictable from its outputs. Used where an attacker must not
--- guess the value (privacy-zone masks). A v4 UUID's first 48 bits are random.
-create function private.random_unit() returns double precision
+-- ---------------------------------------------------------------------------------------------
+-- Server secret and keyed pseudo-random values.
+-- ---------------------------------------------------------------------------------------------
+-- pgcrypto supplies hmac() and gen_random_bytes() (preinstalled in `extensions` on Supabase).
+create extension if not exists pgcrypto with schema extensions;
+
+-- One random 256-bit key per database, generated when this migration runs, so it is never in git
+-- and differs between projects. Only the table owner (postgres) can read it: no role is granted
+-- anything here and `private` is not exposed through the API.
+create table private.server_secrets (
+  name       text primary key check (name ~ '^[a-z_]{1,40}$'),
+  key        bytea not null check (octet_length(key) >= 32),
+  created_at timestamptz not null default now()
+);
+revoke all on private.server_secrets from public, anon, authenticated, service_role;
+insert into private.server_secrets (name, key) values ('hmac', extensions.gen_random_bytes(32));
+
+-- HMAC-SHA256 (RFC 2104) of p_message under the server key. Deterministic, so it is used where a
+-- value must look random to others but stay the same when recomputed: privacy-zone masks, the
+-- trimmed head/tail of shared routes and the erasure log's pseudonymous subject hash.
+create function private.server_hmac(p_message text) returns bytea
 language sql
-volatile
+stable
+security definer
 set search_path = ''
 as $$
-  select ('x' || left(replace(pg_catalog.gen_random_uuid()::text, '-', ''), 12))::bit(48)::bigint
+  select extensions.hmac(pg_catalog.convert_to(p_message, 'UTF8'), s.key, 'sha256')
+    from private.server_secrets s
+   where s.name = 'hmac'
+$$;
+revoke execute on function private.server_hmac(text) from public;
+
+-- Uniform double in [0, 1) from the first 48 bits of HMAC(server key, p_message). Without the key
+-- the value cannot be predicted; with the same message it is always the same.
+create function private.keyed_unit(p_message text) returns double precision
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select ('x' || pg_catalog.left(pg_catalog.encode(private.server_hmac(p_message), 'hex'), 12))::bit(48)::bigint
          / 281474976710656.0::double precision
 $$;
-revoke execute on function private.random_unit() from public;
--- Called by the (invoker) privacy-zone trigger, which runs as the inserting user.
-grant execute on function private.random_unit() to authenticated;
+revoke execute on function private.keyed_unit(text) from public;
+
+-- ---------------------------------------------------------------------------------------------
+-- Per-user quotas (free-tier protection, db.md §1.7). One rider, or one buggy client, must never
+-- be able to fill the 500 MB database: Supabase then makes the whole project read-only for
+-- everyone. The limits live in a table so an operator can tune them without a migration.
+-- ---------------------------------------------------------------------------------------------
+create table private.quota_limits (
+  name        text primary key check (name ~ '^[a-zA-Z]{1,60}$'),
+  max_value   bigint not null check (max_value >= 0),
+  description text not null
+);
+revoke all on private.quota_limits from public, anon, authenticated, service_role;
+insert into private.quota_limits (name, max_value, description) values
+  ('ridesPerDay',               30,       'new rides per rider per UTC day'),
+  ('rideSubmitsPerDay',         200,      'submit_ride calls per rider per UTC day, re-submits included'),
+  ('rideSubmitBytesPerDay',     16777216, 'submit_ride payload bytes per rider per UTC day (every re-write leaves dead tuples until vacuum)'),
+  ('rideStorageBytesPerUser',   25165824, 'stored bytes of a rider''s rides, corners and style profiles (24 MiB, about 280 long rides)'),
+  ('styleProfileUpsertsPerDay', 50,       'upsert_style_profile calls per rider per UTC day'),
+  ('privacyZoneChangesPerDay',  30,       'privacy-zone inserts, moves and deletes per rider per UTC day (each re-trims every ride)'),
+  ('bikesPerUser',              20,       'bikes per rider'),
+  ('devicesPerUser',            10,       'registered installs per rider (register_device evicts the oldest)'),
+  ('consentsPerDay',            100,      'consent decisions per rider per rolling 24 h'),
+  ('crashEventsPerDay',         20,       'crash events per rider per rolling 24 h'),
+  ('obdSnapshotsPerDay',        100,      'OBD snapshots per rider per rolling 24 h'),
+  ('dtcEventsPerDay',           100,      'DTC episodes per rider per rolling 24 h');
+
+create function private.quota_limit(p_name text) returns bigint
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+declare
+  v_max bigint;
+begin
+  select q.max_value into v_max from private.quota_limits q where q.name = p_name;
+  if v_max is null then
+    raise exception 'unknown quota %', p_name using errcode = '22023';
+  end if;
+  return v_max;
+end
+$$;
+revoke execute on function private.quota_limit(text) from public;
+
+-- Usage per rider, quota and UTC day. purge_expired() removes rows older than a week.
+create table private.usage_counters (
+  user_id uuid not null references auth.users (id) on delete cascade,
+  quota   text not null references private.quota_limits (name) on delete cascade,
+  day     date not null,
+  used    bigint not null check (used >= 0),
+  primary key (user_id, quota, day)
+);
+create index usage_counters_quota_idx on private.usage_counters (quota);
+create index usage_counters_day_idx on private.usage_counters (day);
+revoke all on private.usage_counters from public, anon, authenticated, service_role;
+
+-- Seconds until the next UTC midnight, when the daily counters start again.
+create function private.seconds_to_utc_midnight() returns integer
+language sql
+stable
+set search_path = ''
+as $$
+  select ceil(extract(epoch from (((now() at time zone 'UTC')::date + 1)::timestamp - (now() at time zone 'UTC'))))::integer
+$$;
+revoke execute on function private.seconds_to_utc_midnight() from public;
+
+-- Adds p_amount to the rider's usage of p_quota for the current UTC day and raises RATE_LIMITED
+-- (HTTP 429, CONTRACTS §12) when that takes it over the limit. The raise rolls the increment back
+-- with the rest of the transaction, so refused calls do not use up the quota. The upsert locks
+-- the counter row, so concurrent calls by one rider are counted exactly.
+create function private.consume_quota(p_user_id uuid, p_quota text, p_amount bigint default 1) returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_limit bigint := private.quota_limit(p_quota);
+  v_used bigint;
+begin
+  insert into private.usage_counters as u (user_id, quota, day, used)
+  values (p_user_id, p_quota, (now() at time zone 'UTC')::date, p_amount)
+  on conflict (user_id, quota, day) do update set used = u.used + excluded.used
+  returning u.used into v_used;
+  if v_used > v_limit then
+    perform private.raise_api_error('RATE_LIMITED', 429, 'daily limit reached: ' || p_quota,
+      pg_catalog.jsonb_build_object('limit', p_quota, 'max', v_limit, 'retryAfterS', private.seconds_to_utc_midnight()));
+  end if;
+end
+$$;
+revoke execute on function private.consume_quota(uuid, text, bigint) from public;
+
+-- Row-count trigger for rider-owned tables with a user_id column.
+--   TG_ARGV[0] quota name; TG_ARGV[1] 'total' (rows owned) or 'day' (rows created in the last 24 h,
+--   using created_at). An advisory lock per (table, rider) serialises concurrent inserts so the
+--   count cannot be raced. Definer, so RLS cannot hide rows from the count.
+create function private.enforce_row_quota() returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_quota text := tg_argv[0];
+  v_limit bigint := private.quota_limit(tg_argv[0]);
+  v_count bigint;
+begin
+  perform pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtext(tg_table_schema || '.' || tg_table_name || ':' || new.user_id::text));
+  if tg_argv[1] = 'day' then
+    execute pg_catalog.format(
+      'select count(*) from %I.%I where user_id = $1 and created_at > now() - interval ''1 day''',
+      tg_table_schema, tg_table_name)
+      into v_count using new.user_id;
+    if v_count >= v_limit then
+      perform private.raise_api_error('RATE_LIMITED', 429, 'daily limit reached: ' || v_quota,
+        pg_catalog.jsonb_build_object('limit', v_quota, 'max', v_limit, 'retryAfterS', 86400));
+    end if;
+  else
+    execute pg_catalog.format('select count(*) from %I.%I where user_id = $1', tg_table_schema, tg_table_name)
+      into v_count using new.user_id;
+    if v_count >= v_limit then
+      raise exception 'at most % rows per user in % (%)', v_limit, tg_table_name, v_quota using errcode = '23514';
+    end if;
+  end if;
+  return new;
+end
+$$;
+revoke execute on function private.enforce_row_quota() from public;

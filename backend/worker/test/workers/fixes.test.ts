@@ -155,10 +155,12 @@ describe("push recipients and tokens", () => {
     sockets[2]!.close();
     await sockets[0]!.waitEvent("member_offline", (e) => e.userId === users[2]!.userId);
     await api("POST", `/v1/group-rides/${ride.id}/end`, { user: users[0]! });
-    await eventually(() => expect(google.sent).toHaveLength(1));
+    // Only this ride's tokens: objects of earlier tests may still be delivering retries.
+    const mine = () => google.sent.filter((s) => users.some((u) => s.token === `push-${u.userId}`));
+    await eventually(() => expect(mine()).toHaveLength(1));
     await new Promise((r) => setTimeout(r, 50));
-    expect(google.sent.map((s) => s.token)).toEqual([`push-${users[2]!.userId}`]);
-    expect(google.sent[0]!.message.data.kind).toBe("RIDE_ENDED");
+    expect(mine().map((s) => s.token)).toEqual([`push-${users[2]!.userId}`]);
+    expect(mine()[0]!.message.data.kind).toBe("RIDE_ENDED");
   });
 
   it("keeps a token stored by hello while an UNREGISTERED push for the old token was in flight", async () => {
