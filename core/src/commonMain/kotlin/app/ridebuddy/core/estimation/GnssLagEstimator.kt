@@ -11,15 +11,26 @@ import kotlin.math.abs
  * The accumulated squared mismatch is minimised over d (sub-step by parabolic interpolation). τ is adopted only
  * with enough evidence and a clear minimum, otherwise it stays at 0.
  */
-class GnssLagEstimator {
+class GnssLagEstimator(private val priorLagS: Double? = null) {
     private val candidates = DoubleArray(CANDIDATE_COUNT) { it * STEP_S }
     private val sse = DoubleArray(CANDIDATE_COUNT)
     private var intervals = 0
 
-    var lagS = 0.0
+    var lagS = priorLagS?.coerceIn(0.0, MAX_LAG_S) ?: 0.0
         private set
     var adopted = false
         private set
+
+    /**
+     * 1σ uncertainty of [lagS] (s): 0.1 once estimated from this ride, 0.15 with a prior from an earlier ride of the
+     * same phone, otherwise 0.3 (the plausible range is 0–1 s, research §4.1).
+     */
+    val uncertaintyS: Double
+        get() = when {
+            adopted -> 0.1
+            priorLagS != null -> 0.15
+            else -> 0.3
+        }
 
     /**
      * Add one interval. [gnssDeltaV] = v_k − v_{k−1}; [imuDeltaVAt] returns ∫ a_imu dt over the interval shifted

@@ -26,6 +26,8 @@ function matches(row: Row, filters: Array<[string, string]>): boolean {
     if (expression.startsWith("eq.")) return String(value) === expression.slice(3);
     if (expression.startsWith("in.(")) return expression.slice(4, -1).split(",").includes(String(value));
     if (expression === "is.null") return value === null || value === undefined;
+    // ISO-8601 timestamps written by the Worker compare correctly as strings.
+    if (expression.startsWith("gte.")) return value !== null && value !== undefined && String(value) >= expression.slice(4);
     throw new Error(`fake PostgREST: unsupported filter ${column}=${expression}`);
   });
 }
@@ -37,12 +39,37 @@ export class FakeSupabase {
   /** Number of upcoming requests to fail with 503. */
   failNext = 0;
   jwksFetches = 0;
+  /** private.r2_delete_outbox, drained through claim_r2_deletes / complete_r2_deletes. */
+  outbox: Array<{ id: number; kind: "OBJECT" | "PREFIX"; r2_key: string; claimed: boolean; attempts: number }> = [];
+  databaseBytes = 1_000_000;
 
   reset(): void {
     this.tables = { group_rides: [], group_ride_members: [], group_ride_events: [], ride_raw_segments: [], rides: [], profiles: [] };
     this.deletedUsers = [];
     this.requests = [];
     this.failNext = 0;
+    this.outbox = [];
+    this.databaseBytes = 1_000_000;
+  }
+
+  /** PostgREST RPCs used by the Worker's scheduled housekeeping (backend/db migration 0800). */
+  private rpc(fn: string, args: Record<string, unknown>): Response {
+    switch (fn) {
+      case "claim_r2_deletes": {
+        const batch = this.outbox.filter((e) => !e.claimed).slice(0, Number(args.p_limit ?? 100));
+        for (const e of batch) Object.assign(e, { claimed: true, attempts: e.attempts + 1 });
+        return Response.json(batch.map(({ id, kind, r2_key, attempts }) => ({ id, kind, r2_key, attempts })));
+      }
+      case "complete_r2_deletes": {
+        const ids = args.p_ids as number[];
+        const before = this.outbox.length;
+        this.outbox = this.outbox.filter((e) => !ids.includes(e.id));
+        return Response.json(before - this.outbox.length);
+      }
+      case "db_budget":
+        return Response.json({ databaseBytes: this.databaseBytes, alertAtBytes: 350 * 1024 * 1024, limitBytes: 500 * 1024 * 1024, largestRelations: [{ relation: "public.rides", bytes: 4096 }] });
+    }
+    return pgError(404, "PGRST202", `function ${fn} not found`);
   }
 
   table(name: string): Row[] {
@@ -74,6 +101,8 @@ export class FakeSupabase {
       }
       return Response.json({});
     }
+    const rpc = /^\/rest\/v1\/rpc\/([a-z_0-9]+)$/.exec(url.pathname);
+    if (rpc && request.method === "POST") return this.rpc(rpc[1]!, (body ?? {}) as Record<string, unknown>);
     const rest = /^\/rest\/v1\/([a-z_]+)$/.exec(url.pathname);
     if (!rest) return pgError(404, "PGRST", "not found");
     const name = rest[1]!;

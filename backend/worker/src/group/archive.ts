@@ -2,13 +2,21 @@
  * Archive of an ended group ride to Supabase (CONTRACTS §7.5 "Lifecycle", §10): the ride row
  * is marked ENDED, membership rows are upserted with final roles and leave times, and the
  * durable event log is inserted. Every write is idempotent, so a failed archive is retried
- * as a whole. Erased members (account deleted) are never written back.
+ * as a whole.
+ *
+ * Members whose data must not be written back are "gone": erased through DELETE /v1/me, or
+ * whose account was deleted some other way (no `profiles` row; Supabase creates one per auth
+ * user and deletes it with the user). Writing them would also fail the whole archive on the
+ * auth.users foreign keys. Events about a gone member are dropped, and their id is replaced by
+ * the nil UUID inside the remaining payloads, as the DB's erase_user_data() does for history
+ * that was archived before the deletion.
  */
-import { eq, type SupabaseClient } from "../supabase/rest";
+import { eq, inList, type SupabaseClient } from "../supabase/rest";
 import type { MemberRecord, RideRecord } from "./store";
 import type { RideEvent, StoredEvent } from "./types";
 
 const EVENT_BATCH = 500;
+export const NIL_UUID = "00000000-0000-0000-0000-000000000000";
 
 export function iso(ms: number): string {
   return new Date(ms).toISOString();
@@ -49,7 +57,7 @@ export async function archiveRide(
   members: readonly MemberRecord[],
   events: readonly StoredEvent[],
 ): Promise<void> {
-  const erased = new Set(members.filter((m) => m.erased).map((m) => m.userId));
+  const gone = await goneMembers(client, members);
 
   await client.update("group_rides", eq("id", ride.id), {
     status: "ENDED",
@@ -57,7 +65,7 @@ export async function archiveRide(
   });
 
   const memberRows = members
-    .filter((m) => !m.erased)
+    .filter((m) => !gone.has(m.userId))
     .map((m) => ({
       group_ride_id: ride.id,
       user_id: m.userId,
@@ -72,7 +80,7 @@ export async function archiveRide(
 
   const eventRows = events.flatMap((stored) => {
     const { actor, subject } = eventParties(stored.event);
-    if ((actor && erased.has(actor)) || (subject && erased.has(subject))) return [];
+    if ((actor && gone.has(actor)) || (subject && gone.has(subject))) return [];
     return [
       {
         group_ride_id: ride.id,
@@ -80,7 +88,7 @@ export async function archiveRide(
         kind: stored.event.kind,
         actor_user_id: actor,
         subject_user_id: subject,
-        payload: stored.event,
+        payload: scrubIds(stored.event, gone),
         created_at: iso(stored.tsMs),
       },
     ];
@@ -91,4 +99,29 @@ export async function archiveRide(
       resolution: "ignore-duplicates",
     });
   }
+}
+
+/** Members erased in the ride, plus those whose account no longer exists in Supabase. */
+async function goneMembers(client: SupabaseClient, members: readonly MemberRecord[]): Promise<Set<string>> {
+  const gone = new Set(members.filter((m) => m.erased).map((m) => m.userId));
+  const candidates = members.filter((m) => !m.erased).map((m) => m.userId);
+  if (candidates.length === 0) return gone;
+  const existing = await client.select<{ id: string }>("profiles", `${inList("id", candidates)}&select=id`);
+  const alive = new Set(existing.map((p) => p.id));
+  for (const userId of candidates) if (!alive.has(userId)) gone.add(userId);
+  return gone;
+}
+
+/** Replaces every occurrence of a gone member's id in an event payload with the nil UUID. */
+export function scrubIds(event: RideEvent, gone: ReadonlySet<string>): RideEvent {
+  if (gone.size === 0) return event;
+  let json = JSON.stringify(event);
+  let changed = false;
+  for (const userId of gone) {
+    if (json.includes(userId)) {
+      json = json.split(userId).join(NIL_UUID);
+      changed = true;
+    }
+  }
+  return changed ? (JSON.parse(json) as RideEvent) : event;
 }

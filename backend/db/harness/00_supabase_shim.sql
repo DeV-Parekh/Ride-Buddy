@@ -62,8 +62,8 @@ grant execute on function auth.uid(), auth.role(), auth.jwt() to anon, authentic
 -- Supabase pre-creates `extensions` and makes it usable by the API roles.
 create schema extensions;
 grant usage on schema extensions to anon, authenticated, service_role;
--- pgTAP lives in `extensions` (splinter lint 0014 flags extensions in `public`).
-create extension pgtap with schema extensions;
+-- pgTAP is NOT created here: tests/database/000_setup.test.sql creates it after the migrations,
+-- exactly as on a Supabase project, so the migrations' default-privilege changes apply to it.
 
 -- Supabase's (legacy) default privileges on `public`.
 grant usage on schema public to anon, authenticated, service_role;

@@ -46,8 +46,8 @@ create policy crash_events_update_own on public.crash_events for update to authe
 create policy crash_events_delete_own on public.crash_events for delete to authenticated
   using (user_id = (select auth.uid()));
 create policy crash_events_no_anonymous on public.crash_events as restrictive for all to authenticated
-  using ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true)
-  with check ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true);
+  using (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true)
+  with check (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true);
 
 -- =============================================================================================
 -- obd_snapshots
@@ -86,8 +86,8 @@ create policy obd_snapshots_insert_own on public.obd_snapshots for insert to aut
 create policy obd_snapshots_delete_own on public.obd_snapshots for delete to authenticated
   using (user_id = (select auth.uid()));
 create policy obd_snapshots_no_anonymous on public.obd_snapshots as restrictive for all to authenticated
-  using ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true)
-  with check ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true);
+  using (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true)
+  with check (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true);
 
 -- =============================================================================================
 -- dtc_events: one open episode per (bike, code); closed episodes are history.
@@ -133,8 +133,8 @@ create policy dtc_events_update_own on public.dtc_events for update to authentic
 create policy dtc_events_delete_own on public.dtc_events for delete to authenticated
   using (user_id = (select auth.uid()));
 create policy dtc_events_no_anonymous on public.dtc_events as restrictive for all to authenticated
-  using ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true)
-  with check ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true);
+  using (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true)
+  with check (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true);
 
 -- =============================================================================================
 -- obd_compat_reports: "this adapter read these PIDs on this bike". The reporter's id is kept only
@@ -182,8 +182,8 @@ create policy obd_compat_reports_insert_own on public.obd_compat_reports for ins
 create policy obd_compat_reports_delete_own on public.obd_compat_reports for delete to authenticated
   using (user_id = (select auth.uid()));
 create policy obd_compat_reports_no_anonymous on public.obd_compat_reports as restrictive for all to authenticated
-  using ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true)
-  with check ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true);
+  using (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true)
+  with check (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true);
 
 -- At most 20 reports per user per day: enough for adapter experiments, bounded against spam.
 create function private.obd_compat_reports_limit() returns trigger
@@ -252,7 +252,7 @@ as $$
    order by g.make_key, g.model_key, g.year nulls last, g.elm_protocol, g.connector
 $$;
 revoke execute on function private.obd_compat_aggregate() from public;
-grant execute on function private.obd_compat_aggregate() to authenticated;
+grant execute on function private.obd_compat_aggregate() to anon, authenticated;
 
 create view public.obd_compat_summary
 with (security_invoker = true)
@@ -261,4 +261,8 @@ select * from private.obd_compat_aggregate();
 comment on view public.obd_compat_summary is
   'Per bike/protocol/connector: report counts and how many reports saw each Mode 01 PID (pid_support). No user ids.';
 revoke all on public.obd_compat_summary from anon, authenticated, service_role;
-grant select on public.obd_compat_summary to authenticated;
+-- Public read: the aggregate carries no personal data, and the app can show "known to work on your
+-- bike" before sign-in. anon needs USAGE on `private` for the invoker view to reach the function;
+-- nothing else in `private` is granted to anon.
+grant usage on schema private to anon;
+grant select on public.obd_compat_summary to anon, authenticated;

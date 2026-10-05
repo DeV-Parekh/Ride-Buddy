@@ -243,7 +243,6 @@ describe("group ride lifecycle over HTTP", () => {
     const id = "0192f3e7-7c1a-7b4e-9a2d-3f5e6a7b0001";
     supabase.table("group_rides").push({ id, name: "Old ride", status: "ENDED", created_by: leader.userId, drift_threshold_m: 2000, created_at: "2026-10-01T01:00:00+00:00", ended_at: "2026-10-01T05:00:00+00:00", invite_code: "ABCDEF" });
     supabase.table("group_ride_members").push({ group_ride_id: id, user_id: leader.userId, role: "LEADER", join_order: 1, joined_at: "2026-10-01T01:00:00+00:00", left_at: null });
-    supabase.table("profiles").push({ id: leader.userId, display_name: "Asha" });
     const res = await api("GET", `/v1/group-rides/${id}`, { user: leader });
     expect(res.status).toBe(200);
     expect(res.body.groupRide).toMatchObject({ name: "Old ride", status: "ENDED", leaderUserId: leader.userId, endedAt: "2026-10-01T05:00:00.000Z" });

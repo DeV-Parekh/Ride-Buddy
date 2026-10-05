@@ -17,6 +17,9 @@ class SimTruth(val t0Ns: Long, val route: Route) {
     val lon = ArrayList<Double>()
     val alt = ArrayList<Double>()
     val placement = ArrayList<SimPlacement>()
+
+    /** True down unit vector in the phone frame (what the attitude filter estimates). */
+    val downPhone = ArrayList<app.ridebuddy.core.math.Vec3>()
     val eventTimes = ArrayList<Pair<SimEventType, Double>>()
     var endNs = 0L
     var crash: Pair<SimEventType, Double>? = null

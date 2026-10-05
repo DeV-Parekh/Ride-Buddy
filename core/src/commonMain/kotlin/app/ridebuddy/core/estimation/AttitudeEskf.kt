@@ -103,6 +103,15 @@ class AttitudeEskf(
     }
 
     /**
+     * Add [tiltVarianceRad2] to the tilt covariance (isotropic): rotation that happened but could not be measured,
+     * e.g. during an IMU delivery gap.
+     */
+    fun addTiltVariance(tiltVarianceRad2: Double) {
+        flushCovariance()
+        for (i in 0 until 3) p[i, i] = p[i, i] + tiltVarianceRad2
+    }
+
+    /**
      * Accelerometer update. [z] = f̄ − a_comp (phone frame), predicted h = −g₀·d̂, H = [−g₀[d̂]×, 0].
      * [r] is the 3×3 measurement covariance. The update is χ²-gated (NIS > 16.27 = χ²₃ at 99.9 %); after 20
      * consecutive rejections it is accepted with R×10 to avoid lock-out after a real change.

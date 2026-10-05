@@ -186,6 +186,18 @@ describe("durability across hibernation and reconnects", () => {
     expect(welcome.members.map((m: { status: string }) => m.status)).toEqual(["ONLINE", "ONLINE"]);
   });
 
+  it("keeps the 10 s alarm chain going when the first event after an eviction is the alarm itself", async () => {
+    const { ride } = await liveRide(["Asha", "Bob"]);
+    await evictDurableObject(stub(ride.id));
+    advance(10_000);
+    expect(await runDurableObjectAlarm(stub(ride.id))).toBe(true);
+    const next = await runInDurableObject(stub(ride.id), (_instance: GroupRide, state: DurableObjectState) => state.storage.getAlarm());
+    expect(next).not.toBeNull();
+    expect(next!).toBeGreaterThan(now());
+    advance(10_000);
+    expect(await runDurableObjectAlarm(stub(ride.id))).toBe(true);
+  });
+
   it("replays missed events as backlog after a reconnect, and on resync", async () => {
     const { sockets, users, ride } = await liveRide(["Asha", "Bob"]);
     const [a, b] = sockets;

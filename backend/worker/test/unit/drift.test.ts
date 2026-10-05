@@ -114,6 +114,37 @@ describe("DriftDetector scenarios (research §5)", () => {
     expect(detector.isDrifted(uid(9))).toBe(true);
   });
 
+  it("(e') time spent on a stale fix or offline never counts towards the 20 s confirm", () => {
+    const group = (): RiderState[] => pack(3, 0, 0, 100, 1, 0);
+    const far = (fixS: number, t0: number, connected = true): RiderState => ({
+      userId: uid(9), joinOrder: 9, northM: -5000, speedMps: 0, fixTsMs: t0 + fixS * 1000, connected,
+    });
+    const run = (detector: DriftDetector, t0: number, s: number, tail: RiderState) =>
+      detector.evaluate(t0 + s * 1000, members(t0 + s * 1000, [...group(), tail], 0), LEADER, PARAMS).transitions;
+
+    // Tunnel: fresh fixes at s = 0..2, then none until s = 78. The s = 2 fix stays fresh
+    // (age ≤ 15 s) until s = 17, so the condition is observed for 17 s; s = 18..77 are frozen.
+    const tunnel = new DriftDetector();
+    const t0 = 7_000_000;
+    const raised: number[] = [];
+    for (let s = 0; s <= 100; s++) {
+      const fixS = s <= 2 ? s : s < 78 ? 2 : s;
+      if (run(tunnel, t0, s, far(fixS, t0)).some((t) => t.type === "raise")) raised.push(s);
+    }
+    // 17 s held before the tunnel; the first fresh evaluation after it adds nothing, then
+    // 3 more seconds are needed (an absolute "since" timestamp would have raised at s = 78).
+    expect(raised).toEqual([81]);
+
+    // Offline: 5 s held, then 10 min disconnected (evaluated every 10 s), then back far away.
+    const offline = new DriftDetector();
+    const t1 = 9_000_000;
+    for (let s = 0; s <= 5; s++) expect(run(offline, t1, s, far(s, t1))).toEqual([]);
+    for (let s = 6; s <= 600; s += 10) expect(run(offline, t1, s, far(5, t1, false))).toEqual([]);
+    const raises: number[] = [];
+    for (let s = 601; s <= 640; s++) if (run(offline, t1, s, far(s, t1)).some((t) => t.type === "raise")) raises.push(s);
+    expect(raises).toEqual([601 + 15]);
+  });
+
   it("(f) an 8/7 split raises 7 alerts that share one componentId", () => {
     const { transitions } = simulate(200, (t) => {
       const front = pack(8, t, 25, 100, 1);

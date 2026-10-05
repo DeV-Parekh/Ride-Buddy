@@ -13,6 +13,9 @@
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["GroupRide"] }],
   "r2_buckets": [{ "binding": "RAW_BUCKET", "bucket_name": "ride-buddy-raw" }],
+  // Hourly housekeeping (src/housekeeping/scheduled.ts): drains the DB's R2 delete outbox, and
+  // the 03:xx UTC run also checks the Supabase database budget. One trigger of the 5 free ones.
+  "triggers": { "crons": ["17 * * * *"] },
   "vars": {
     // Location hint for newly created GroupRide objects (research §1.3).
     "DO_LOCATION_HINT": "apac-se"

@@ -81,8 +81,8 @@ create policy rides_update_own on public.rides for update to authenticated
 create policy rides_delete_own on public.rides for delete to authenticated
   using (user_id = (select auth.uid()));
 create policy rides_no_anonymous on public.rides as restrictive for all to authenticated
-  using ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true)
-  with check ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true);
+  using (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true)
+  with check (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true);
 
 -- =============================================================================================
 -- ride_corners: ONE row per ride holding Corner[] (CONTRACTS §5.2) in index order.
@@ -112,7 +112,7 @@ grant select on public.ride_corners to authenticated;
 create policy ride_corners_select_own on public.ride_corners for select to authenticated
   using (user_id = (select auth.uid()));
 create policy ride_corners_no_anonymous on public.ride_corners as restrictive for all to authenticated
-  using ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true);
+  using (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true);
 
 -- =============================================================================================
 -- riding_style_profiles (CONTRACTS §5.3): per ride (scope RIDE, written by submit_ride) and the
@@ -151,7 +151,7 @@ create policy riding_style_profiles_select_own on public.riding_style_profiles f
 create policy riding_style_profiles_delete_own on public.riding_style_profiles for delete to authenticated
   using (user_id = (select auth.uid()));
 create policy riding_style_profiles_no_anonymous on public.riding_style_profiles as restrictive for all to authenticated
-  using ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true);
+  using (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true);
 
 -- =============================================================================================
 -- R2 delete outbox (private). Every path that drops a reference to raw data in R2 enqueues it:
@@ -262,7 +262,7 @@ grant select, insert, update, delete on public.ride_raw_segments to service_role
 create policy ride_raw_segments_select_own on public.ride_raw_segments for select to authenticated
   using (exists (select 1 from public.rides r where r.id = ride_id and r.user_id = (select auth.uid())));
 create policy ride_raw_segments_no_anonymous on public.ride_raw_segments as restrictive for all to authenticated
-  using ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true);
+  using (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true);
 
 -- =============================================================================================
 -- Privacy-zone trimming of shared routes (db.md §1.5).

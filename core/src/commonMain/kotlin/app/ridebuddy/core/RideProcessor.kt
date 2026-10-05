@@ -45,6 +45,9 @@ import kotlin.math.roundToLong
  */
 class RideProcessor(val config: RideConfig) {
     private val pipeline = RidePipeline(config)
+
+    /** The committed pipeline (internal test and diagnostic seam). */
+    internal val pipelineForTest: RidePipeline get() = pipeline
     private val merger = StreamMerger<Any>(
         maxLatenessNs = mapOf(
             SensorKind.GNSS to (config.gnssMaxLatenessS * 1e9).roundToLong(),

@@ -16,6 +16,8 @@ const val CORE_VERSION = "0.1.0"
  * @property accelMaxRangeMps2 `Sensor.getMaximumRange()` of the accelerometer, to detect saturation.
  * @property mountIsHandlebar true when a MOUNTED phone sits on the handlebar (rotates with steering).
  * @property liveTickHz rate of the internal feature pipeline (and of the live corner/braking state machines).
+ * @property gnssSpeedLagPriorS the Doppler speed lag estimated on an earlier ride of this phone
+ *   (`RideExtras.gnssSpeedLagS`); the lag is a chipset property, so it speeds up convergence. Null when unknown.
  */
 data class RideConfig(
     val rideId: String,
@@ -31,10 +33,12 @@ data class RideConfig(
     /** Maximum lateness of GNSS fixes relative to IMU samples (CONTRACTS §2: up to 2 s; 0.5 s margin). */
     val gnssMaxLatenessS: Double = 2.5,
     val baseline: app.ridebuddy.core.model.RidingStyleProfile? = null,
+    val gnssSpeedLagPriorS: Double? = null,
 ) {
     init {
         require(rideId.isNotBlank()) { "rideId required" }
         require(liveTickHz in 10.0..50.0) { "liveTickHz must be within 10..50 Hz" }
         require(gnssMaxLatenessS in 0.0..10.0)
+        require(gnssSpeedLagPriorS == null || gnssSpeedLagPriorS in 0.0..1.5) { "gnssSpeedLagPriorS must be within 0..1.5 s" }
     }
 }

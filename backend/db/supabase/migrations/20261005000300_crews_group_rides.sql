@@ -113,8 +113,8 @@ create policy crews_update_admin on public.crews for update to authenticated
 create policy crews_delete_owner on public.crews for delete to authenticated
   using ((select private.crew_role(id)) = 'OWNER');
 create policy crews_no_anonymous on public.crews as restrictive for all to authenticated
-  using ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true)
-  with check ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true);
+  using (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true)
+  with check (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true);
 
 alter table public.crew_members enable row level security;
 revoke all on public.crew_members from anon, authenticated, service_role;
@@ -131,8 +131,8 @@ create policy crew_members_delete on public.crew_members for delete to authentic
     or (role = 'ADMIN' and (select private.crew_role(crew_id)) = 'OWNER')
   );
 create policy crew_members_no_anonymous on public.crew_members as restrictive for all to authenticated
-  using ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true)
-  with check ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true);
+  using (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true)
+  with check (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true);
 
 -- =============================================================================================
 -- group_rides
@@ -228,7 +228,7 @@ grant select, insert, update, delete on public.group_rides to service_role;
 create policy group_rides_select_visible on public.group_rides for select to authenticated
   using (id in (select private.my_visible_group_ride_ids()));
 create policy group_rides_no_anonymous on public.group_rides as restrictive for all to authenticated
-  using ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true);
+  using (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true);
 
 alter table public.group_ride_members enable row level security;
 revoke all on public.group_ride_members from anon, authenticated, service_role;
@@ -238,7 +238,7 @@ grant select, insert, update, delete on public.group_ride_members to service_rol
 create policy group_ride_members_select_visible on public.group_ride_members for select to authenticated
   using (group_ride_id in (select private.my_visible_group_ride_ids()));
 create policy group_ride_members_no_anonymous on public.group_ride_members as restrictive for all to authenticated
-  using ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true);
+  using (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true);
 
 alter table public.group_ride_events enable row level security;
 revoke all on public.group_ride_events from anon, authenticated, service_role;
@@ -249,4 +249,4 @@ grant select, insert, update, delete on public.group_ride_events to service_role
 create policy group_ride_events_select_participant on public.group_ride_events for select to authenticated
   using (group_ride_id in (select private.my_group_ride_ids()));
 create policy group_ride_events_no_anonymous on public.group_ride_events as restrictive for all to authenticated
-  using ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true);
+  using (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true);

@@ -181,4 +181,30 @@ describe("DELETE /v1/me (DPDP erasure)", () => {
     expect(archived.length).toBeGreaterThan(0);
     expect(archived.some((e) => e.actor_user_id === user.userId || e.subject_user_id === user.userId)).toBe(false);
   });
+
+  it("erases from many active rides across retries: 503 remaining, then 202 (progress is recorded)", async () => {
+    const user = await newUser("Many");
+    const joinedAt = new Date(Date.now()).toISOString();
+    const rideIds = Array.from({ length: 50 }, (_, i) => `0192f3e9-0000-7000-8000-${String(i).padStart(12, "0")}`);
+    for (const [i, id] of rideIds.entries()) {
+      supabase.table("group_rides").push({ id, name: `r${i}`, status: "ACTIVE", created_by: user.userId, invite_code: "ABCDEF", created_at: joinedAt, ended_at: null });
+      supabase.table("group_ride_members").push({ group_ride_id: id, user_id: user.userId, role: "LEADER", join_order: 1, joined_at: joinedAt, left_at: null });
+    }
+    // An ended ride needs no Durable Object call (its archive skips deleted accounts).
+    const ended = "0192f3e9-0000-7000-8000-0000000000ff";
+    supabase.table("group_rides").push({ id: ended, name: "old", status: "ENDED", created_by: user.userId, invite_code: "ABCDEG", created_at: joinedAt, ended_at: joinedAt });
+    supabase.table("group_ride_members").push({ group_ride_id: ended, user_id: user.userId, role: "LEADER", join_order: 1, joined_at: joinedAt, left_at: null });
+
+    const first = await api("DELETE", "/v1/me", { user, headers: { "X-Confirm-Delete": user.userId } });
+    expect(first.status).toBe(503);
+    expect(first.body.error.details).toEqual({ remaining: true });
+    expect(supabase.deletedUsers).toEqual([]);
+    const marked = supabase.table("group_ride_members").filter((m) => m.left_at !== null).map((m) => m.group_ride_id);
+    expect(marked.length).toBeGreaterThan(30);
+    expect(marked).not.toContain(ended);
+
+    const second = await api("DELETE", "/v1/me", { user, headers: { "X-Confirm-Delete": user.userId } });
+    expect(second.status).toBe(202);
+    expect(supabase.deletedUsers).toEqual([user.userId]);
+  });
 });

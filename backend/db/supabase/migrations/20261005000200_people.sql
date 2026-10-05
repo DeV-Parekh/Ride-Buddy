@@ -93,8 +93,8 @@ create policy profiles_update_own on public.profiles for update to authenticated
 -- they are ever enabled by mistake (config.toml keeps them off; CONTRACTS §9).
 -- =============================================================================================
 create policy profiles_no_anonymous on public.profiles as restrictive for all to authenticated
-  using ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true)
-  with check ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true);
+  using (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true)
+  with check (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true);
 
 -- =============================================================================================
 -- bikes
@@ -158,8 +158,8 @@ create policy bikes_update_own on public.bikes for update to authenticated
 create policy bikes_delete_own on public.bikes for delete to authenticated
   using (user_id = (select auth.uid()));
 create policy bikes_no_anonymous on public.bikes as restrictive for all to authenticated
-  using ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true)
-  with check ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true);
+  using (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true)
+  with check (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true);
 
 -- =============================================================================================
 -- consents (DPDP Act §6): append-only, one row per toggle change. Current state = latest row
@@ -209,8 +209,8 @@ create policy consents_select_own on public.consents for select to authenticated
 create policy consents_insert_own on public.consents for insert to authenticated
   with check (user_id = (select auth.uid()));
 create policy consents_no_anonymous on public.consents as restrictive for all to authenticated
-  using ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true)
-  with check ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true);
+  using (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true)
+  with check (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true);
 
 create view public.my_consents_current
 with (security_invoker = true)
@@ -276,9 +276,9 @@ begin
     new.updated_at := now();
     return new;
   end if;
-  v_extra := (0.25 + 0.5 * random()) * new.radius_m;
-  v_offset := v_extra * sqrt(random());
-  new.mask_center := extensions.st_project(new.center, v_offset, 2 * pi() * random());
+  v_extra := (0.25 + 0.5 * private.random_unit()) * new.radius_m;
+  v_offset := v_extra * sqrt(private.random_unit());
+  new.mask_center := extensions.st_project(new.center, v_offset, 2 * pi() * private.random_unit());
   new.mask_radius_m := new.radius_m + v_extra;
   if tg_op = 'UPDATE' then
     new.updated_at := now();
@@ -326,8 +326,8 @@ create policy privacy_zones_update_own on public.privacy_zones for update to aut
 create policy privacy_zones_delete_own on public.privacy_zones for delete to authenticated
   using (user_id = (select auth.uid()));
 create policy privacy_zones_no_anonymous on public.privacy_zones as restrictive for all to authenticated
-  using ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true)
-  with check ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true);
+  using (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true)
+  with check (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true);
 
 -- =============================================================================================
 -- emergency_contacts: third-party personal data; name, phone and relation only. Max 5.
@@ -381,8 +381,8 @@ create policy emergency_contacts_update_own on public.emergency_contacts for upd
 create policy emergency_contacts_delete_own on public.emergency_contacts for delete to authenticated
   using (user_id = (select auth.uid()));
 create policy emergency_contacts_no_anonymous on public.emergency_contacts as restrictive for all to authenticated
-  using ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true)
-  with check ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true);
+  using (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true)
+  with check (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true);
 
 -- =============================================================================================
 -- devices: one row per app install (push token for FCM). Registration goes through
@@ -418,5 +418,5 @@ create policy devices_update_own on public.devices for update to authenticated
 create policy devices_delete_own on public.devices for delete to authenticated
   using (user_id = (select auth.uid()));
 create policy devices_no_anonymous on public.devices as restrictive for all to authenticated
-  using ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true)
-  with check ((select (auth.jwt() ->> 'is_anonymous')::boolean) is not true);
+  using (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true)
+  with check (((select auth.jwt()) ->> 'is_anonymous')::boolean is not true);

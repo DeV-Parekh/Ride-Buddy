@@ -2,6 +2,7 @@ import { env, exports } from "cloudflare:workers";
 import { SignJWT, importJWK, type JWK } from "jose";
 import { clock } from "../../src/lib/clock";
 import { uuidv7 } from "../../src/lib/uuid";
+import { supabase } from "./fakes";
 
 // ---- time ---------------------------------------------------------------------------------
 
@@ -52,9 +53,11 @@ export async function signToken(claims: Record<string, unknown>, options: { expI
     .sign(privateKey);
 }
 
+/** A signed-in user. Like Supabase's signup trigger, this also creates their `profiles` row. */
 export async function newUser(name = "Rider"): Promise<TestUser> {
   userCounter++;
   const userId = uuidv7(Date.now());
+  supabase.table("profiles").push({ id: userId, display_name: name });
   const token = await signToken({ sub: userId, user_metadata: { full_name: name } });
   return { userId, name, token, ip: `10.0.${Math.floor(userCounter / 250)}.${userCounter % 250}` };
 }

@@ -535,9 +535,11 @@ export class GroupRide extends DurableObject<Env> {
 
   override async alarm(): Promise<void> {
     this.metrics.alarms++;
-    this.nextAlarmMs = null; // the alarm that is running has been consumed
     try {
       await this.load();
+      // The running alarm is consumed. Cleared after load(), which reads getAlarm(): whether
+      // that still reports the running alarm is a runtime detail we do not depend on.
+      this.nextAlarmMs = null;
       if (!this.ride) return;
       const now = clock.now();
       if (this.ride.status === "ACTIVE") this.tick(now);
@@ -547,6 +549,7 @@ export class GroupRide extends DurableObject<Env> {
       log.error("group_ride.alarm_failed", error, { groupRideId: this.ride?.id });
       this.invalidate();
       await this.load().catch(() => undefined);
+      this.nextAlarmMs = null;
     } finally {
       if (this.ride) await this.scheduleAlarm(clock.now()).catch((error) => log.error("group_ride.set_alarm_failed", error));
     }

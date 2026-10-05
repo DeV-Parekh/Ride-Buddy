@@ -10,6 +10,7 @@ import app.ridebuddy.core.math.Biquad
 import app.ridebuddy.core.math.BiquadCoefficients
 import app.ridebuddy.core.math.G0
 import app.ridebuddy.core.math.Mat3
+import app.ridebuddy.core.math.Quaternion
 import app.ridebuddy.core.math.Vec3
 import app.ridebuddy.core.math.wrapPi
 import app.ridebuddy.core.model.Confidence
@@ -48,7 +49,7 @@ internal class RidePipeline(private val config: RideConfig) {
     val eskf = AttitudeEskf()
     val axis = ForwardAxisEstimator(PlacementParams.of(Placement.UNKNOWN).axisForgettingS)
     val speed = SpeedFilter()
-    val lag = GnssLagEstimator()
+    val lag = GnssLagEstimator(config.gnssSpeedLagPriorS)
     val placementDetector = PlacementDetector(config.declaredPlacement)
     private val changeDetector = PlacementChangeDetector()
     val elevation = ElevationEstimator()
@@ -106,6 +107,7 @@ internal class RidePipeline(private val config: RideConfig) {
         private set
     private val rate = RateMonitor()
     private var lastGyroSampleNs = Long.MIN_VALUE
+    private var lastGyroVec: Vec3? = null
 
     // GNSS-derived quantities.
     private val pendingFixes = ArrayList<PendingFix>()
@@ -118,6 +120,7 @@ internal class RidePipeline(private val config: RideConfig) {
     private var gnssAccelStampNs = Long.MIN_VALUE
     private var courseRateYaw = Double.NaN
     private var lastAImu = Double.NaN
+    private var accelHoldS = 0.0
     private var courseRateStampNs = Long.MIN_VALUE
 
     // Live signal state.
@@ -128,6 +131,7 @@ internal class RidePipeline(private val config: RideConfig) {
     private var bodyYawUntilNs = Long.MIN_VALUE
     var bodyYawS = 0.0
         private set
+    private var bodyYawRunS = 0.0
     private val yawNoise = YawNoiseEstimator()
     private var prevLean = Double.NaN
     private var leanRate = 0.0
@@ -206,11 +210,12 @@ internal class RidePipeline(private val config: RideConfig) {
             val dt = (s.tNs - lastGyroNs) / 1e9
             if (dt > IMU_GAP_S) {
                 gyroGapS += dt
-                // The rotation during the gap is unknown: propagate one nominal step, then inflate the tilt.
-                if (dt > 1.0) eskf.inflateTilt(minOf(0.05 + 0.02 * dt, 0.5), 0.005)
+                gapPropagate(w, dt)
+            } else {
+                eskf.propagate(w, dt)
             }
-            eskf.propagate(w, minOf(dt, IMU_GAP_S))
         }
+        lastGyroVec = w
         lastGyroNs = s.tNs
         lastGyroSampleNs = s.tNs
         gyroCount++
@@ -218,7 +223,7 @@ internal class RidePipeline(private val config: RideConfig) {
         crash.onGyro(s.tNs, w - eskf.bias, if (eskf.initialised) eskf.down() else null)
         gyroSum += w
         gyroN++
-        if (!eskf.initialised) initWindow.addGyro(w)
+        if (!eskf.initialised) initWindow.addGyro(s.tNs, w)
     }
 
     fun onGnss(fix: GnssFix) {
@@ -270,6 +275,7 @@ internal class RidePipeline(private val config: RideConfig) {
         nextTickEndNs = tNs + tickNs
         clearBlocks()
         lastGyroNs = Long.MIN_VALUE
+        lastGyroVec = null
         lastAccelNs = Long.MIN_VALUE
         history.clear()
         pendingFixes.clear()
@@ -362,10 +368,19 @@ internal class RidePipeline(private val config: RideConfig) {
         axis.setForgettingTau(params.axisForgettingS)
 
         // 4. Speed filter mode and prediction.
-        val axisValid = axis.isValid && h != null
-        val xHat = if (axisValid) axis.estimate!!.rejectFrom(down!!).normalized() else null
+        val xHat = if (axis.isValid && down != null) axis.estimate!!.rejectFrom(down).normalized() else null
         val yawRaw = bikeYawRate(yawVertical, omega, down, xHat, prevLean)
-        val aImu = if (xHat != null) h!! dot xHat else Double.NaN
+        // A tick without accelerometer samples (delivery gap) holds the last forward acceleration for up to
+        // MAX_ACCEL_HOLD_S with inflated noise, instead of dropping the speed filter to GNSS-only (which would
+        // reset its bias state).
+        val held = h == null && xHat != null && !lastAImu.isNaN() && accelHoldS + dt <= MAX_ACCEL_HOLD_S
+        accelHoldS = if (held) accelHoldS + dt else 0.0
+        val aImu = when {
+            xHat != null && h != null -> h dot xHat
+            held -> lastAImu
+            else -> Double.NaN
+        }
+        val axisValid = !aImu.isNaN()
         val desired = if (axisValid) SpeedFilter.Mode.IMU_AIDED else SpeedFilter.Mode.GNSS_ONLY
         if (speed.mode != desired) {
             if (DEBUG) println("DBG mode -> $desired at ${(endNs - (startNs ?: 0)) / 1e9} axisSd=${axis.angleSdRad} scale=${axis.scale}")
@@ -375,7 +390,8 @@ internal class RidePipeline(private val config: RideConfig) {
         val axisSd = if (axisValid) axis.angleSdRad else Double.NaN
         val prevV = signals.speedMps.takeIf { it.isFinite() } ?: 0.0
         val misalignPsd = if (axisValid) axisSd * abs(prevV * (if (yawRaw.isNaN()) 0.0 else yawRaw)) else 0.0
-        val psd = sqrt(params.speedAccelPsd * params.speedAccelPsd + misalignPsd * misalignPsd)
+        val psd = sqrt(params.speedAccelPsd * params.speedAccelPsd + misalignPsd * misalignPsd) *
+            if (held) HELD_ACCEL_NOISE_FACTOR else 1.0
         speed.predict(dt, if (aImu.isNaN()) 0.0 else aImu, psd)
         lastAImu = aImu
         if (speed.mode == SpeedFilter.Mode.IMU_AIDED) flags = flags or TickFlags.MODE_IMU
@@ -428,6 +444,7 @@ internal class RidePipeline(private val config: RideConfig) {
             zeroRateOmegaSum += wMean
             zeroRateTicks++
             if (zeroRateTicks >= ZUPT_EVERY_TICKS) {
+                if (DEBUG) println("DBG zeroRate t=${(endNs - startNs!!) / 1e9} w=${zeroRateOmegaSum / zeroRateTicks.toDouble()}")
                 eskf.zeroRateUpdate(zeroRateOmegaSum / zeroRateTicks.toDouble(), 0.005)
                 zeroRateOmegaSum = Vec3.ZERO
                 zeroRateTicks = 0
@@ -451,16 +468,25 @@ internal class RidePipeline(private val config: RideConfig) {
             }
             prevALatRaw = aLatRaw
         }
+        // A head check lasts < 1 s. Implausible slews that keep re-triggering (a swinging bag) are body motion that
+        // cannot be removed by holding the last value: after MAX_BODY_YAW_HOLD_S the yaw is accepted again (the
+        // flag stays set so lean confidence remains LOW).
         val bodyYaw = endNs <= bodyYawUntilNs
+        bodyYawRunS = if (bodyYaw) bodyYawRunS + dt else 0.0
+        val holdYaw = bodyYaw && bodyYawRunS <= MAX_BODY_YAW_HOLD_S
         if (bodyYaw) {
             flags = flags or TickFlags.BODY_YAW
             bodyYawS += dt
         }
-        if (!yawInput.isNaN() && !bodyYaw) lastYawForLpf = yawInput
+        if (!yawInput.isNaN() && !holdYaw) lastYawForLpf = yawInput
         val yawRate = if (yawInput.isNaN()) Double.NaN else yawLpf.filter(lastYawForLpf)
-        val vSd = speed.speedSd
+        // The filter's own sd does not know how wrong the assumed GNSS lag may be: an error δτ biases the speed by
+        // ≈ a·δτ while accelerating (fully in GNSS-only mode, partly when the IMU carries the prediction).
+        val accelNow = abs(speed.acceleration(if (aImu.isNaN()) 0.0 else aImu))
+        val lagShare = if (speed.mode == SpeedFilter.Mode.IMU_AIDED) 0.5 else 1.0
+        val vSd = sqrt(sq(speed.speedSd) + sq(lagShare * lag.uncertaintyS * accelNow))
         val straightish = !yawRate.isNaN() && abs(yawRate) < 0.08
-        if (!yawRate.isNaN() && !v.isNaN() && v >= 5.0) yawNoise.onTick(dt, yawRate, straightish && !bodyYaw)
+        if (!yawRate.isNaN() && !v.isNaN() && v >= 5.0) yawNoise.onTick(dt, yawRate, straightish && !holdYaw)
         val tiltSd = if (eskf.initialised) eskf.horizontalTiltSd() else 0.2
         val yawSd = sqrt(
             sq(if (eskf.initialised) eskf.verticalBiasSd() else 0.02) + sq(yawNoise.sigma(params.bodyYawRate)) +
@@ -611,6 +637,21 @@ internal class RidePipeline(private val config: RideConfig) {
         return yawVertical - kotlin.math.tan(phi) * (omega dot right)
     }
 
+    /**
+     * Bridge an IMU delivery gap. The rotation during the gap was not measured: it is integrated with the mean of
+     * the rates on either side (linear interpolation), and the tilt covariance grows by the rotation that could have
+     * been missed — the rate change across the gap plus unmeasured body/vehicle motion (σ_gap·Δt).
+     * Gaps over [MAX_GAP_BRIDGE_S] are not integrated at all; the tilt is then re-learnt from the accelerometer.
+     */
+    private fun gapPropagate(w: Vec3, dt: Double) {
+        val prev = lastGyroVec ?: w
+        if (dt <= MAX_GAP_BRIDGE_S) eskf.propagate((prev + w) * 0.5, dt)
+        val rateSd = if (placementDetector.placement == Placement.MOUNTED) GAP_RATE_SD_MOUNTED else GAP_RATE_SD_BODY
+        val missed = minOf(0.5, dt * (rateSd + 0.5 * (w - prev).norm()))
+        eskf.addTiltVariance(missed * missed)
+        if (dt > MAX_GAP_BRIDGE_S) eskf.inflateTilt(minOf(0.05 + 0.02 * dt, 0.5), 0.005)
+    }
+
     private fun noGyroDown(f: Vec3, dt: Double): Vec3 {
         val n = f.norm()
         val dir = if (n > 1e-3) -f / n else Vec3.Z
@@ -725,22 +766,34 @@ internal class RidePipeline(private val config: RideConfig) {
         val gnssAccelFresh = !gnssAccel.isNaN() && lastTickEndNs - gnssAccelStampNs < 2_500_000_000L
         if (xHat == null) {
             // Bootstrap: accept only straight, steady motion where the vehicle acceleration is ≈ 0.
-            val steady = !yaw.isNaN() && abs(yaw) < 0.05 && abs(f.norm() - G0) < 0.5 &&
-                (if (gnssAccelFresh) abs(gnssAccel) < 0.3 else abs(f.norm() - G0) < 0.3)
+            // GNSS acceleration is a 1 s difference of lagged Doppler speeds, so it reports a pull-away 1–2 s late.
+            // |f| ≈ g₀ even at 2 m/s². The current horizontal specific force must therefore also be small: a real
+            // acceleration shows in |h| at once (pocket sway at rest or cruise stays below ≈ 0.5 m/s² after the 1 s
+            // low-pass). Without a fresh GNSS acceleration only a standstill is accepted.
+            val fix = gnss.lastFix
+            val gnssSlow = fix?.speedMps?.let { it < 0.5 } == true && lastTickEndNs - fix.tNs < 1_500_000_000L
+            val calmH = !hMagLpf.value.isNaN() && hMagLpf.value < BOOTSTRAP_MAX_H &&
+                f.rejectFrom(down).norm() < BOOTSTRAP_MAX_H_BLOCK
+            val stationary = (stillS >= 1.0 || gnssSlow) && max(0.0, speed.v) < 0.5
+            val steady = calmH && !yaw.isNaN() && abs(yaw) < 0.05 && abs(f.norm() - G0) < 0.5 &&
+                (if (gnssAccelFresh) abs(gnssAccel) < 0.3 else stationary)
             if (!steady) return
             val r = Mat3.IDENTITY.toMatrix() * iso
             val rz = Mat3.outer(down, down).toMatrix() * sq(VERTICAL_SIGMA)
-            eskf.accelUpdate(f, toMat3(r + rz))
+            val out = eskf.accelUpdate(f, toMat3(r + rz))
+            if (DEBUG) println("DBG boot t=${(lastTickEndNs - startNs!!) / 1e9} $out gnssA=$gnssAccel fresh=$gnssAccelFresh v=${speed.v} bias=${eskf.bias}")
             return
         }
         val yHat = down cross xHat
         val aLongComp = if (gnssAccelFresh) gnssAccel else 0.0
         val jerkLag = abs(signals.jerk.takeIf { it.isFinite() } ?: 0.0) * (lag.lagS + 0.75)
         val sigmaX2 = if (gnssAccelFresh) sq(0.15) + sq(jerkLag) + sq(0.3) else sq(2.0)
-        val aLatComp = if (yaw.isNaN()) 0.0 else v * yaw
+        // Centripetal acceleration at the phone, which rides h·sin φ inside the contact line's radius.
+        val phi = if (prevLean.isNaN()) 0.0 else LeanModel.chassisFromEffective(prevLean, NOMINAL_TYRE_K)
+        val aLatComp = if (yaw.isNaN()) 0.0 else v * yaw - yaw * yaw * params.phoneHeightM * kotlin.math.sin(phi)
         val yawSd = signals.yawSd.takeIf { it.isFinite() } ?: 0.02
         val sigmaY2 = sq(yaw.takeIf { it.isFinite() } ?: 0.0) * sq(speed.speedSd) + sq(v * yawSd) +
-            sq(LEVER_ARM_M * omegaDotH) + sq(0.1)
+            sq(LEVER_ARM_M * omegaDotH) + sq(0.1) + sq(yaw.takeIf { it.isFinite() }?.let { it * it * PHONE_HEIGHT_SD } ?: 0.0)
         val z = f - xHat * aLongComp - yHat * aLatComp
         val r = Mat3.IDENTITY.toMatrix() * iso +
             Mat3.outer(xHat, xHat).toMatrix() * sigmaX2 +
@@ -824,8 +877,9 @@ internal class RidePipeline(private val config: RideConfig) {
                         val xv = xHat.rejectFrom(ref).normalized()
                         leanAtt = atan2(d dot (ref cross xv), d dot ref)
                     }
+                    val headSpeedSd = sqrt(sq(sp.speedSd) + sq(0.5 * lag.uncertaintyS * abs(longAccel)))
                     out = out.copy(
-                        tNs = tickEnd, speedMps = v, speedSd = sp.speedSd, yawRate = yawRate, latAccel = aLat,
+                        tNs = tickEnd, speedMps = v, speedSd = headSpeedSd, yawRate = yawRate, latAccel = aLat,
                         latAccelSd = LeanModel.latAccelSd(v, yawRate, sp.speedSd, out.yawSd.takeIf { it.isFinite() } ?: 0.02),
                         leanKin = leanKin, leanKinSd = leanKinSd,
                         leanAtt = leanAtt, leanAttSd = if (leanAtt.isNaN()) Double.NaN else out.leanAttSd,
@@ -894,14 +948,23 @@ internal class RidePipeline(private val config: RideConfig) {
     companion object {
         var DEBUG = false
         const val IMU_GAP_S = 0.05
+        const val MAX_GAP_BRIDGE_S = 1.0
+        const val MAX_ACCEL_HOLD_S = 1.0
+        const val HELD_ACCEL_NOISE_FACTOR = 3.0
+        const val BOOTSTRAP_MAX_H = 0.8 // m/s², 1 s low-passed |h| (pocket sway stays below ≈ 0.5)
+        const val BOOTSTRAP_MAX_H_BLOCK = 1.0 // m/s², |h| of the 0.1 s update block (reacts to a pull-away at once)
+        const val GAP_RATE_SD_MOUNTED = 0.05 // rad/s of unmeasured rotation during a gap (estimate)
+        const val GAP_RATE_SD_BODY = 0.2 // rad/s: thigh/torso sway (research §11: ±3–5° at 0.5–2 Hz)
         const val NO_GYRO_AFTER_NS = 2_000_000_000L
         const val UPDATE_TICKS = 2
         const val ZUPT_EVERY_TICKS = 10
         const val JERK_TICKS = 4
         const val BODY_YAW_SLEW = 40.0 // m/s³: faster than any bike roll-in (≈ 10–25 m/s³)
         const val BODY_YAW_HOLD_NS = 500_000_000L
+        const val MAX_BODY_YAW_HOLD_S = 1.5 // a head check (≈ 0.6 s) plus the 0.5 s hold
         const val COURSE_MIN_SPEED = 5.0
         const val LEVER_ARM_M = 1.0
+        const val PHONE_HEIGHT_SD = 0.3 // m, uncertainty of PlacementParams.phoneHeightM
         const val VERTICAL_SIGMA = 1.0
         const val ACCEL_WHITE = 0.05
         const val VIB_FACTOR = 4.0
@@ -1070,9 +1133,11 @@ internal class RateMonitor {
 }
 
 /**
- * Selects a quasi-static window to initialise the attitude: 1 s with |ω̄| < 0.1 rad/s, ||f̄| − g₀| < 0.3 m/s² and
- * low accel spread (research §2.2). If none appears within 5 s, falls back to the mean of the last second with a
- * large initial uncertainty, letting the bootstrap updates converge.
+ * Selects a window to initialise the attitude (research §2.2). Accelerometer samples are expressed in the phone
+ * frame at the window start using the gyro-integrated rotation Δq(t), so a phone that sways or swings (a bag at a
+ * standstill) is averaged correctly; the mean down vector is then rotated into the current frame. A quasi-static 1 s
+ * window (|ω̄| < 0.1 rad/s, ||f̄| − g₀| < 0.3 m/s², low spread) gives a 5° initial tilt sd. If none appears within
+ * 5 s, the last second is used with a 20° sd and the bootstrap updates converge from there.
  */
 internal class InitWindow {
     private var firstNs = Long.MIN_VALUE
@@ -1082,16 +1147,24 @@ internal class InitWindow {
     private var n = 0
     private var gyroSum = Vec3.ZERO
     private var gyroN = 0
+    private var lastGyroNs = Long.MIN_VALUE
+    private var delta = Quaternion.IDENTITY // maps current phone-frame vectors to the window-start frame
 
     fun addAccel(t: Long, f: Vec3) {
         if (firstNs == Long.MIN_VALUE) firstNs = t
         if (windowStartNs == Long.MIN_VALUE) windowStartNs = t
-        sum += f
-        sq += f.normSq()
+        val inStart = delta.rotate(f)
+        sum += inStart
+        sq += inStart.normSq()
         n++
     }
 
-    fun addGyro(w: Vec3) {
+    fun addGyro(t: Long, w: Vec3) {
+        if (windowStartNs != Long.MIN_VALUE && lastGyroNs != Long.MIN_VALUE) {
+            val dt = (t - lastGyroNs) / 1e9
+            if (dt > 0 && dt <= RidePipeline.MAX_GAP_BRIDGE_S) delta = (delta * Quaternion.exp(w * dt)).normalized()
+        }
+        lastGyroNs = t
         gyroSum += w
         gyroN++
     }
@@ -1105,7 +1178,8 @@ internal class InitWindow {
         val timedOut = nowNs - firstNs >= 5_000_000_000L
         if ((quasiStatic || timedOut) && mean.norm() > 1.0) {
             val tilt = if (quasiStatic) 5.0 else 20.0
-            eskf.initialise(-mean, tilt * kotlin.math.PI / 180, 0.5 * kotlin.math.PI / 180)
+            val downNow = delta.inverseRotate(-mean)
+            eskf.initialise(downNow, tilt * kotlin.math.PI / 180, 0.5 * kotlin.math.PI / 180)
             return
         }
         windowStartNs = nowNs
@@ -1114,5 +1188,6 @@ internal class InitWindow {
         n = 0
         gyroSum = Vec3.ZERO
         gyroN = 0
+        delta = Quaternion.IDENTITY
     }
 }

@@ -18,6 +18,7 @@ import { authFailureLimiter, checkUserRate } from "./http/rateLimit";
 import { completeSegmentUpload, deleteRideSegments, presignSegmentDownload, presignSegmentUpload } from "./http/rawSegments";
 import type { RequestContext } from "./http/request";
 import { assertWebSocketUpgrade, forwardWebSocket } from "./http/websocket";
+import { runScheduled } from "./housekeeping/scheduled";
 import { clock } from "./lib/clock";
 import { ApiError, errorResponse, jsonResponse } from "./lib/errors";
 import { log } from "./lib/log";
@@ -122,5 +123,9 @@ export default {
       log.error("unhandled_error", error, { path: new URL(request.url).pathname });
       return errorResponse("INTERNAL", "internal error");
     }
+  },
+
+  async scheduled(controller: ScheduledController, env: Env): Promise<void> {
+    await runScheduled(controller.scheduledTime, env);
   },
 } satisfies ExportedHandler<Env>;

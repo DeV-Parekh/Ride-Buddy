@@ -237,7 +237,7 @@ internal class RideAnalyzer(
         val rigidMount = dominantPlacement() == Placement.MOUNTED && p.placementChanges == 0 && p.axis.isValid
         val sm = SpeedSmoother.smooth(tr, p.gnss.fixes, p.lag.lagS, if (rigidMount) p.axis.estimate else null)
         v = sm.speed
-        vSd = sm.speedSd
+        vSd = sm.speedSd.copyOf()
         val longRaw = DoubleArray(n)
         longSd = DoubleArray(n)
         for (i in 0 until n) {
@@ -249,12 +249,33 @@ internal class RideAnalyzer(
             }
         }
         longAccel = SignalPrep.zeroPhaseLowPass(SignalPrep.fillShortGaps(longRaw, (0.5 * hz).toInt()), 3.0, hz)
+        // Residual GNSS-lag uncertainty biases the speed by ≈ a·δτ while accelerating (see RidePipeline).
+        for (i in 0 until n) {
+            val a = longAccel[i]
+            if (vSd[i].isNaN() || a.isNaN()) continue
+            val share = if (sm.imuMode[i]) 0.5 else 1.0
+            vSd[i] = sqrt(sq(vSd[i]) + sq(share * p.lag.uncertaintyS * a))
+        }
 
-        // Yaw: body-motion spans (and 0.4 s before each, the detector is causal) are interpolated across.
+        // Yaw: short body-motion spans (head checks; plus 0.4 s before each, the detector is causal) are
+        // interpolated across. Longer spans are sustained body motion (a swinging bag) that interpolation cannot
+        // remove: the measured yaw is kept there and the span only lowers the lean confidence.
         bodyYawSpan = BooleanArray(n)
         val back = (0.4 * hz).roundToInt()
         for (i in 0 until n) if (tr.has(i, TickFlags.BODY_YAW)) for (k in max(0, i - back)..i) bodyYawSpan[k] = true
-        val yawIn = DoubleArray(n) { if (bodyYawSpan[it]) Double.NaN else tr.yawRaw[it] }
+        val interpolate = BooleanArray(n)
+        var i0 = 0
+        while (i0 < n) {
+            if (!bodyYawSpan[i0]) {
+                i0++
+                continue
+            }
+            var j = i0
+            while (j < n && bodyYawSpan[j]) j++
+            if ((j - i0) / hz <= MAX_INTERPOLATED_BODY_YAW_S) for (k in i0 until j) interpolate[k] = true
+            i0 = j
+        }
+        val yawIn = DoubleArray(n) { if (interpolate[it]) Double.NaN else tr.yawRaw[it] }
         yaw = SignalPrep.zeroPhaseLowPass(SignalPrep.fillShortGaps(yawIn, (3.0 * hz).toInt()), 1.5, hz)
         yawSd = DoubleArray(n) { tr.yawSd[it] }
 
@@ -793,6 +814,7 @@ internal class RideAnalyzer(
 
     companion object {
         const val MOUNT_MODEL_SD = 0.01
+        const val MAX_INTERPOLATED_BODY_YAW_S = 2.5
         const val DISTANCE_SCALE_SD = 0.003 // Doppler scale/latency/grade residual (research §4.3, estimate)
         const val MAX_RADIUS_M = 2000.0
         const val HIST_BIN_DEG = 5.0

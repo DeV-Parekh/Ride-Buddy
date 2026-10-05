@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { archiveRide, eventParties } from "../../src/group/archive";
+import { NIL_UUID, archiveRide, eventParties, scrubIds } from "../../src/group/archive";
 import type { MemberRecord, RideRecord } from "../../src/group/store";
 import { DEFAULT_CONFIG } from "../../src/group/limits";
 import type { StoredEvent } from "../../src/group/types";
@@ -19,17 +19,29 @@ function member(userId: string, joinOrder: number, extra: Partial<MemberRecord> 
   };
 }
 
+type Call = { method: string; url: string; body: unknown; prefer: string | undefined };
+
+/** A PostgREST stand-in that records writes and answers the profiles lookup. */
+function recordingClient(profiles: string[]): { client: SupabaseClient; calls: Call[] } {
+  const calls: Call[] = [];
+  const client = new SupabaseClient({
+    url: "https://p.supabase.co",
+    secretKey: "sb_secret_x",
+    fetchImpl: (async (url: string, init: RequestInit) => {
+      if (init.method === "GET") {
+        const wanted = /id=in\.\(([^)]*)\)/.exec(decodeURIComponent(String(url)))![1]!.split(",");
+        return Response.json(profiles.filter((id) => wanted.includes(id)).map((id) => ({ id })));
+      }
+      calls.push({ method: String(init.method), url: String(url), body: init.body ? JSON.parse(String(init.body)) : null, prefer: (init.headers as Record<string, string>).Prefer });
+      return init.method === "PATCH" ? Response.json([]) : new Response(null, { status: 201 });
+    }) as unknown as typeof fetch,
+  });
+  return { client, calls };
+}
+
 describe("archiveRide", () => {
   it("marks the ride ENDED, upserts members and inserts events idempotently, never writing erased users", async () => {
-    const calls: Array<{ method: string; url: string; body: unknown; prefer: string | undefined }> = [];
-    const client = new SupabaseClient({
-      url: "https://p.supabase.co",
-      secretKey: "sb_secret_x",
-      fetchImpl: (async (url: string, init: RequestInit) => {
-        calls.push({ method: String(init.method), url: String(url), body: init.body ? JSON.parse(String(init.body)) : null, prefer: (init.headers as Record<string, string>).Prefer });
-        return init.method === "PATCH" ? Response.json([]) : new Response(null, { status: 201 });
-      }) as unknown as typeof fetch,
-    });
+    const { client, calls } = recordingClient(["u1", "u2"]);
     const events: StoredEvent[] = [
       { sseq: 1, tsMs: 0, event: { kind: "member_joined", userId: "u1", displayName: "A", role: "LEADER", joinOrder: 1 } },
       { sseq: 2, tsMs: 1, event: { kind: "member_joined", userId: "u2", displayName: "B", role: "MEMBER", joinOrder: 2 } },
@@ -51,6 +63,34 @@ describe("archiveRide", () => {
       group_ride_id: "g1", sseq: 1, kind: "member_joined", actor_user_id: "u1", subject_user_id: "u1",
       payload: events[0]!.event, created_at: "1970-01-01T00:00:00.000Z",
     });
+  });
+
+  it("treats a member whose account was deleted (no profile) like an erased one and scrubs their id", async () => {
+    const { client, calls } = recordingClient(["u1"]);
+    const drift = { alertId: "a1", kind: "DRIFT" as const, subjectUserId: "u1", raisedBy: null, raisedAtMs: 0, details: { componentId: "u3", componentSize: 2 }, ackedBy: ["u3"], active: true };
+    const events: StoredEvent[] = [
+      { sseq: 1, tsMs: 0, event: { kind: "member_joined", userId: "u1", displayName: "A", role: "LEADER", joinOrder: 1 } },
+      { sseq: 2, tsMs: 0, event: { kind: "member_joined", userId: "u3", displayName: "Gone", role: "MEMBER", joinOrder: 2 } },
+      { sseq: 3, tsMs: 1, event: { kind: "alert_raised", alert: drift } },
+      { sseq: 4, tsMs: 2, event: { kind: "alert_acked", alertId: "a1", userId: "u3" } },
+    ];
+    await archiveRide(client, ride, [member("u1", 1), member("u3", 2)], events);
+    const memberRows = calls.find((c) => c.url.includes("group_ride_members"))!.body as Array<{ user_id: string }>;
+    expect(memberRows.map((m) => m.user_id)).toEqual(["u1"]);
+    const eventRows = calls.filter((c) => c.url.includes("group_ride_events")).flatMap((c) => c.body as Array<{ sseq: number; payload: unknown }>);
+    expect(eventRows.map((e) => e.sseq)).toEqual([1, 3]);
+    expect(JSON.stringify(eventRows)).not.toContain("u3");
+    expect((eventRows[1]!.payload as { alert: { details: { componentId: string }; ackedBy: string[] } }).alert).toMatchObject({
+      details: { componentId: NIL_UUID },
+      ackedBy: [NIL_UUID],
+    });
+  });
+});
+
+describe("scrubIds", () => {
+  it("returns the same object when nothing matches", () => {
+    const event = { kind: "member_online" as const, userId: "u1" };
+    expect(scrubIds(event, new Set(["u9"]))).toBe(event);
   });
 });
 

@@ -16,9 +16,11 @@
  * member, because single linkage re-links the rider as soon as the gap is ≤ T and would
  * otherwise report 0, collapsing the hysteresis band.
  * A raise needs the condition to hold continuously for `confirmMs`; a clear for
- * `clearConfirmMs`. State transitions for m only run while m's own fix is fresh
- * (age ≤ freshMs); with a stale fix m's timers freeze (neither advance nor reset). After a
- * clear, m cannot be raised again for `reraiseCooldownMs`.
+ * `clearConfirmMs`. Those timers accumulate only the time between evaluations in which m's
+ * own fix is fresh (age ≤ freshMs). While m's fix is stale, or m is not evaluated at all
+ * (offline, or fewer than 2 eligible riders), the timers freeze: they neither advance nor
+ * reset, so time spent in a tunnel never counts towards confirming a raise or a clear.
+ * After a clear, m cannot be raised again for `reraiseCooldownMs`.
  *
  * Known limitation: straight-line distance under-reads road separation on switchbacks, so it
  * can miss an alert but never produces a false one.
@@ -69,8 +71,12 @@ export interface DriftEvaluation {
 
 interface Track {
   drifted: boolean;
-  raiseSinceMs: number | null;
-  clearSinceMs: number | null;
+  /** How long the raise condition has held on fresh fixes; null while it does not hold. */
+  raiseHeldMs: number | null;
+  /** How long the clear condition has held on fresh fixes; null while it does not hold. */
+  clearHeldMs: number | null;
+  /** Time of the previous fresh evaluation; null after a frozen one (nothing to add yet). */
+  lastEvalMs: number | null;
   lastClearedMs: number | null;
 }
 
@@ -96,7 +102,10 @@ export class DriftDetector {
       (m): m is DriftMember & { pos: DriftPosition } =>
         m.connected && m.pos !== null && nowMs - m.pos.tsMs <= params.maxPosAgeMs,
     );
-    if (eligible.length < 2) return { distances, transitions: [] };
+    if (eligible.length < 2) {
+      this.freezeAll(new Set());
+      return { distances, transitions: [] };
+    }
 
     const n = eligible.length;
     const dist: number[][] = Array.from({ length: n }, () => new Array<number>(n).fill(0));
@@ -134,6 +143,7 @@ export class DriftDetector {
     }
 
     const transitions: DriftTransition[] = [];
+    const stepped = new Set<string>();
     for (let i = 0; i < n; i++) {
       const member = eligible[i]!;
       const root = find(i);
@@ -153,7 +163,8 @@ export class DriftDetector {
       distances.set(member.userId, distanceToGroupM);
 
       const ageMs = nowMs - member.pos.tsMs;
-      if (ageMs > params.freshMs) continue; // freeze this member's timers on a stale fix
+      if (ageMs > params.freshMs) continue; // stale fix: timers freeze (see freezeAll below)
+      stepped.add(member.userId);
 
       const raiseCondition =
         !inMain &&
@@ -172,7 +183,19 @@ export class DriftDetector {
         });
       }
     }
+    this.freezeAll(stepped);
     return { distances, transitions };
+  }
+
+  /**
+   * Members not stepped in this evaluation keep their held times but lose their reference
+   * time, so neither the frozen interval nor the gap up to the next fresh evaluation is
+   * counted: the condition was not observed on a fresh fix during that time.
+   */
+  private freezeAll(stepped: ReadonlySet<string>): void {
+    for (const [userId, track] of this.tracks) {
+      if (!stepped.has(userId)) track.lastEvalMs = null;
+    }
   }
 
   private step(
@@ -183,29 +206,32 @@ export class DriftDetector {
     params: DriftParams,
   ): "raise" | "clear" | null {
     const track = this.track(userId);
+    // Time since the previous fresh evaluation of this member (0 right after a freeze).
+    const dtMs = track.lastEvalMs === null ? 0 : Math.max(0, nowMs - track.lastEvalMs);
+    track.lastEvalMs = nowMs;
     if (!track.drifted) {
-      track.clearSinceMs = null;
+      track.clearHeldMs = null;
       if (!raiseCondition) {
-        track.raiseSinceMs = null;
+        track.raiseHeldMs = null;
         return null;
       }
-      track.raiseSinceMs ??= nowMs;
-      const confirmed = nowMs - track.raiseSinceMs >= params.confirmMs;
+      track.raiseHeldMs = track.raiseHeldMs === null ? 0 : track.raiseHeldMs + dtMs;
+      const confirmed = track.raiseHeldMs >= params.confirmMs;
       const cooledDown = track.lastClearedMs === null || nowMs - track.lastClearedMs >= params.reraiseCooldownMs;
       if (!confirmed || !cooledDown) return null;
       track.drifted = true;
-      track.raiseSinceMs = null;
+      track.raiseHeldMs = null;
       return "raise";
     }
-    track.raiseSinceMs = null;
+    track.raiseHeldMs = null;
     if (!clearCondition) {
-      track.clearSinceMs = null;
+      track.clearHeldMs = null;
       return null;
     }
-    track.clearSinceMs ??= nowMs;
-    if (nowMs - track.clearSinceMs < params.clearConfirmMs) return null;
+    track.clearHeldMs = track.clearHeldMs === null ? 0 : track.clearHeldMs + dtMs;
+    if (track.clearHeldMs < params.clearConfirmMs) return null;
     track.drifted = false;
-    track.clearSinceMs = null;
+    track.clearHeldMs = null;
     track.lastClearedMs = nowMs;
     return "clear";
   }
@@ -238,7 +264,7 @@ export class DriftDetector {
   private track(userId: string): Track {
     let track = this.tracks.get(userId);
     if (!track) {
-      track = { drifted: false, raiseSinceMs: null, clearSinceMs: null, lastClearedMs: null };
+      track = { drifted: false, raiseHeldMs: null, clearHeldMs: null, lastEvalMs: null, lastClearedMs: null };
       this.tracks.set(userId, track);
     }
     return track;

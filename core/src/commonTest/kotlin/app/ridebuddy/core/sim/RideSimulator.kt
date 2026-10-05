@@ -346,6 +346,7 @@ class RideSimulator(private val route: Route, private val o: SimOptions, seed: L
                     latAccel = if (crashNow != null) 0.0 else vhNow * vhNow * kappa,
                     distance = dist, lat = lat, lon = lon, alt = alt, placement = placement,
                 )
+                truth.downPhone.add(qEp.inverseRotate(Vec3.Z))
             }
 
             // ---- deliver everything that has arrived by now

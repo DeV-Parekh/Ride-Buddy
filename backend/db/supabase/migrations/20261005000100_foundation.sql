@@ -125,3 +125,18 @@ as $$
      and (p #>> '{}') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 $$;
 revoke execute on function private.is_uuid_text(jsonb) from public;
+
+-- Uniform double in [0, 1) from the CSPRNG behind gen_random_uuid() (pg_strong_random), unlike
+-- random(), whose xoshiro state is predictable from its outputs. Used where an attacker must not
+-- guess the value (privacy-zone masks). A v4 UUID's first 48 bits are random.
+create function private.random_unit() returns double precision
+language sql
+volatile
+set search_path = ''
+as $$
+  select ('x' || left(replace(pg_catalog.gen_random_uuid()::text, '-', ''), 12))::bit(48)::bigint
+         / 281474976710656.0::double precision
+$$;
+revoke execute on function private.random_unit() from public;
+-- Called by the (invoker) privacy-zone trigger, which runs as the inserting user.
+grant execute on function private.random_unit() to authenticated;

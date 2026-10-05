@@ -66,17 +66,24 @@ export async function presignSegmentUpload(c: RequestContext): Promise<Response>
   });
 }
 
-/** Lists every object under a prefix (R2 list pages hold up to 1,000 objects). */
-async function listAll(bucket: R2Bucket, prefix: string, maxPages: number): Promise<{ objects: R2Object[]; complete: boolean }> {
+/**
+ * Lists every object under a prefix (R2 list pages hold up to 1,000 objects), reading at most
+ * `maxPages` pages. `pages` is the number of list calls made (each one is a subrequest).
+ */
+async function listAll(
+  bucket: R2Bucket,
+  prefix: string,
+  maxPages: number,
+): Promise<{ objects: R2Object[]; complete: boolean; pages: number }> {
   const objects: R2Object[] = [];
   let cursor: string | undefined;
   for (let page = 0; page < maxPages; page++) {
     const result = await bucket.list({ prefix, cursor, limit: 1000 });
     objects.push(...result.objects);
-    if (!result.truncated) return { objects, complete: true };
+    if (!result.truncated) return { objects, complete: true, pages: page + 1 };
     cursor = result.cursor;
   }
-  return { objects, complete: false };
+  return { objects, complete: false, pages: maxPages };
 }
 
 export async function completeSegmentUpload(c: RequestContext): Promise<Response> {

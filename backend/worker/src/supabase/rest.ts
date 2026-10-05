@@ -68,6 +68,12 @@ export class SupabaseClient {
     await this.request("DELETE", `/rest/v1/${table}?${filter}`, undefined, { Prefer: "return=minimal" });
   }
 
+  /** Calls a PostgREST RPC (`public` schema function) with named arguments; returns its JSON result. */
+  async rpc<T>(fn: string, args: Row = {}): Promise<T> {
+    const response = await this.request("POST", `/rest/v1/rpc/${fn}`, args);
+    return (await response.json()) as T;
+  }
+
   /** Auth Admin API: deletes the user; user-owned rows cascade (CONTRACTS §10). 404 = already gone. */
   async deleteAuthUser(userId: string): Promise<void> {
     try {
