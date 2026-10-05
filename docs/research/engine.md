@@ -582,3 +582,54 @@ Search snippets only (page blocked or not fetched):
 
 Not verified anywhere in this session (stated from general knowledge, flagged in the text): Doze wake-lock handling for FGS uids (§1.2), ROM system-property names
 (§2.3), the extra ELM AT commands `ATS0`/`ATAT1`/`ATKW0`/`ATFI`/`ATSW`/`ATWM` (§7.2), K-line timing figures (§7.3), Kotlin's one-version-ahead metadata rule (§6), and all battery figures (§4.5).
+
+---
+
+## 12. Build notes (engine builder, 2026-10-05)
+
+What was built from this note, what changed during the build, and what was and was not verified. Code: `app/modules/ride-engine`
+(see its README for commands).
+
+### 12.1 R1–R10 as implemented
+
+| # | Implementation |
+|---|---|
+| R1 | Core `RbrReplay.restore`/`restoreStreaming` (CONTRACTS v1.7): two passes (each segment's earliest item time, then a k-way merge that loads a segment only when its items can come next). Same item order as the old replay (a test keeps the old implementation as the reference). **Measured**: a simulated 3.8 h ride (648 corners, 27 MB raw) replays in a child JVM with `-Xmx256m` in 12.9 s (core `StreamingReplayTest`) |
+| R2 | `largeHeap` via the config plugin; `low_memory` warning at 70 % / 85 % of `maxMemory`; heap logged every 10 min in `engine.log` |
+| R3 | Config plugin adds `maven { url = rootProject.file("../../core/build/engine-repo") … includeGroup 'app.ridebuddy' }` to the root `allprojects.repositories` (checked on a real `expo prebuild`; idempotent) |
+| R4 | Config plugin inserts `if (Application.getProcessName().endsWith(":engine")) return` after `super.onCreate()` and `super.onConfigurationChanged(…)` in the SDK 57 `MainApplication.kt` (checked on a real prebuild) |
+| R5 | IPC carries ids and small JSON only; `result.json`, journals, raw-ride lists and `reanalysis.json` are read from files by the main process. A 43-min simulated ride's `result.json` is 189 KB |
+| R6 | No AndroidX: framework `Notification.Builder`, own `ExportFileProvider`, `PendingIntent` flags, `LocationRequest` (API 31+) with a pre-31 fallback |
+| R7 | Wake lock kept (`RideBuddy:ride`, 4 h, renewed hourly). The no-wake-lock experiment is not built (Play-only concern) |
+| R8 | `satellitesUsed` from the `Location` extras, `GnssStatus` as fallback and as a 10 s `gnss_status` event (used/visible per constellation, top-4 C/N0, L5, IRNSS) |
+| R9 | Nothing assumes L5/NavIC/barometer; the barometer is recorded only if present |
+| R10 | `ElmTransport` interface; `BleElmTransport` built, SPP left for later |
+
+### 12.2 Found during the build
+
+1. **Recovery parity needed a core change.** After a kill gap longer than 10 s, core's stream merger treats the first resumed sample as an
+   implausible clock jump. The device logs that drop, but the replay of a logged drop does not set the merger's jump state, so the replay
+   then dropped another sample and the results differed (caught by core's restore-then-continue test). Fix: `RideProcessor.noteServiceRestart(tNs)`
+   moves the plausibility floor like a user resume; the replay applies `service_restarted` events at their time; the engine writes the event
+   first in the new segment and never feeds samples older than it.
+2. **Android 10 `LocationListener`**: `onStatusChanged`/`onProviderEnabled`/`onProviderDisabled` are abstract until API 29 and default from
+   API 30. Without an `onStatusChanged` override the framework would throw `AbstractMethodError` on Android 10. Found by compiling against
+   API 29's android-all; fixed.
+3. `registerGnssStatusCallback(Executor, …)` is API 30; API 29 uses the `Handler` overload.
+4. Event times given to core (pause, resume, accuracy, DTCs) are quantised exactly as the `.rbr` stores them (whole µs since the
+   segment's `t0BootNs`), and the ride's end is `max(END.lastTNs, newest applied item)`, mirroring the replay, so device = replay.
+5. Engine-side samples per hour: a simulated 43.5-min pocket ride wrote 5.5 MB in two segments (≈ 7.6 MB/h, inside CONTRACTS §6.5's 8–10 MB/h).
+
+### 12.3 Verification status
+
+| What | Where | Result |
+|---|---|---|
+| Core unchanged + additions | `cd core && ./gradlew check` | 153 tests, 0 failures (147 before + 6 new) |
+| Engine pure logic, OBD layer, session (synthetic and simulator rides, kill + recovery, finalize from disk, low storage, rollover) | `gradle -p app/modules/ride-engine/verify check` | 35 JUnit tests pass (same tests CI runs as `:ride-engine:testReleaseUnitTest`, plus simulator-based ones) |
+| Android code compiles | `verify` against `org.robolectric:android-all:15-robolectric-13954326` (API 35) | compiles, no warnings |
+| minSdk 29 | `verify` `compileApi29Kotlin` (API 29 android-all) | every remaining error is version-guarded or a harmless newer-API override (reviewed by hand) |
+| Expo module | `verify` against hand-written stubs of the Expo API (`verify/src/expoStubs`) | compiles; **the real Expo classes are only checked in CI** |
+| Config plugin | Jest + a real `expo prebuild` in a scratch copy | outputs as intended; second prebuild byte-identical; autolinking finds `:ride-engine` |
+| TS API, schemas, wrapper | the app's Jest (`data` project), `tsc`, ESLint `strictTypeChecked` | pass |
+| Gradle Android build (`:ride-engine` with AGP 8.12 / Gradle 9.3.1), manifest merge, D8, APK | CI only | **not verified here** (no Android SDK) |
+| Anything on a phone (FGS start, background survival, sensors at 200 Hz, HyperOS kills, BLE) | POCO X5 Pro field protocol (PHASE2_PLAN §5.2) | **not verified** |

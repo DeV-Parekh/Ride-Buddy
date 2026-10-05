@@ -32,7 +32,7 @@ const START_ERRORS: Partial<Record<EngineErrorCode, string>> = {
 /** Pre-ride sheet (research §7.3): bike, placement, live checks; Start is a 0.6 s hold. */
 export default function StartRideScreen() {
   const router = useRouter();
-  const { rideService, engine } = useServices();
+  const { rideService, engine, bridge } = useServices();
   const settings = useSettings().data;
   const setSetting = useSetSetting();
   const bikes = useBikes().data ?? [];
@@ -86,6 +86,7 @@ export default function StartRideScreen() {
     setError(null);
     try {
       await rideService.startRide({ bikeId: effectiveBike, selfTest: false });
+      await bridge.refreshActiveRide();
       haptic('confirm');
       router.replace('/ride/live');
     } catch (e) {

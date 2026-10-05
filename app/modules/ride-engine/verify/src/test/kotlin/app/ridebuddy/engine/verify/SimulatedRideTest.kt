@@ -81,6 +81,9 @@ class SimulatedRideTest {
             assertEquals(contract(f.json), contract(RideRecovery.envelope(replayed, false)))
             val segs = store.segmentFiles(rideId).map { RbrReader.read(it.readBytes()) }
             assertEquals(listOf("SEGMENT_ROLLOVER", "USER_STOP"), segs.map { it.end!!.endReason })
+            // `RB_EXPORT_RIDE=<dir>` keeps a copy of the ride folder (segments + ride.json + result.json) to try the
+            // developer's `gradle replay -Pdir=<dir>` on it.
+            System.getenv("RB_EXPORT_RIDE")?.let { target -> store.rideDir(rideId).copyRecursively(java.io.File(target), overwrite = true) }
             assertEquals(2, f.result.summary.rawSegments.count)
             assertTrue(f.result.corners.size > 50)
         } finally {

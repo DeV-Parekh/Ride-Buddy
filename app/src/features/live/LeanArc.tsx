@@ -29,8 +29,7 @@ export function LeanArc({ width, height }: { width: number; height: number }) {
   const cy = height - 8;
   const r = Math.min(width / 2 - 16, height - 24);
 
-  const arc = Skia.Path.Make();
-  arc.addArc({ x: cx - r, y: cy - r, width: 2 * r, height: 2 * r }, 180, 180);
+  const arc = Skia.PathBuilder.Make().addArc({ x: cx - r, y: cy - r, width: 2 * r, height: 2 * r }, 180, 180).build();
 
   // 0° lean points straight up; ±60° maps to ±90° on the dial.
   const toXY = (deg: number, radius: number) => {
@@ -39,27 +38,18 @@ export function LeanArc({ width, height }: { width: number; height: number }) {
     return { x: cx + radius * Math.cos(a), y: cy + radius * Math.sin(a) };
   };
   const needle = useDerivedValue(() => {
-    const p = Skia.Path.Make();
     const tip = toXY(lean.get(), r - 6);
-    p.moveTo(cx, cy);
-    p.lineTo(tip.x, tip.y);
-    return p;
+    return Skia.PathBuilder.Make().moveTo(cx, cy).lineTo(tip.x, tip.y).build();
   });
   const tickL = useDerivedValue(() => {
-    const p = Skia.Path.Make();
     const a = toXY(-maxL.get(), r - 14);
     const b = toXY(-maxL.get(), r + 10);
-    p.moveTo(a.x, a.y);
-    p.lineTo(b.x, b.y);
-    return p;
+    return Skia.PathBuilder.Make().moveTo(a.x, a.y).lineTo(b.x, b.y).build();
   });
   const tickR = useDerivedValue(() => {
-    const p = Skia.Path.Make();
     const a = toXY(maxR.get(), r - 14);
     const b = toXY(maxR.get(), r + 10);
-    p.moveTo(a.x, a.y);
-    p.lineTo(b.x, b.y);
-    return p;
+    return Skia.PathBuilder.Make().moveTo(a.x, a.y).lineTo(b.x, b.y).build();
   });
 
   return (

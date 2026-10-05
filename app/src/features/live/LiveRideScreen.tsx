@@ -47,12 +47,14 @@ export default function LiveRideScreen() {
   const [stopping, setStopping] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [focused, setFocused] = useState(false);
+  const [checked, setChecked] = useState(false);
 
   // Live metrics flow only while this screen is focused and the app is in the foreground.
   useFocusEffect(
     useCallback(() => {
       setFocused(true);
-      let release: (() => void) | null = AppState.currentState === 'active' ? bridge.subscribeLive() : null;
+      void bridge.refreshActiveRide().finally(() => setChecked(true));
+      let release: (() => void) | null = AppState.currentState !== 'background' ? bridge.subscribeLive() : null;
       const sub = AppState.addEventListener('change', (s) => {
         if (s === 'active' && !release) release = bridge.subscribeLive();
         if (s !== 'active' && release) {
@@ -117,6 +119,7 @@ export default function LiveRideScreen() {
   };
 
   if (!activeRide && !stopping) {
+    if (!checked) return <ThemeProvider scheme="dark">{null}</ThemeProvider>;
     return (
       <ThemeProvider scheme="dark">
         <NoRide onHome={() => router.replace('/')} />

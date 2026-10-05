@@ -1,4 +1,5 @@
 import { QueryClientProvider } from '@tanstack/react-query';
+import { act } from '@testing-library/react-native';
 import type { ReactNode } from 'react';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
@@ -46,4 +47,31 @@ export async function createTestApp(opts: { onboarded?: boolean } = {}): Promise
     );
   }
   return { services, engine, db, Wrapper };
+}
+
+/** All text in the rendered tree (for "no rankings / no speed" assertions). */
+export function collectText(node: unknown): string {
+  if (node == null || typeof node === 'boolean') return '';
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(collectText).join(' ');
+  if (typeof node === 'object' && 'children' in node) return collectText((node as { children: unknown }).children);
+  return '';
+}
+
+/** Retries an async assertion while advancing Jest's fake timers (renderRouter enables them). */
+export async function eventually(assertion: () => Promise<void> | void, tries = 50): Promise<void> {
+  let last: unknown;
+  for (let i = 0; i < tries; i++) {
+    try {
+      await assertion();
+      return;
+    } catch (e) {
+      last = e;
+      await act(async () => {
+        jest.advanceTimersByTime(20);
+        await Promise.resolve();
+      });
+    }
+  }
+  throw last;
 }

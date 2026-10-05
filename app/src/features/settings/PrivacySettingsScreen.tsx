@@ -90,14 +90,16 @@ export default function PrivacySettingsScreen() {
     <Screen header testID="privacy">
       <Stack.Screen options={{ title: 'Privacy & data' }} />
       <Card title="Consents">
-        <SwitchRow
+        {current ? (
+          <SwitchRow
           title="Record and store my rides"
           subtitle={recording ? 'Required to record. Withdrawing stops new rides; existing rides stay until you delete them.' : 'Withdrawn — rides cannot be recorded.'}
           value={recording}
           onChange={(v) => void record('ride_recording', v)}
           testID="consent-recording-toggle"
-        />
-        {sentryDsn() !== null ? <SwitchRow title="Anonymous crash reports" subtitle={CRASH_REPORTING_TEXT} value={crash} onChange={(v) => void record('crash_reporting', v)} /> : null}
+          />
+        ) : null}
+        {current && sentryDsn() !== null ? <SwitchRow title="Anonymous crash reports" subtitle={CRASH_REPORTING_TEXT} value={crash} onChange={(v) => void record('crash_reporting', v)} /> : null}
         {current?.ride_recording ? (
           <Text variant="caption" tone="text3">
             Notice {current.ride_recording.noticeVersion} · last change {formatRideDateTime(current.ride_recording.createdAt, null)}

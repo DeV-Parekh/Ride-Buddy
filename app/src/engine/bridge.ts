@@ -13,6 +13,8 @@ export interface EngineBridge {
   /** Live metrics only while a screen observes them (ref-counted); the engine sends 0 Hz otherwise. */
   subscribeLive(): () => void;
   refreshUnfinished(): Promise<void>;
+  /** Reads the engine's active ride into the store (after a start, or when a screen needs it now). */
+  refreshActiveRide(): Promise<void>;
 }
 
 /**
@@ -58,12 +60,7 @@ export function createEngineBridge(deps: { engine: () => RideEngineApi; rides: R
     },
 
     async sync() {
-      const e = deps.engine();
-      try {
-        deps.store().setActiveRide(await e.getActiveRide());
-      } catch (err) {
-        log(`getActiveRide failed: ${String(err)}`);
-      }
+      await bridge.refreshActiveRide();
       try {
         const { failed } = await deps.rides.drainPending();
         deps.store().setPersistError(failed[0]?.error ?? null);
@@ -71,6 +68,14 @@ export function createEngineBridge(deps: { engine: () => RideEngineApi; rides: R
         deps.store().setPersistError(err instanceof Error ? err.message : String(err));
       }
       await bridge.refreshUnfinished();
+    },
+
+    async refreshActiveRide() {
+      try {
+        deps.store().setActiveRide(await deps.engine().getActiveRide());
+      } catch (err) {
+        log(`getActiveRide failed: ${String(err)}`);
+      }
     },
 
     async refreshUnfinished() {

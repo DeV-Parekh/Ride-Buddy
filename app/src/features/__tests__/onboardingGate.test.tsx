@@ -1,4 +1,5 @@
 import { fireEvent, renderRouter, screen } from 'expo-router/testing-library';
+import { Slot } from 'expo-router';
 import { Text } from 'react-native';
 
 import { RootNavigator } from '@/features/boot/RootNavigator';
@@ -37,8 +38,7 @@ function routes(Wrapper: (p: { children: React.ReactNode }) => React.ReactNode) 
   };
 }
 
-// eslint-disable-next-line @typescript-eslint/no-require-imports
-const OnbLayout = () => (require('expo-router') as typeof import('expo-router')).Slot();
+const OnbLayout = () => <Slot />;
 
 describe('onboarding gate (Stack.Protected)', () => {
   it('shows onboarding until it is completed, then Home', async () => {

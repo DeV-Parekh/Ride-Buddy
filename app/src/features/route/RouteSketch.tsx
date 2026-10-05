@@ -16,13 +16,13 @@ export function RouteSketch({ points, height, corners, maxPoints = 1500, strokeW
   const project = width > 0 ? makeProjector(pts, width, height, strokeWidth * 3) : null;
   let path: SkPath | null = null;
   if (project && pts.length >= 2) {
-    const built = Skia.Path.Make();
+    const builder = Skia.PathBuilder.Make();
     pts.forEach((p, i) => {
       const q = project(p);
-      if (i === 0) built.moveTo(q.x, q.y);
-      else built.lineTo(q.x, q.y);
+      if (i === 0) builder.moveTo(q.x, q.y);
+      else builder.lineTo(q.x, q.y);
     });
-    path = built;
+    path = builder.build();
   }
   const start = project && pts[0] ? project(pts[0]) : null;
   const last = pts[pts.length - 1];

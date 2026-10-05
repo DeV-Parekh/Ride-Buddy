@@ -111,8 +111,8 @@ app/modules/ride-engine/
                                  `replay` task (ReplayRunner over a folder of .rbr → prints summary JSON)
 ```
 
-Engine Android dependencies: `app.ridebuddy:ridebuddy-core-jvm`, `kotlinx-coroutines-android`, `androidx.core:core-ktx`. No Google Play
-services (GPS_PROVIDER is framework). No OkHttp in Phase 2 (the live socket is Phase 3).
+Engine Android dependencies: `app.ridebuddy:ridebuddy-core-jvm`, `kotlinx-serialization-json`, `kotlinx-coroutines-android`. No AndroidX
+(framework APIs only, research R6), no Google Play services (GPS_PROVIDER is framework). No OkHttp in Phase 2 (the live socket is Phase 3).
 
 ### 1.2 TypeScript API (normative; `src/RideEngine.types.ts`)
 
@@ -263,7 +263,7 @@ export interface ObdStatus {
 |---|---|---|
 | `onLiveMetrics` | `LiveMetrics` (CONTRACTS §4, unchanged field names; the native payload is `{ json }`, parsed by the wrapper) | `liveRateHz` (default 5 Hz) **only while JS observes** (Expo `OnStartObserving`/`OnStopObserving` → IPC subscribe). 0 Hz otherwise |
 | `onRideState` | `{ rideId: string \| null; state: EngineState; previous: EngineState; reason: 'USER' \| 'RECOVERED' \| 'ERROR' \| 'LOW_STORAGE' \| null; atUtcMs: number }` | On every transition |
-| `onWarning` | `{ code: WarningCode; severity: 'info' \| 'warn' \| 'critical'; rideId: string; atUtcMs: number; details: Record<string, number \| string \| boolean> }` | On the edge (raise/clear), never repeated more than once per 30 s per code |
+| `onWarning` | `{ code: WarningCode; severity: 'info' \| 'warn' \| 'critical'; rideId: string \| null; atUtcMs: number; details: Record<string, number \| string \| boolean \| null> }` | On the edge (raise/clear), never repeated more than once per 30 s per code (§1.9) |
 | `onRideFinished` | `{ rideId: string }` | After `result.json` is durable. The app then calls `getRideResult` → persist → `acknowledgeRideResult` |
 | `onObdStatus` | `ObdStatus` | On change (flag on only) |
 
@@ -284,6 +284,9 @@ export interface ObdStatus {
 | `thermal` | `PowerManager.getCurrentThermalStatus() ≥ THERMAL_STATUS_SEVERE` | `status` |
 | `mock_location` | a fix had `isMock` | — |
 | `write_failed` | an IO error, or the IO queue > 8 MB | `error` |
+| `low_memory` | Java heap > 70 % (warn) / > 85 % (critical) of `maxMemory` (§1.9) | `usedMb`, `maxMb` |
+| `engine_lag` | sensor delivery lag p95 over 10 s > 500 ms (§1.9) | `p95LagMs` |
+| `engine_disconnected` | the main process lost the `:engine` process (sent by the module, `rideId` null; §1.9) | — |
 
 ### 1.4 Error codes
 
@@ -378,6 +381,24 @@ no scanning, no BLE permission prompt, the JS functions reject `FEATURE_DISABLED
 
 Crash detection (`crash_detection`, default off): the engine never acts on `crashCandidate` in Phase 2. It records core's events in the `.rbr`
 only. The UI shows "Crash detection — coming soon".
+
+### 1.9 Amendments from the engine build (2026-10-05, engine team; additive)
+
+- `RideResult` gains `selfTest: boolean` (the engine envelope = `WireJson.encodeRideResult` + `selfTest`), so results drained after a JS
+  restart still say whether they were self-checks. Missing in older files → `false`.
+- `WarningCode` gains `low_memory` (heap > 70 % warn / > 85 % critical, research R2), `engine_lag` (sensor delivery lag p95 > 500 ms) and
+  `engine_disconnected` (sent by the main-process module when the `:engine` process died; its `rideId` is `null`, so `WarningEvent.rideId`
+  is `string | null`). A condition warning (battery, power save, storage, thermal, location, permission, sensor rate, memory, lag) sends a
+  raise and, when the condition ends, the same code with `severity: 'info'` and `details.cleared: true`.
+- `reanalyzeRide(rideId, null)` replays without a baseline (null means "none", not "the ride's own").
+- Recovery calls core `RideProcessor.noteServiceRestart(tNs)` at the `service_restarted` event time and drops samples older than it
+  (CONTRACTS v1.7), so a recovered ride equals its replay. When the app becomes visible during a ride the module restarts the FGS from the
+  foreground (`REFRESH`), which restores while-in-use location after a background (sticky) restart.
+- The service, the export provider (framework `ExportFileProvider`, authority `${applicationId}.ridebuddy.export`), `<queries>` and the
+  permissions are declared in the module's own `AndroidManifest.xml` (merged into every build). The config plugin adds largeHeap,
+  allowBackup=false, the permissions (again, explicitly), the root-project core repository (R3) and the `MainApplication` process guard (R4).
+- `verify/` typechecks the Android code against Robolectric's plain `android-all` (API 35) and API 29 (minSdk floor report) and the Expo
+  module against stubs; AndroidX cannot be downloaded here (R6). The JS API is exported as `RideEngine` (instance) and `createRideEngine`.
 
 ---
 

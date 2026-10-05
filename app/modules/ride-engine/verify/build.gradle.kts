@@ -135,7 +135,9 @@ tasks.register("apiFloorReport") {
             commandLine(File(gradle.gradleHomeDir, "bin/gradle").path, "-p", projectDir.path, "compileApi29Kotlin", "--console=plain", "--continue")
             isIgnoreExitValue = true
         }
-        val errors = result.standardOutput.asText.get().lines().filter { it.startsWith("e: ") }
+        // Kotlin compile errors are printed on stderr by Gradle.
+        val text = result.standardOutput.asText.get() + "\n" + result.standardError.asText.get()
+        val errors = text.lines().filter { it.startsWith("e: ") }.distinct()
         println(errors.joinToString("\n").ifEmpty { "no API-29 compile errors" })
     }
 }
