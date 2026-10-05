@@ -88,6 +88,25 @@ export async function consumeQuota(env: Env, userId: string, request: import("..
   }
 }
 
+/** `group_ride_eligibility(p_user_id)` (backend/db, service role only): the rider's DPDP gates. */
+export interface Eligibility {
+  adultConfirmed: boolean;
+  groupLocationSharingConsent: boolean;
+  rawUploadConsent: boolean;
+}
+
+/** Reads the rider's age confirmation and consents in one subrequest; anything but `true` counts as not given. */
+export async function eligibilityOf(c: RequestContext): Promise<Eligibility> {
+  const row = await supabaseFor(c.env).rpc<Partial<Record<keyof Eligibility, unknown>> | null>("group_ride_eligibility", {
+    p_user_id: c.user.userId,
+  });
+  return {
+    adultConfirmed: row?.adultConfirmed === true,
+    groupLocationSharingConsent: row?.groupLocationSharingConsent === true,
+    rawUploadConsent: row?.rawUploadConsent === true,
+  };
+}
+
 export function wsUrlFor(env: Env, request: Request, groupRideId: string): string {
   const host = env.API_PUBLIC_HOST || new URL(request.url).host;
   return `wss://${host}/v1/group-rides/${groupRideId}/ws`;

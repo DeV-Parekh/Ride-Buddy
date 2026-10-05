@@ -47,6 +47,14 @@ describe("decodeClientFrame", () => {
     });
   });
 
+  it("accepts a style card's lean p95 up to π/2, the bound core and the database use", () => {
+    const share = (leanP95Rad: number) =>
+      decodeClientFrame(JSON.stringify({ ...valid.style_card_share, card: { bands: {}, brakingTiming: null, leanP95Rad } })).kind;
+    expect(share(1.55)).toBe("ok");
+    expect(share(Math.PI / 2)).toBe("ok");
+    expect(share(1.58)).toBe("malformed");
+  });
+
   it("rejects invalid JSON, non-objects and frames without a type", () => {
     expect(decodeClientFrame("{nope").kind).toBe("malformed");
     expect(decodeClientFrame("[1]").kind).toBe("malformed");

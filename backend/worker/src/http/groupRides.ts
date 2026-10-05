@@ -12,7 +12,7 @@ import { generateInviteCode, normalizeInviteCode } from "../group/inviteCode";
 import { CONFIG_BOUNDS, DEFAULT_CONFIG } from "../group/limits";
 import { ROLES } from "../group/types";
 import { eq, inList, UpstreamError } from "../supabase/rest";
-import { consumeQuota, readBody, rideStub, supabaseFor, wsUrlFor, type RequestContext } from "./request";
+import { consumeQuota, eligibilityOf, readBody, rideStub, supabaseFor, wsUrlFor, type RequestContext } from "./request";
 
 const createSchema = object({
   name: text({ min: 1, max: 60, truncate: true }),
@@ -45,14 +45,11 @@ function groupRideIdParam(c: RequestContext): string {
  * consent, read through the service-role function `group_ride_eligibility` (one subrequest).
  */
 async function assertEligibleForGroupRides(c: RequestContext): Promise<void> {
-  const eligibility = await supabaseFor(c.env).rpc<{ adultConfirmed?: unknown; groupLocationSharingConsent?: unknown }>(
-    "group_ride_eligibility",
-    { p_user_id: c.user.userId },
-  );
-  if (eligibility?.adultConfirmed !== true) {
+  const eligibility = await eligibilityOf(c);
+  if (!eligibility.adultConfirmed) {
     throw new ApiError("FORBIDDEN", "confirm that you are 18 or older to join group rides", { reason: "ADULT_CONFIRMATION_REQUIRED" });
   }
-  if (eligibility.groupLocationSharingConsent !== true) {
+  if (!eligibility.groupLocationSharingConsent) {
     throw new ApiError("FORBIDDEN", "allow live location sharing to join group rides", { reason: "CONSENT_REQUIRED" });
   }
 }

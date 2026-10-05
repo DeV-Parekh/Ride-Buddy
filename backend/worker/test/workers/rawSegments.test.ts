@@ -70,6 +70,21 @@ describe("raw upload guards (amendment A11)", () => {
     expect(unknown.status).toBe(409);
   });
 
+  it("signs nothing without a current raw_upload consent (CONTRACTS §8/§10 rawUploadConsent)", async () => {
+    const user = await newUser();
+    supabase.table("rides").push({ id: RIDE, user_id: user.userId });
+    supabase.eligibility.set(user.userId, { adultConfirmed: true, groupLocationSharingConsent: true, rawUploadConsent: false });
+    const refused = await api("POST", `/v1/rides/${RIDE}/raw-segments`, { user, body: body(0, 10) });
+    expect(refused.status).toBe(403);
+    expect(refused.body.error).toMatchObject({ code: "FORBIDDEN", details: { reason: "CONSENT_REQUIRED" } });
+    expect(refused.body.uploadUrl).toBeUndefined();
+    const rpc = supabase.requests.filter((r) => r.path === "/rest/v1/rpc/group_ride_eligibility");
+    expect(rpc.at(-1)!.body).toEqual({ p_user_id: user.userId });
+
+    supabase.eligibility.delete(user.userId);
+    expect((await api("POST", `/v1/rides/${RIDE}/raw-segments`, { user, body: body(0, 10) })).status).toBe(200);
+  });
+
   it("caps the bytes one user can presign per UTC day; re-signing the same segment does not count twice", async () => {
     const user = await newUser();
     supabase.table("rides").push({ id: RIDE, user_id: user.userId });

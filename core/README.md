@@ -17,27 +17,34 @@ the measured accuracy, and the limits.
 ```kotlin
 val processor = RideProcessor(RideConfig(rideId = uuidV7, bootToUtcOffsetNs = utcNs - elapsedRealtimeNanos))
 
-// Feed every sample as it arrives, in any order across streams (core reorders them):
+// Feed every sample as it arrives, in any order across streams (core reorders them). Each call returns a
+// SampleStatus: ACCEPTED, or why the sample was dropped (DUPLICATE, LATE, IMPLAUSIBLE_TIME, INVALID).
 processor.onAccel(AccelSample(tNs, x, y, z))          // m/s², phone frame, gravity included
 processor.onGyro(GyroSample(tNs, x, y, z))            // rad/s
 processor.onGnss(GnssFix(tNs, utcMs, lat, lon, …))    // Doppler speed/course and accuracies where available
 processor.onBaro(BaroSample(tNs, pressurePa))         // optional
 processor.onObd(ObdSample(tNs, signal, value))        // optional
+processor.onDtcs(listOf("P0123"))                     // OBD trouble codes → summary.obd.dtcsSeen
 processor.onAccuracy(SensorAccuracyEvent(tNs, SensorKind.GYRO, SensorAccuracy.UNRELIABLE))
 processor.onMag(…); processor.onAttitude(…)           // accepted, recorded by the engine, not used by core
 
 val live: LiveMetrics = processor.liveMetrics()       // poll at ≈ 10 Hz; cheap
 processor.pause(tNs); processor.resume(tNs)           // user pause (excluded from elapsed time)
 processor.crashStatus(); processor.cancelCrashAlert() // crash countdown UI
-val result: RideResult = processor.finish(endTNs)     // summary, corners, style profile and extras
+processor.noteSosSent()                               // the engine sent an SOS → summary.events.sosSent
+val result: RideResult = processor.finish(endTNs, rawSegmentCount) // summary, corners, style profile, extras
 ```
 
 - **Recording and replay must agree bit for bit.** The engine writes each sample to the `.rbr` file with
   `RbrWriter.addAccel(s)` and friends, which **return the sample as stored** (quantised to the file's resolution).
   It then passes that returned sample to the processor. Sensor-accuracy changes go through
   `RbrWriter.addAccuracy(e)` in the same way. Pause and resume are written as `user_pause` and `user_resume`
-  events. A replay of the files then gives exactly the same `RideResult` as the device
-  (tested in `ReplayRunnerTest`).
+  events, trouble codes with `RbrWriter.addDtcs` (event `obd_dtcs`) and a sent SOS as a `sos_sent` event.
+  - **Dropped samples.** When `on…` returns `LATE` or `IMPLAUSIBLE_TIME`, the engine calls
+    `RbrWriter.addRejection(stream, storedSample.tNs, status)`. These drops depend on the order the samples
+    *arrived* in, which the file does not record; the `sample_rejected` event makes the replay drop the same samples.
+  - A replay of the files then gives exactly the same `RideResult` as the device, including late and
+    future-stamped samples (tested in `ReplayRunnerTest`).
 - Optional `RideConfig` inputs:
   - `declaredPlacement`: a user declaration, used as a strong prior.
   - `accelMaxRangeMps2`: the accelerometer's maximum range, used to detect saturation.
@@ -62,15 +69,22 @@ val result: RideResult = processor.finish(endTNs)     // summary, corners, style
   (sensor noise and engine vibration included). The test bound is ≤ 12 MB/h.
 - **`RbrReader.read(bytes)`** is tolerant:
   - a truncated or corrupt record (CRC mismatch) ends the read and keeps everything before it;
+  - the CRC covers only the payload, so a record header is checked before anything is allocated: payload
+    ≤ 32 MiB, ≤ 65 536 samples, a size consistent with its codec (DEFLATE expands at most ≈ 1032:1), and enough
+    bytes for the declared rows. A corrupt header reads as truncated instead of exhausting memory;
   - unknown streams, codecs and extra columns are skipped;
   - a foreign file or a different major version throws `RbrFormatException`.
 - **Replay entry points:**
   - `RbrReplay.replay(segments, config)` is pure common code;
   - `ReplayRunner.replay(files)` and `ReplayRunner.replayDirectory(dir)` are the JVM wrappers.
 
-  Replay merges every segment in time order. It re-applies `user_pause`, `user_resume`, `service_restarted` and
-  `sensor_accuracy` events at their recorded times. `sensor_accuracy` lines have the form
-  `{"t":…,"type":"sensor_accuracy","sensor":"GYRO","accuracy":"UNRELIABLE"}`.
+  Replay merges every segment in time order. It re-applies `user_pause`, `user_resume`, `service_restarted`,
+  `sensor_accuracy`, `obd_dtcs` and `sos_sent` events at their recorded times, drops the samples named by
+  `sample_rejected` events, and passes the number of segments as `rawSegmentCount`. Event line forms:
+  - `{"t":…,"type":"sensor_accuracy","sensor":"GYRO","accuracy":"UNRELIABLE"}`;
+  - `{"t":…,"type":"sample_rejected","stream":"GNSS","sampleT":…,"reason":"LATE"}` (`sampleT` in µs since
+    `t0BootNs`);
+  - `{"t":…,"type":"obd_dtcs","codes":["P0123"]}` and `{"t":…,"type":"sos_sent"}`.
 
 ---
 
@@ -88,6 +102,18 @@ val result: RideResult = processor.finish(endTNs)     // summary, corners, style
 - **Determinism.** Ties are broken by a fixed stream priority, so any delivery order produces the same processing
   order. A sample older than what has already been released is dropped. It is counted in `droppedSamples()` and
   reported as `LATE_SAMPLES_DROPPED`.
+- **Implausible future timestamps.** The watermark follows the newest time seen, so a single sample stamped far in
+  the future (for example a BLE callback stamped with another clock) would make every later on-time sample "late".
+  In simulation one OBD sample an hour ahead used to drop 289 GNSS fixes and 68 % of the distance.
+  - A sample more than 10 s ahead of everything seen so far, and of the last `resume`, is dropped as
+    `IMPLAUSIBLE_TIME` and reported as `IMPLAUSIBLE_TIMESTAMPS_DROPPED`.
+  - A genuine discontinuity, such as every stream continuing after the service was stopped, is confirmed by the next
+    sample that agrees with the jump. That sample must come from another stream, or from the same stream when
+    nothing else arrived in between (a single-stream ride). Only the first sample after the jump is lost.
+  - More than an hour without any sample restarts the tick clock instead of iterating the empty ticks.
+- **Input hygiene.** `GnssSanitizer` turns non-finite or impossible optional GNSS fields into "not reported": NaN or
+  infinite values, altitudes outside −1 to 10 km, and negative accuracies. One bad value can no longer make the
+  summary unserialisable. A fix without a valid position is dropped (`INVALID`).
 - **Controls.** Pause, resume and sensor-accuracy changes are queued and applied *at their time*: only once every
   stream has passed it. So a GNSS fix taken before a pause but delivered after it still counts, and a replay
   matches the device.
@@ -101,6 +127,10 @@ val result: RideResult = processor.finish(endTNs)     // summary, corners, style
     - During IMU gaps of up to 1 s the last forward acceleration is held, with 3× noise.
   - **Rate changes.** A `RateMonitor` uses the *median* inter-sample interval over 5 s. Delivery below 50 Hz sets
     `LOW_IMU_RATE` for exactly the affected ticks.
+  - **Pauses.** A user pause is not a GNSS gap: paused time is excluded from `gnssGapS`, from `GNSS_GAP_TUNNEL` and
+    from the GNSS-gap cap, and the reported IMU rates count only recording time. A ride stopped while paused adds
+    the open pause to `userPausedS`, so `endedAt − startedAt = elapsedS + userPausedS`. No distance chord is drawn
+    across a pause.
 
 The committed pipeline runs a 20 Hz tick (`liveTickHz`). Each tick it computes block means of the specific force f
 and angular rate ω, and the within-tick vibration variance. It then writes one `RideTrace` row (≈ 90 bytes) for
@@ -288,7 +318,13 @@ All thresholds are provisional, and the `crash_detection` flag stays off until v
 | Trigger: free fall | \|f\| ≤ 0.3 g₀ for ≥ 0.15 s |
 | Confirm (within 10 s) | Speed collapse (< 1.5 m/s for 4 s, having been ≥ 15 km/h within 3 s before) **and** severity: a tumble; or a free fall or strong impact (≥ 6 g₀ or clipped) followed by ≥ 45° between riding and rest orientation; or a strong impact plus a stop harder than any brake (≥ 1.2 g) |
 | Rest orientation | Mean down vector while the phone is rotationally quiet (0.5 s low-passed rate < 0.3 rad/s) after settling for 1 s |
-| Countdown | No riding motion for 15 s → `crashCandidate = true`; resumed riding (≥ 2 m/s) cancels |
+| Countdown | No riding motion for 15 s → `crashCandidate = true` and a 30 s countdown, then ALERT |
+| Resumed riding | Before the countdown, any riding motion (≥ 2 m/s) cancels. During the countdown or after ALERT, ≥ 15 km/h held for 5 s cancels (`RIDING_RESUMED`) and re-arms detection |
+
+The countdown cancel needs *sustained* riding speed. A rider who picked the bike up and rode off without hearing the
+alarm must not trigger an SOS, while a Doppler spike or a bystander jogging with the phone must not silence one.
+Cancelling after ALERT does not retract an SOS that was already sent. The engine decides what to tell the contacts:
+"the phone is moving again" (it could also be in an ambulance).
 
 **False positives this rejects:**
 
@@ -305,7 +341,9 @@ All thresholds are provisional, and the `crash_detection` flag stays off until v
   - lean held for 0.5 s;
   - accelerations held for 0.2 s.
 
-  A single-sample spike never becomes a maximum.
+  A single-sample spike never becomes a maximum. Each maximum keeps the strictest confidence cap of the window that
+  set it, so a maximum recorded while the IMU was unreliable stays LOW after the IMU recovers.
+- The live distance sd accumulates the dead-reckoned GNSS gaps exactly as post-ride (§3, contract interpretation 10).
 
 ### 2.10 Sensor accuracy
 
@@ -327,7 +365,8 @@ better accuracy is reported. Accuracy changes of other sensors are ignored.
 5. Builds the outputs below.
 
 Confidence is the minimum of the metric rule (CONTRACTS §3.2, `ConfidenceRules`) and the caps that apply at that
-tick (placement unsettled, GNSS gap, low IMU rate, IMU unreliable, mock).
+tick (placement unsettled, GNSS gap, low IMU rate, IMU unreliable, mock; `TickFlags.cap`). For a value taken over a
+window, such as an apex region or an event, the strictest cap in the window applies.
 
 ### 3.1 Corners — `CornerDetector`
 
@@ -340,7 +379,16 @@ tick (placement unsettled, GNSS gap, low IMU rate, IMU unreliable, mock).
 - **Apex** is the point of maximum curvature κ = |ψ̇|/v. On a plateau (κ ≥ 0.95·κ_max) it is the centre of the
   longest run.
 - **Minimum heading change** is |Δψ| ≥ 0.35 rad (20°), so lane changes are not corners.
-- **Radius** = v/|ψ̇| at the apex. It is null above 2000 m.
+- **Apex values are averaged over the apex region.** The region is the contiguous run around the maximum of κ
+  computed from the yaw rate low-passed at 0.5 Hz, where κ ≥ 0.8·κ_max.
+  - Why: the apex tick is chosen where the measured κ is largest, and kinematic lean comes from the same yaw rate.
+    Reading the lean at that tick therefore selected the noise and read about 3° too high in a pocket.
+  - **Apex lean** is the mean KINEMATIC lean over the region, with the mean sd and the strictest confidence in it.
+    ATTITUDE lean (mounted) is independent of the yaw noise, so the apex tick's value is used.
+  - **Radius** = v̄/|ψ̄̇| over the region, with a 2 % model term added to its sd. It is capped at 2000 m with LOW
+    confidence.
+- **Corner max lean** is the largest lean sustained for 0.75 s inside the corner (the same definition as the ride's
+  max lean), and never less than the apex lean. The single-tick maximum was biased by the noise, like the apex.
 
 ### 3.2 Braking and acceleration events — `LongitudinalEvents`, `BrakingPatterns`
 
@@ -377,8 +425,16 @@ where x₅₀ is the value that scores 50. A smaller (smoother) x is better. **S
 **Bands and confidence.**
 
 - Bands: EXCELLENT ≥ 80, GOOD ≥ 60, otherwise FAIR or DEVELOPING (`TraitBand.of`).
-- Confidence depends on the basis count: HIGH ≥ 20, MEDIUM ≥ 8, otherwise LOW, which is shown as an early
-  estimate.
+- Confidence is the basis-count rule (HIGH ≥ 20, MEDIUM ≥ 8, otherwise LOW, shown as an early estimate), capped by
+  CONTRACTS §3.2:
+  - the data quality of the events behind the trait, taking the cap that at least 75 % of them reach
+    (`StyleProfileBuilder.eventCap`; each corner and event carries the strictest tick cap in its span);
+  - mock location: LOW;
+  - placement: in a bag, lean-based traits (cornering, consistency) are LOW and the others at most MEDIUM;
+    a placement never recognised gives at most MEDIUM.
+
+  `overallSmoothness` takes the strictest cap of its parts. Group highlights (CONTRACTS §5.4) need ≥ medium, so a
+  mock or broken-IMU ride cannot earn one.
 - The x₅₀ constants are **provisional** engineering estimates and must be calibrated on recorded rides.
 
 ### 3.4 Fatigue — `FatigueAnalyzer`
@@ -391,11 +447,18 @@ where x₅₀ is the value that scores 50. A smaller (smoother) x is better. **S
 
   Speed is used only as a stratifier, so ending a ride in city traffic does not read as fatigue.
 - **Smoothness change:** δ_smooth = Σ w·(median_last − median_first)/median_first, with w = min(n_first, n_last).
-- **Significance:** a one-sided Mann–Whitney U test on the stratum-normalised scores.
-  - MEDIUM: p < 0.05 and ≥ 8 events per third.
-  - HIGH: p < 0.01 and ≥ 20 events per third.
-- **Consistency change:** δ_consistency compares the entry-speed CV within corner classes.
-- **Detected** when either delta ≤ −10 % at ≥ MEDIUM confidence.
+- **Its significance:** a one-sided Mann–Whitney U test on the stratum-normalised scores.
+- **Consistency change:** δ_consistency compares the entry-speed CV within corner classes that have ≥ 5 corners in
+  each third.
+- **Its own significance:** a one-sided Mann–Whitney U test on |ln v_entry − class-third median|. This is a scale
+  test in the spirit of Brown–Forsythe. A CV from 3 corners has a ≈ 50 % relative standard error, so without its own
+  test sampling noise alone could flag fatigue at HIGH confidence.
+- **Confidence of each delta:** MEDIUM with p < 0.05 and ≥ 8 observations per third, HIGH with p < 0.01 and ≥ 20.
+- **Detected** when a delta ≤ −10 % is itself significant at ≥ MEDIUM; `confidence` is then that delta's
+  confidence.
+- **Not detected:** `confidence` says how well "steady" is supported. It is MEDIUM with ≥ 8 and HIGH with ≥ 20
+  events per third, and LOW when a smaller decline is significant anyway or a ≥ 10 % decline is not significant.
+  `STEADY_THROUGHOUT` needs ≥ MEDIUM.
 - **Onset** = the first lower-CUSUM alarm (k = 0.5σ, h = 4σ) on the standardised per-event series.
 - The UI must word a detection as "smoothness dropped late in the ride", not as a medical statement.
 
@@ -412,8 +475,14 @@ where x₅₀ is the value that scores 50. A smaller (smoother) x is better. **S
 
 **History profiles.** `StyleAggregator` builds ROLLING_30D and ALL_TIME profiles:
 
-- Trait scores are basis-weighted means of the per-ride scores.
-- `progress` holds the deltas against the previous 30-day window.
+- Trait scores are basis-weighted means of the per-ride scores. A ride whose trait was capped for data quality keeps
+  that cap: the combined trait takes the cap reached by 75 % of the basis.
+- Only rides of the newest `coreVersion` in the window are combined, because the x₅₀ constants are versioned with it.
+  To keep older rides after a core upgrade, the engine re-derives their profiles from the `.rbr` files with
+  `RbrReplay`. The profile's `coreVersion` is the version whose scores it combines.
+- `progress` holds the deltas against the previous 30-day window. For ALL_TIME it holds the deltas against the
+  all-time profile as it was 30 days ago.
+- `IMPROVED_VS_BASELINE` and `DECLINED_VS_BASELINE` need the trait at ≥ MEDIUM, as for a single ride.
 - Everything compares the rider with their own past. **No cross-rider comparison exists anywhere.**
 
 **Insights** come from a closed key set and never mention a speed value or praise going faster or leaning further:
@@ -459,6 +528,7 @@ route fits in ≤ 2000 points. Rejected positions are excluded.
 | `GNSS_OUTLIERS_REJECTED` | ≥ 1 % of positions failed the plausibility gate |
 | `MOCK_LOCATION` | Mock GNSS: everything is LOW and crash detection is off |
 | `BODY_MOTION_YAW_SUPPRESSED` | Head-check yaw transients were held out of the yaw rate |
+| `IMPLAUSIBLE_TIMESTAMPS_DROPPED` | Samples stamped implausibly far ahead of every other stream were dropped (§2.1) |
 
 ---
 
@@ -489,7 +559,8 @@ Three seeds each, from `RB_SURVEY=turn,twisty RB_SEEDS=3 ./gradlew jvmTest --tes
 
 ### 4.1 Twisty road (three seeds; ranges over seeds)
 
-**Lean, RMS in steady corners after 60 s.** BAG carries no tolerance; see §5.
+**Lean, RMS in steady corners after 60 s.** These figures cover only *steady* corners: truth |φ| ≥ 8.6° and changing
+by < 0.6° over ±0.5 s. BAG carries no tolerance; see §5.
 
 | Placement (lean method) | Post-ride | Live | Test tolerance (post-ride) |
 |---|---|---|---|
@@ -497,6 +568,21 @@ Three seeds each, from `RB_SURVEY=turn,twisty RB_SEEDS=3 ./gradlew jvmTest --tes
 | THIGH (KINEMATIC) | 0.95–1.97° | 2.3–2.6° | ≤ 2.0° |
 | JACKET (KINEMATIC) | 1.54–2.74° | 1.8–3.2° | ≤ 3.0° |
 | BAG (KINEMATIC) | 6.9–12.2° | 9.0–13.7° | never HIGH |
+
+**Lean over all moving ticks** (≥ 6 m/s, after 60 s, roll-in, roll-out and straights included; post-ride):
+MOUNTED 0.32–0.62°, THIGH 1.74–2.27°, JACKET 1.76–2.56°. The test bounds are 1.0°, 3.0° and 3.5°.
+
+**Per-corner values** (36 corners × 3 seeds per placement, post-ride; `perCornerValuesAreUnbiasedAndHonest`)
+
+| Placement | Apex lean bias / RMS | Max lean bias / RMS | Apex speed RMS | Radius RMS |
+|---|---|---|---|---|
+| MOUNTED | −0.02° / 0.68° | +0.01° / 0.50° | 0.09 m/s | 1.2 % |
+| THIGH | −0.58° / 1.75° | −0.24° / 0.90° | 0.18 m/s | 2.2 % |
+| JACKET | −0.08° / 1.97° | +0.52° / 1.58° | 0.21 m/s | 6.3 % |
+
+- Before the apex-region and sustained-maximum fixes, pocket apex and max lean read 2–4° high.
+- The tests assert |bias| ≤ 1°, RMS within the placement's lean target, and ≤ 8 % of corners beyond 2 sd. They also
+  assert apex speed RMS ≤ 0.3 m/s, radius RMS ≤ 10 %, and ≥ 90 % of radii within 2 sd.
 
 **Speed, distance and longitudinal acceleration**
 
@@ -597,14 +683,24 @@ The maximum left and right lean is within 2.5° of the truth, and signs follow t
   - tip-overs below 15 km/h are not detected, by design;
   - the peak acceleration is a lower bound when the accelerometer clipped.
 - **Magnetometer and OS rotation vector** are recorded but not used.
+- **Live maxima** use a 0.5 s sustain window (post-ride uses 0.75 s for lean), so a pocket's live max lean can still
+  read a little high. The post-ride summary is the reference.
+- **Corner repeats are not matched by location.** CONTRACTS §5.3 lets a ROLLING `cornerConsistency` also count
+  repeated passes over the same corner (within 25 m of apex). `StyleAggregator` combines per-ride profiles, which
+  carry no apex positions, so this is not implemented yet.
+- **Cornering smoothness and speed level.** The corner score maps the RMS lean rate and RMS lateral jerk, which
+  CONTRACTS §5.3 lists as dynamics. On the *same* road both grow roughly with v³ (lateral jerk = v³·dκ/ds), so a
+  slower pass scores smoother. Normalising by each corner's own scale (for example lean-rate RMS × duration / peak
+  lean) would remove this. It changes the trait's meaning and its x₅₀ constants, so it is left for the calibration on
+  recorded rides.
 - **No Android or other non-JVM target** is configured or built in this workspace.
 
 ---
 
 ## 6. Contract interpretations
 
-These are decisions taken where the brief or the contracts were silent or ambiguous. `docs/CONTRACTS.md` was not
-modified.
+These are decisions taken where the brief or the contracts were silent or ambiguous. The only change to
+`docs/CONTRACTS.md` is the additive v1.5 (item 11).
 
 1. **Package name.** The package is `app.ridebuddy.core`, the project's application id. The brief's `com.*`
    examples are illustrative.
@@ -626,6 +722,15 @@ modified.
    that errors beyond twice that limit are rare (§4.1), not that every HIGH value is within the limit.
 9. **Sensor accuracy.** An `UNRELIABLE` accelerometer or gyroscope applies an additional cap: IMU metrics are at
    most LOW. Confidence is the minimum over all caps, so a stricter cap stays contract-compliant.
+10. **GNSS-gap cap on cumulative metrics.** For distance and average speeds the gap is applied through the
+    uncertainty. Each gap adds (Σ σ_v·dt)² to the distance variance, live and post-ride, so the confidence drops
+    exactly as far as the gap makes the value uncertain. A literal whole-ride window would cap the distance of a
+    3-hour ride at LOW because of one 4 s gap under a flyover, which would misstate a value known to better than
+    0.1 %. Instantaneous and windowed metrics (speed, lean, accelerations, corners, maxima) take the cap literally.
+11. **Engine-facing additions** (CONTRACTS v1.5):
+    - `on…` return a `SampleStatus`;
+    - `onDtcs`, `noteSosSent` and `finish(endTNs, rawSegmentCount)`;
+    - the `.rbr` event types `sample_rejected`, `obd_dtcs` and `sos_sent`.
 
 ---
 
@@ -638,12 +743,13 @@ assertion message.
 |---|---|
 | `math/MathTest` | Quaternions, geodesy, filters, statistics, ISO time, deterministic random |
 | `estimation/EstimationTest` | ESKF (static, coordinated-turn trap control with a non-adaptive filter), forward axis, speed filter and lag, merger, placement, elevation |
-| `events/CrashDetectorTest` | The state machine on synthetic signals |
+| `events/CrashDetectorTest` | The state machine on synthetic signals, including riding away during the countdown or after an alert |
 | `analysis/AnalysisTest` | Corner detector, braking patterns, longitudinal events, scoring, fatigue, style aggregation, insights, route simplifier |
 | `rbr/RbrTest` (`RbrBytesTest`, `RbrRoundTripTest`) | CRC32, varints, DEFLATE, exact round trip, quantisation bound, truncation, corruption, unknown streams, size budget |
-| `scenario/*` | End-to-end simulated rides: twisty-road accuracy, steady turns, GNSS robustness, stream robustness, crashes, elevation and placement, style |
+| `scenario/*` | End-to-end simulated rides: twisty-road accuracy (steady, all-moving and per-corner), steady turns, GNSS robustness, stream robustness (pauses, unreliable IMU caps), input hygiene (non-finite GNSS fields, future timestamps), crashes, elevation and placement, style |
 | `jvmTest/contract/ContractShapeTest` | Parses the JSON examples of CONTRACTS §5.1–5.3 into the models and checks the §4 LiveMetrics fields |
-| `jvmTest/rbr/ReplayRunnerTest` | Device vs replay from multi-segment files with pause, resume and accuracy events: identical result |
+| `jvmTest/contract/CrossModuleFixtureTest` | Regenerates the `submit_ride` / `upsert_style_profile` payloads of four simulated rides and checks that `docs/fixtures/core-payloads.v1.json` still has their JSON shape. The DB suite `160_core_fixture` replays that file through the real RPCs. After an intended output change: `RB_UPDATE_FIXTURES=1 ./gradlew jvmTest --tests '*CrossModuleFixtureTest*'`, then re-run `backend/db/harness/run-tests.sh` |
+| `jvmTest/rbr/ReplayRunnerTest` | Device vs replay from multi-segment files with pause, resume and accuracy events, and with late and future-stamped samples, trouble codes and an SOS: identical result |
 
 `jvmTest/sim/SimSurvey` is a development tool, not an assertion suite. It does nothing unless `RB_SURVEY` is set:
 

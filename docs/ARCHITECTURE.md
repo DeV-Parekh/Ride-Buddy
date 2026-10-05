@@ -1,6 +1,6 @@
 # Ride Buddy — Architecture
 
-Status: v1 baseline, 2026-10-05. Owner: Architect. Companion document: [CONTRACTS.md](CONTRACTS.md). Where the two disagree, CONTRACTS.md wins for wire/data formats, and this file wins for responsibilities and boundaries.
+Status: v1 baseline, 2026-10-05 (budget table and testing updated after the Phase 1 integration review). Owner: Architect. Companion document: [CONTRACTS.md](CONTRACTS.md). Where the two disagree, CONTRACTS.md wins for wire/data formats, and this file wins for responsibilities and boundaries.
 
 Ride Buddy is an India-first motorcycle ride-analytics and group-ride app. It is Android first, with iOS later. It works on any bike, using only the phone's sensors. The phone is usually in the rider's pocket, in an unknown orientation that can change.
 
@@ -124,17 +124,18 @@ Reference ride: 15 riders, 4 h moving and 1 h stopped, per group ride.
 | Resource | Free allowance | Usage per reference ride | Headroom |
 |---|---|---|---|
 | DO requests (incoming WS messages ÷ 20, plus HTTP and alarms) | 100,000/day | pos: 15 × (14,400 + 720) ≈ 226,800 msgs → 11,340. Alarms: 1,800. Other: <500. Total ≈ 13.7k | about 7 group rides per day |
-| DO duration | 13,000 GB-s/day | Active ~5 h × 128 MB ≈ 2,300 GB-s | about 5 rides per day |
-| DO SQLite rows written | 100,000/day | Events ~200, position snapshots (1 per member per 30 s while moving) ≈ 7,200, plus index writes ≈ 15k | about 6 rides per day |
+| DO duration | 13,000 GB-s/day | Billed only while a handler runs or the object is idle but not hibernatable (no timers in the DO): ≈ 226,800 messages × 0.5–2 ms × 128 MB ≈ 15–60 GB-s. A DO that holds a timer, or uses the standard (non-hibernatable) WebSocket API, would be billed for the whole ~5 h ≈ 2,250 GB-s | > 200 rides per day (estimate; verify on the dashboard after deploy) |
+| DO SQLite rows written | 100,000/day | `setAlarm` 1,800 + position snapshots (1 per member per 120 s while it changes, amendment A4) ≈ 2,250 + ~300 events and members ≈ 4.4k | about 22 rides per day |
 | DO SQLite rows read | 5,000,000/day | Negligible | — |
 | Workers requests | 100,000/day | Upgrades + REST < 1,000 | — |
 | R2 storage | 10 GB-month | ~8–10 MB per rider-hour → 150 rider-hours/month ≈ 1.5 GB/month | ~6 months at 90-day retention, steady state ≈ 4.5 GB |
 | R2 Class A (writes) | 1M/month | 1 PUT per segment (30 min) | — |
-| Supabase DB | 500 MB | Summary (~5 KB) + simplified route (~10–30 KB) + corners (~60 × 0.4 KB) ≈ 60 KB per ride | ~8,000 rides |
+| Supabase DB | 500 MB | Measured by `backend/db` (300_budget test): ≈ 85 KB per long ride (148 corners at ≈ 0.23 KB each, route, summary, style profile); per-rider caps in `submit_ride` (CONTRACTS §10 v1.4) | ~4,000 long rides before the 350 MB alert |
 | Supabase egress | 5 GB | History lists and summaries only | — |
 
 Budget rules that all components must keep:
-- Never persist each `pos` to DO SQLite. Keep the latest position in memory and the attachment. Snapshot each member at most once per 30 s.
+- Never persist each `pos` to DO SQLite. Keep the latest position in memory and the attachment. Snapshot each member at most once per 120 s (CONTRACTS §7.5, amendment A4).
+- Never use `setTimeout`/`setInterval` in the DO: a pending timer makes it non-hibernatable and turns ~40 GB-s of duration per ride into ~2,250 GB-s. Timers go through the DO alarm.
 - The client sends `pos` at 1 Hz only while moving (speed ≥ 1.0 m/s, or moved more than 10 m since the last send). Otherwise it sends every 5 s.
 - Keepalive uses the auto-response `"ping"`→`"pong"` frame, so it does not wake a hibernated DO and is not billed as a message the handler processes.
 - Raw upload is per segment (≤16 MiB), Wi-Fi-preferred by default, with a 90-day R2 lifecycle rule unless the user pins a ride.
@@ -156,8 +157,9 @@ The DPDP Rules were notified on 14 Nov 2025. Most obligations apply 18 months af
 
 - **Simulated rides (core).** A deterministic ride simulator in `core` tests generates ground-truth trajectories: straights, constant-radius corners, S-bends, braking and trail braking, stops, hills, potholes, and a crash impulse. It derives phone sensor streams through a chosen mounting rotation: fixed mount, pocket with sway and step changes, or bag. It adds realistic noise (accel white noise σ≈0.02 m/s², gyro bias drift, engine vibration 30–120 Hz, GNSS 1 Hz with 3–10 m position error and 0.2–0.5 m/s Doppler speed error, dropouts). Tests assert error bounds and confidence levels against the truth, for example: kinematic lean error ≤ 2° RMS in steady corners at high confidence, distance error ≤ 1% on clean GNSS, and corner entry/apex/exit timing within 0.5 s.
 - **Replay.** Any `.rbr` file replays through `core` on the JVM (`ReplayRunner`) and produces exactly the `RideSummary` the device would. Golden-file regression tests store a summary next to a recorded ride. The founder's recorded rides become fixtures once captured.
-- **Worker.** Vitest with `@cloudflare/vitest-pool-workers` (workerd, local DO + SQLite). Tests cover the protocol state machine, auth (JWKS mock with locally generated ES256 keys), drift hysteresis, offline detection with a fake clock, backlog replay, rate limits and budget counters. No deploys happen from this machine.
-- **DB.** Migrations are applied to a local Postgres 16. SQL tests check RLS per role (owner, co-member, stranger, anon), the idempotency of `submit_ride`, and cascades. PostGIS is not installed on this build machine. PostGIS-specific checks are guarded and skipped with an explicit notice, and CI runs them on a `postgis/postgis` service container.
+- **Worker.** Vitest with `@cloudflare/vitest-plugin` (workerd, local DO + SQLite) plus plain unit tests. Tests cover the protocol state machine, auth (JWKS mock with locally generated ES256 keys), drift hysteresis, offline detection with a fake clock, backlog replay, rate limits and budget counters. No deploys happen from this machine.
+- **DB.** `backend/db/harness/run-tests.sh` applies the migrations to a throwaway local PostgreSQL 16 with PostGIS 3.4 and pgTAP (both installed on the build machine, so nothing is skipped), runs the pgTAP suites with `pg_prove`, replays the seed on a fresh database and runs Supabase's splinter lints. The suites check RLS per role (owner, co-member, stranger, anon), the idempotency and validation of `submit_ride`, quotas, consent gates, privacy trimming, and cascades on account deletion.
+- **Cross-module fixture.** Core's `CrossModuleFixtureTest` writes real core output (four simulated rides plus the two rolling profiles) to `docs/fixtures/core-payloads.v1.json`, and fails if the committed file no longer matches core's JSON shape. The DB suite `160_core_fixture` sends that file through `submit_ride`, `upsert_style_profile`, `get_group_style_cards` and `get_personal_stats`, so a field name, enum, unit or range mismatch between core and the database fails a test. After an intended core output change: `cd core && RB_UPDATE_FIXTURES=1 ./gradlew jvmTest --tests '*CrossModuleFixtureTest*'`, then re-run the DB harness.
 - **App.** Jest unit tests for UI logic. Kotlin unit tests for the engine (Robolectric where needed). Field test checklist on the POCO X5 Pro (HyperOS): 3 h background ride with YouTube, screen off, battery-optimisation exemptions, and kill/restore.
 - **Audit gate.** Each unit goes through research, build, test, then a self-audit of edge cases (no GNSS, tunnel, phone moved between pockets, sensor rate drop, clock jumps, reconnect storms) before it is handed off.
 

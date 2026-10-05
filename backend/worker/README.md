@@ -43,7 +43,7 @@ Every endpoint except `/v1/health` requires `Authorization: Bearer <Supabase acc
 | `DELETE /v1/group-rides/{id}/members/{userId}` | The leader removes anyone, or a member removes themself. Sockets are closed with 4003 or 1000 |
 | `POST /v1/group-rides/{id}/end` | Leader only, idempotent |
 | `GET /v1/group-rides/{id}/ws` | WebSocket upgrade, subprotocol `ridebuddy.v1` |
-| `POST /v1/rides/{rideId}/raw-segments` | Presigned R2 PUT (15 min). Signs content-type, content-length and **content-md5**. Needs the caller's `rides` row (409 `RIDE_NOT_SYNCED`) and fits a daily quota (429) |
+| `POST /v1/rides/{rideId}/raw-segments` | Presigned R2 PUT (15 min). Signs content-type, content-length and **content-md5**. Needs the caller's `rides` row (409 `RIDE_NOT_SYNCED`), a current `raw_upload` consent (403 `FORBIDDEN`, `details.reason` `CONSENT_REQUIRED`, read with `group_ride_eligibility().rawUploadConsent`) and fits a daily quota (429) |
 | `POST /v1/rides/{rideId}/raw-segments/complete` | Verifies size and MD5 through the R2 binding, then upserts `ride_raw_segments` |
 | `GET /v1/rides/{rideId}/raw-segments/{index}` | Presigned R2 GET |
 | `DELETE /v1/rides/{rideId}/raw-segments` | Deletes the ride's objects and rows |
@@ -266,7 +266,7 @@ Downlink is about 8.6 MB per rider-hour of `positions` before compression. `perm
 - The JWT is checked only at upgrade (CONTRACTS §7.1). A socket outlives a sign-out until it reconnects.
 - The 90-day raw-file retention that skips pinned rides (amendment A5) is **not implemented**. It needs a "pinned" flag in the DB contract first, and R2 lifecycle rules cannot express it. Once that flag exists, the sweep belongs in the hourly cron, next to the outbox drain.
 - Eligibility is checked when a rider creates or joins a ride, not on each WebSocket upgrade. A rider who withdraws the `group_location_sharing` consent mid-ride must leave the ride (the app does this); the Worker does not re-check it until the next join.
-- The `raw_upload` consent is not checked by the Worker: `service_role` cannot read `consents`, and the DB has no service-role function for it yet. It needs one, like `group_ride_eligibility`. Until then the app enforces it (CONTRACTS §11). Raw uploads are still limited to rides the caller has submitted, and by the daily quota.
+- The `raw_upload` consent is checked when an upload URL is signed, not again at `complete`. A consent withdrawn within the 15 min an upload URL lives is handled by the database: it drops the segment row and queues the object for deletion (CONTRACTS §10 `ride_raw_segments`).
 - `group_rides` has no column for `offlineAlertAfterS`. Once the object has deleted its storage, `GET /v1/group-rides/{id}` reports the default (120 s) for it, even if the leader changed it.
 - A presigned PUT issued just before `DELETE /v1/me` stays valid for up to 15 min. If it is used after the account's `raw/{userId}/` prefix was purged, the object stays until a later delete. The DB queues that prefix for the hourly outbox drain, so it is normally caught, but a PUT after the last drain is not.
 - Backlog throttling and the Worker-side penalty cache are in memory. They restart when the object is evicted or when another isolate serves the request. The member-record penalty and raise budgets are durable.

@@ -41,7 +41,8 @@ export const styleCardSchema = object({
   brakingTiming: maybe(
     object({ noBrakingShare: share, beforeTurnInShare: share, trailBrakingShare: share, midCornerShare: share }),
   ),
-  leanP95Rad: maybe(num({ min: 0, max: 1.5 })),
+  // Lean magnitudes are 0..π/2 rad everywhere (CONTRACTS §3, core leanUsage, DB style-profile checks).
+  leanP95Rad: maybe(num({ min: 0, max: Math.PI / 2 })),
 });
 
 const schemas = {

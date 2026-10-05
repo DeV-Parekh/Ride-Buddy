@@ -4,7 +4,7 @@
 > should read this file first, then `docs/ARCHITECTURE.md` and `docs/CONTRACTS.md`.
 > Keep it updated at the end of every work session (see "How to update this file" at the bottom).
 
-**Last updated:** 2026-10-05 — Phase 1 in final audit-fix stage
+**Last updated:** 2026-10-05 — Phase 1 complete (built, audited, fixed, integration-checked); Phase 2 next
 **Working branch:** `claude/eager-ride-r298wf` (repo `DeV-Parekh/Ride-Buddy`, private)
 **Founder:** GitHub `DeV-Parekh` — rides a Royal Enfield Guerrilla 450 (2026), phone POCO X5 Pro 5G (Xiaomi HyperOS), Windows 11 laptop
 
@@ -69,7 +69,7 @@ These technologies are also the right choice at full budget — scaling means up
 | Phase | Scope | Status |
 |---|---|---|
 | 0 | Market, competitor, monetization & tech research | ✅ Done — `reports/Ride Buddy market and tech analysis.md`, notes in `research_notes/` |
-| **1** | `/core` engine, `/backend/worker`, `/backend/db`, architecture + contracts | 🔄 **~90 %** — see §5 |
+| **1** | `/core` engine, `/backend/worker`, `/backend/db`, architecture + contracts | ✅ Done (all tests green locally; nothing deployed) — see §5 |
 | 2 | Android ride-engine + Expo app shell + GitHub Actions APK build | ⏳ Next |
 | 3 | Group ride UI, crash/SOS flow, analysis screens (style card, corners, progress, group style cards) | ⏳ |
 | 4 | OBD Bike Health UI, DTC explanations, trends, garage report; enable flag after real-bike validation | ⏳ |
@@ -83,16 +83,16 @@ Exit criteria per phase are in ARCHITECTURE §9.
 |---|---|---|---|
 | `docs/ARCHITECTURE.md`, `docs/CONTRACTS.md` | ✅ Done | — | Contracts v1: units/frames, sensor inputs, MeasuredValue + confidence rules, LiveMetrics, RideSummary, Corner, RidingStyleProfile, group style cards (no rankings), `.rbr` file format, live WebSocket protocol v1, Worker HTTP API, auth, DB entities, feature flags |
 | `docs/research/*.md` | ✅ Done | — | One research note per module with sources (core algorithms, worker/DO practices, db/RLS/DPDP) |
-| `/backend/worker` | ✅ Built, audited, fixed | `pnpm test` (unit + workerd) | Audit: 14 findings, all fixed with regression tests. Notable: drift-alert flip-flop redesigned (main group = largest non-drifted component, frozen timers), consent/age gate on create/join, DPDP erasure redaction of live event logs, archives exclude positions |
-| `/backend/db` | ✅ Built, audited, fixed | `backend/db/harness/run-tests.sh` | 8 migrations. Audit: 15 findings fixed. Notable: invite-only sign-up allowlist, per-rider daily quotas & storage caps (free-tier protection), strict validation of style-card payloads, RLS on all tables, DPDP consent + erasure |
-| `/core` | 🔄 Built (123 tests passed pre-audit), audit fixes nearly complete | `cd core && ./gradlew check` | Includes RideProcessor (live), RideAnalyzer (post-ride), ESKF attitude, forward-axis & placement detection, kinematic lean φ = atan(v·ω/g) + mounted attitude lean, speed filter, corners, braking patterns, fatigue, style profile & insights, crash detector, route simplifier, `.rbr` writer/reader/replay, deterministic ride simulator. Audit fixes done: pocket corner-lean bias (~3° high), crash countdown cancel on resumed riding, NaN GNSS sanitising, pause accounting, future-timestamp rejection, confidence caps everywhere, `.rbr` reader allocation bounds, fatigue significance. Remaining: low-priority items + README final |
-| Integration check | ⏳ Pending | — | Cross-module consistency (core ↔ db field names/units, protocol ↔ worker, auth) |
+| `/backend/worker` | ✅ Built, audited, fixed | `npm run check`: 160 unit + 98 workerd tests | Audit: 14 findings, all fixed with regression tests. Notable: drift-alert flip-flop redesigned (main group = largest non-drifted component, frozen timers), consent/age gate on create/join, DPDP erasure redaction of live event logs, archives exclude positions |
+| `/backend/db` | ✅ Built, audited, fixed | `backend/db/harness/run-tests.sh`: 373 pgTAP tests in 14 files | 8 migrations. Audit: 15 findings fixed. Notable: invite-only sign-up allowlist, per-rider daily quotas & storage caps (free-tier protection), strict validation of style-card payloads, RLS on all tables, DPDP consent + erasure |
+| `/core` | ✅ Built, audited, fixed | `cd core && ./gradlew check`: 147 tests in 38 classes | Includes RideProcessor (live), RideAnalyzer (post-ride), ESKF attitude, forward-axis & placement detection, kinematic lean φ = atan(v·ω/g) + mounted attitude lean, speed filter, corners, braking patterns, fatigue, style profile & insights, crash detector, route simplifier, `.rbr` writer/reader/replay, deterministic ride simulator. Audit fixes: pocket corner-lean bias, crash countdown cancel on resumed riding, NaN GNSS sanitising, pause accounting, future-timestamp rejection, confidence caps, `.rbr` reader allocation bounds, fatigue significance. All accuracy figures are from simulation |
+| Integration check | ✅ Done | Core `CrossModuleFixtureTest` + DB `160_core_fixture` | Real core output (`docs/fixtures/core-payloads.v1.json`: pocket, mounted, no-corner and no-GNSS rides + rolling profiles) passes `submit_ride`, `upsert_style_profile`, group cards, personal stats. Fixed: Worker now checks `raw_upload` consent before presigning; style-card `leanP95Rad` bound aligned to π/2; stale ARCHITECTURE budget/testing text; CONTRACTS v1.6 |
 | CI workflows | ⏳ Phase 2 | — | `.github/workflows/` currently only a README |
 | `/app` | ⏳ Phase 2 | — | Only placeholders |
 
 ## 6. Next steps (in order)
 
-1. Finish Phase 1: core low-priority fixes → integration review → mark contracts v1 frozen → update this file.
+1. Phase 1 is done. Open items carried into later phases: Worker re-check of `group_ride_eligibility` on WebSocket connect (consent withdrawn mid-ride); a `group_rides` column for `offlineAlertAfterS`; core calibration of provisional constants on recorded rides.
 2. **Phase 2:**
    - GitHub Actions: core tests, worker tests, db tests, Android APK build (Expo prebuild + Gradle; fixed internal-test signing key so updates install over each other); APK as a downloadable artifact / release.
    - Android `ride-engine` Expo Module (Kotlin): foreground service, SensorHub (GNSS + IMU 200 Hz), `.rbr` recorder, `/core` integration, live metrics to JS, HyperOS/MIUI battery-killer onboarding, debug raw-recording export.
@@ -136,6 +136,7 @@ Exit criteria per phase are in ARCHITECTURE §9.
 | Date | Change |
 |---|---|
 | 2026-10-05 | Research report, architecture & contracts, Phase 1 modules built and audited (worker, db done; core finishing). This status file created. |
+| 2026-10-05 | Core audit fixes finished. Integration review: cross-module fixture (core → DB RPCs), Worker raw-upload consent gate, contracts v1.6, ARCHITECTURE budget/testing refreshed. Phase 1 done. |
 
 ---
 

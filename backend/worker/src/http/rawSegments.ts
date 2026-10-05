@@ -2,7 +2,7 @@
  * Raw ride segment upload/download (CONTRACTS §6.5, §8; amendments A1, A11). Object keys live
  * under the caller's own prefix raw/{userId}/. An upload URL is signed only for a ride the
  * caller has already submitted (`rides` row, ARCHITECTURE §2.1 step 6: summary first, then
- * raw files) and within the caller's daily raw-upload quota, so one account cannot fill the
+ * raw files), with a current `raw_upload` consent, and within the caller's daily raw-upload quota, so one account cannot fill the
  * shared 10 GB of R2, and an erased account (rides cascade-deleted) cannot leave orphans.
  */
 import { ApiError, jsonResponse } from "../lib/errors";
@@ -18,7 +18,7 @@ import {
   storedMd5Hex,
 } from "../r2/presign";
 import { eq } from "../supabase/rest";
-import { consumeQuota, r2CredentialsFor, readBody, supabaseFor, type RequestContext } from "./request";
+import { consumeQuota, eligibilityOf, r2CredentialsFor, readBody, supabaseFor, type RequestContext } from "./request";
 
 /** CONTRACTS §6.5: segments are ≤ 16 MiB; the server accepts ≤ 32 MiB. */
 export const MAX_SEGMENT_BYTES = 33_554_432;
@@ -55,6 +55,7 @@ export async function presignSegmentUpload(c: RequestContext): Promise<Response>
   }
   const objectKey = rawSegmentKey(c.user.userId, rideId, body.segmentIndex);
   await assertOwnRide(c, rideId);
+  await assertRawUploadConsent(c);
   await consumeQuota(c.env, c.user.userId, { kind: "raw_object", key: objectKey, bytes: body.sizeBytes, nowMs: c.nowMs });
   const signed = await presignPut(r2CredentialsFor(c.env), {
     key: objectKey,
@@ -140,6 +141,17 @@ export async function completeSegmentUpload(c: RequestContext): Promise<Response
   return jsonResponse(200, {
     segments: rows.map((row) => ({ segmentIndex: row.segment_index, objectKey: row.object_key, verified: true })),
   });
+}
+
+/**
+ * DPDP gate for raw sensor upload (ARCHITECTURE §6 consent (c), CONTRACTS §8/§10): no upload URL
+ * without a current `raw_upload` consent. The database would otherwise drop the segment row at
+ * `complete` and queue the uploaded object for deletion, after the bytes had already left the phone.
+ */
+async function assertRawUploadConsent(c: RequestContext): Promise<void> {
+  if (!(await eligibilityOf(c)).rawUploadConsent) {
+    throw new ApiError("FORBIDDEN", "allow raw sensor upload to back up raw ride files", { reason: "CONSENT_REQUIRED" });
+  }
 }
 
 /** 409 RIDE_NOT_SYNCED unless the caller owns a submitted ride with this id. */

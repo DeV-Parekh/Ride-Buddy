@@ -44,8 +44,8 @@ export class FakeSupabase {
   /** private.r2_delete_outbox, drained through claim_r2_deletes / complete_r2_deletes. */
   outbox: Array<{ id: number; kind: "OBJECT" | "PREFIX"; r2_key: string; claimed: boolean; attempts: number }> = [];
   databaseBytes = 1_000_000;
-  /** Users without the 18+ confirmation or the group_location_sharing consent (default: both given). */
-  eligibility = new Map<string, { adultConfirmed: boolean; groupLocationSharingConsent: boolean }>();
+  /** Users without the 18+ confirmation, the group_location_sharing or the raw_upload consent (default: all given). */
+  eligibility = new Map<string, { adultConfirmed: boolean; groupLocationSharingConsent: boolean; rawUploadConsent?: boolean }>();
 
   reset(): void {
     this.eligibility.clear();
@@ -77,7 +77,11 @@ export class FakeSupabase {
         const userId = String(args.p_user_id);
         const hasProfile = this.table("profiles").some((p) => p.id === userId);
         const flags = this.eligibility.get(userId) ?? { adultConfirmed: true, groupLocationSharingConsent: true };
-        return Response.json({ adultConfirmed: hasProfile && flags.adultConfirmed, groupLocationSharingConsent: flags.groupLocationSharingConsent });
+        return Response.json({
+          adultConfirmed: hasProfile && flags.adultConfirmed,
+          groupLocationSharingConsent: flags.groupLocationSharingConsent,
+          rawUploadConsent: flags.rawUploadConsent ?? true,
+        });
       }
       case "db_budget":
         return Response.json({ databaseBytes: this.databaseBytes, alertAtBytes: 350 * 1024 * 1024, limitBytes: 500 * 1024 * 1024, largestRelations: [{ relation: "public.rides", bytes: 4096 }] });
