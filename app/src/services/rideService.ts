@@ -1,0 +1,200 @@
+import type { MetaRepository } from '@/data/repositories/metaRepository';
+import type { RideRepository } from '@/data/repositories/rideRepository';
+import type { StyleProfileRepository } from '@/data/repositories/styleProfileRepository';
+import type { FeatureFlagService } from '@/data/flags';
+import type { SettingsRepository } from '@/data/settings';
+import { engineErrorCode, type RideEngineApi, type RideResult, type StartRideOptions } from '@/engine/types';
+
+import type { SyncService } from './seams';
+
+export interface RideMeta {
+  bikeId: string | null;
+  selfTest: boolean;
+}
+
+const PENDING_KEY = (rideId: string) => `pending_ride:${rideId}`;
+
+/**
+ * Orchestrates the engine and local storage for a ride's life cycle (PHASE2_PLAN §1.6, §2.2):
+ * start → (engine records) → stop/outbox → save in SQLite → recompute rolling profiles → acknowledge to the engine.
+ * The acknowledgement is sent only after the SQLite transaction committed, so a failed save leaves the result in the
+ * engine's outbox and it is retried on the next drain (exactly-once hand-over).
+ */
+export interface RideService {
+  startRide(input: { bikeId: string | null; selfTest: boolean }): Promise<{ rideId: string }>;
+  stopRide(): Promise<{ rideId: string }>;
+  /** Saves an engine result (idempotent) and acknowledges it. Returns false when it was already being handled. */
+  persistResult(result: RideResult): Promise<boolean>;
+  /** Drains `listPendingResults`; returns the ride ids saved. Failed ones stay pending. */
+  drainPending(): Promise<{ saved: string[]; failed: { rideId: string; error: string }[] }>;
+  finalizeUnfinished(rideId: string): Promise<string>;
+  discardUnfinished(rideId: string): Promise<void>;
+  reanalyze(rideId: string): Promise<void>;
+  deleteRide(rideId: string): Promise<void>;
+  recomputeRolling(): Promise<void>;
+  onChanged(cb: (rideId: string | null) => void): () => void;
+}
+
+export function createRideService(deps: {
+  engine: () => RideEngineApi;
+  rides: RideRepository;
+  profiles: StyleProfileRepository;
+  meta: MetaRepository;
+  settings: SettingsRepository;
+  flags: FeatureFlagService;
+  sync: SyncService;
+  now?: () => number;
+}): RideService {
+  const now = deps.now ?? (() => Date.now());
+  const inFlight = new Map<string, Promise<boolean>>();
+  const listeners = new Set<(rideId: string | null) => void>();
+  let draining: Promise<{ saved: string[]; failed: { rideId: string; error: string }[] }> | null = null;
+
+  const emit = (id: string | null) => {
+    for (const l of listeners) l(id);
+  };
+
+  async function readMeta(r: RideResult): Promise<RideMeta> {
+    const raw = await deps.meta.get(PENDING_KEY(r.summary.rideId));
+    if (raw) {
+      try {
+        const m = JSON.parse(raw) as Partial<RideMeta>;
+        return { bikeId: typeof m.bikeId === 'string' ? m.bikeId : null, selfTest: m.selfTest === true };
+      } catch {
+        // fall through
+      }
+    }
+    return { bikeId: r.summary.bikeId, selfTest: false };
+  }
+
+  async function ack(rideId: string): Promise<void> {
+    try {
+      await deps.engine().acknowledgeRideResult(rideId);
+    } catch (e) {
+      // Already acknowledged (e.g. stop and the outbox raced): nothing left to hand over.
+      if (engineErrorCode(e) !== 'NOT_FOUND') throw e;
+    }
+  }
+
+  const service: RideService = {
+    async startRide({ bikeId, selfTest }) {
+      const [placement, mountIsHandlebar, liveRateHz, rolling] = await Promise.all([
+        deps.settings.get('defaultPlacement'),
+        deps.settings.get('mountIsHandlebar'),
+        deps.settings.get('liveRateHz'),
+        deps.profiles.getRolling('ROLLING_30D'),
+      ]);
+      const options: StartRideOptions = {
+        bikeId,
+        declaredPlacement: placement === 'AUTO' ? null : placement,
+        mountIsHandlebar,
+        baselineProfileJson: rolling ? JSON.stringify(rolling) : null,
+        selfTest,
+        featureFlags: { obd_bike_health: deps.flags.isOn('obd_bike_health'), crash_detection: deps.flags.isOn('crash_detection') },
+        liveRateHz,
+      };
+      const { rideId } = await deps.engine().startRide(options);
+      await deps.meta.set(PENDING_KEY(rideId), JSON.stringify({ bikeId, selfTest } satisfies RideMeta));
+      emit(null);
+      return { rideId };
+    },
+
+    async stopRide() {
+      const result = await deps.engine().stopRide();
+      await service.persistResult(result);
+      return { rideId: result.summary.rideId };
+    },
+
+    persistResult(result) {
+      const id = result.summary.rideId;
+      const running = inFlight.get(id);
+      if (running) return running.then(() => false);
+      const p = (async () => {
+        const meta = await readMeta(result);
+        await deps.rides.saveRideResult(result, { bikeId: meta.bikeId, isSelfTest: meta.selfTest });
+        if (!meta.selfTest) await service.recomputeRolling();
+        await ack(id);
+        await deps.meta.remove(PENDING_KEY(id));
+        await deps.sync.enqueueRide(id);
+        emit(id);
+        return true;
+      })();
+      inFlight.set(id, p);
+      return p.finally(() => inFlight.delete(id));
+    },
+
+    drainPending() {
+      if (draining) return draining;
+      draining = (async () => {
+        const saved: string[] = [];
+        const failed: { rideId: string; error: string }[] = [];
+        const ids = await deps.engine().listPendingResults();
+        for (const id of ids) {
+          try {
+            const result = await deps.engine().getRideResult(id);
+            if (await service.persistResult(result)) saved.push(id);
+          } catch (e) {
+            failed.push({ rideId: id, error: e instanceof Error ? e.message : String(e) });
+          }
+        }
+        return { saved, failed };
+      })().finally(() => {
+        draining = null;
+      });
+      return draining;
+    },
+
+    async finalizeUnfinished(rideId) {
+      const result = await deps.engine().finalizeUnfinishedRide(rideId);
+      await service.persistResult(result);
+      return result.summary.rideId;
+    },
+
+    async discardUnfinished(rideId) {
+      await deps.engine().discardUnfinishedRide(rideId);
+      await deps.meta.remove(PENDING_KEY(rideId));
+      emit(null);
+    },
+
+    async reanalyze(rideId) {
+      const rolling = await deps.profiles.getRolling('ROLLING_30D');
+      const result = await deps.engine().reanalyzeRide(rideId, rolling ? JSON.stringify(rolling) : null);
+      const existing = await deps.rides.getRide(rideId);
+      await deps.rides.saveRideResult(result, { bikeId: existing?.bikeId ?? null, isSelfTest: existing?.isSelfTest ?? false });
+      if (existing?.isSelfTest !== true) await service.recomputeRolling();
+      emit(rideId);
+    },
+
+    async deleteRide(rideId) {
+      const existing = await deps.rides.getRide(rideId);
+      await deps.rides.deleteRide(rideId);
+      try {
+        await deps.engine().deleteRawRide(rideId);
+      } catch (e) {
+        if (engineErrorCode(e) !== 'NOT_FOUND' && engineErrorCode(e) !== 'UNSUPPORTED_PLATFORM') throw e;
+      }
+      if (existing && !existing.isSelfTest) await service.recomputeRolling();
+      emit(rideId);
+    },
+
+    async recomputeRolling() {
+      const entries = await deps.profiles.listRideProfiles();
+      if (entries.length === 0) {
+        await deps.profiles.clearRolling('ROLLING_30D');
+        await deps.profiles.clearRolling('ALL_TIME');
+        return;
+      }
+      const { rolling30d, allTime } = await deps.engine().aggregateStyleProfiles(entries, now());
+      if (rolling30d) await deps.profiles.saveRolling(rolling30d);
+      else await deps.profiles.clearRolling('ROLLING_30D');
+      if (allTime) await deps.profiles.saveRolling(allTime);
+      else await deps.profiles.clearRolling('ALL_TIME');
+    },
+
+    onChanged(cb) {
+      listeners.add(cb);
+      return () => listeners.delete(cb);
+    },
+  };
+  return service;
+}

@@ -1,0 +1,448 @@
+import * as Brightness from 'expo-brightness';
+import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
+import { useFocusEffect, useRouter } from 'expo-router';
+import * as ScreenOrientation from 'expo-screen-orientation';
+import { StatusBar } from 'expo-status-bar';
+import { useCallback, useEffect, useState } from 'react';
+import { ActivityIndicator, AppState, Pressable, View, useWindowDimensions } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+
+import { gnssWord, liveLayout, liveLeanLabel, shouldKeepAwake, sunlightActive } from '@/analysis/live';
+import { PLACEMENT_LABELS, warningText } from '@/analysis/dataQuality';
+import { useSettings } from '@/data/hooks';
+import { HoldButton } from '@/design/components/HoldButton';
+import { Icon } from '@/design/components/Icon';
+import { Button } from '@/design/components/Button';
+import { Text } from '@/design/components/Text';
+import { ThemeProvider, useTheme } from '@/design/theme';
+import { holdMs, radius, space, touch } from '@/design/tokens';
+import { haptic } from '@/design/haptics';
+import { useLiveStore } from '@/engine/liveStore';
+import { engineErrorCode, type LiveMetrics } from '@/engine/types';
+import { confidenceGlyph, confidenceShort } from '@/format/confidence';
+import { formatClock } from '@/format/time';
+import { formatDistance, formatG, formatLean, formatLeanMagnitude, formatSpeed, G0, type Units } from '@/format/units';
+import { useServices } from '@/services/ServicesProvider';
+
+import { GBall } from './GBall';
+import { LeanArc } from './LeanArc';
+import { useLive } from './useLiveValue';
+
+const KEEP_AWAKE_TAG = 'ride-live';
+
+/**
+ * LIVE RIDE (PHASE2_PLAN §3.3, research §7.4): read-only at a glance, big numbers, no scrolling. Every control is
+ * hold-to-act. Back returns Home and the ride continues in the engine.
+ */
+export default function LiveRideScreen() {
+  const { bridge, rideService, engine } = useServices();
+  const router = useRouter();
+  const settings = useSettings().data;
+  const activeRide = useLiveStore((s) => s.activeRide);
+  const engineState = useLiveStore((s) => s.engineState);
+  const placement = useLive((m) => m?.placement ?? null);
+  const [sunToggle, setSunToggle] = useState<boolean | null>(null);
+  const [keepOnToggle, setKeepOnToggle] = useState<boolean | null>(null);
+  const [brightness, setBrightness] = useState<number | null>(null);
+  const [stopping, setStopping] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [focused, setFocused] = useState(false);
+
+  // Live metrics flow only while this screen is focused and the app is in the foreground.
+  useFocusEffect(
+    useCallback(() => {
+      setFocused(true);
+      let release: (() => void) | null = AppState.currentState === 'active' ? bridge.subscribeLive() : null;
+      const sub = AppState.addEventListener('change', (s) => {
+        if (s === 'active' && !release) release = bridge.subscribeLive();
+        if (s !== 'active' && release) {
+          release();
+          release = null;
+        }
+      });
+      void ScreenOrientation.unlockAsync().catch(() => undefined);
+      return () => {
+        setFocused(false);
+        sub.remove();
+        release?.();
+        void ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => undefined);
+      };
+    }, [bridge]),
+  );
+
+  const declared = settings?.defaultPlacement ?? 'BODY';
+  const keepAwake = keepOnToggle ?? shouldKeepAwake(settings?.keepScreenOnDuringRide ?? 'byPlacement', placement, declared);
+  useEffect(() => {
+    if (!focused || !keepAwake) return;
+    void activateKeepAwakeAsync(KEEP_AWAKE_TAG).catch(() => undefined);
+    return () => {
+      void deactivateKeepAwake(KEEP_AWAKE_TAG).catch(() => undefined);
+    };
+  }, [focused, keepAwake]);
+
+  const sunMode = settings?.sunlightMode ?? 'off';
+  useEffect(() => {
+    if (!focused || sunMode !== 'auto') return;
+    const read = () => void Brightness.getBrightnessAsync().then(setBrightness, () => setBrightness(null));
+    read();
+    const t = setInterval(read, 10_000);
+    return () => clearInterval(t);
+  }, [focused, sunMode]);
+  const sunny = sunlightActive(sunMode, brightness, sunToggle);
+  const scheme = sunny ? (settings?.sunlightVariant === 'light' ? 'sunLight' : 'sunDark') : 'dark';
+
+  const paused = engineState === 'PAUSED';
+
+  const onStop = async () => {
+    setStopping(true);
+    setError(null);
+    try {
+      const { rideId } = await rideService.stopRide();
+      haptic('heavy');
+      router.replace({ pathname: '/ride/[rideId]', params: { rideId } });
+    } catch (e) {
+      // The result is still in the engine's outbox and is saved on the next sync.
+      setError(engineErrorCode(e) === 'NOT_RECORDING' ? 'No ride is recording.' : `Could not finish the ride: ${e instanceof Error ? e.message : String(e)}`);
+      setStopping(false);
+    }
+  };
+
+  const onPauseResume = async () => {
+    try {
+      if (paused) await engine().resumeRide();
+      else await engine().pauseRide();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  if (!activeRide && !stopping) {
+    return (
+      <ThemeProvider scheme="dark">
+        <NoRide onHome={() => router.replace('/')} />
+      </ThemeProvider>
+    );
+  }
+
+  return (
+    <ThemeProvider scheme={scheme}>
+      <LiveBody
+        units={settings?.units ?? 'metric'}
+        layout={liveLayout(placement, declared)}
+        paused={paused}
+        stopping={stopping}
+        error={error}
+        sunny={sunny}
+        keepAwake={keepAwake}
+        onToggleSun={() => setSunToggle(!sunny)}
+        onToggleKeepAwake={() => setKeepOnToggle(!keepAwake)}
+        onPauseResume={() => void onPauseResume()}
+        onStop={() => void onStop()}
+        onBack={() => router.back()}
+      />
+    </ThemeProvider>
+  );
+}
+
+function NoRide({ onHome }: { onHome: () => void }) {
+  const { colors } = useTheme();
+  const insets = useSafeAreaInsets();
+  return (
+    <View style={{ flex: 1, backgroundColor: colors.bg, padding: space.lg, paddingTop: insets.top + space.xl, gap: space.md }}>
+      <Text variant="title">No ride in progress</Text>
+      <Text tone="text2">Start a ride from Home. If a ride was interrupted, Home shows it under “Unfinished ride”.</Text>
+      <Button label="Go to Home" onPress={onHome} />
+    </View>
+  );
+}
+
+function LiveBody(props: {
+  units: Units;
+  layout: 'pocket' | 'mounted';
+  paused: boolean;
+  stopping: boolean;
+  error: string | null;
+  sunny: boolean;
+  keepAwake: boolean;
+  onToggleSun: () => void;
+  onToggleKeepAwake: () => void;
+  onPauseResume: () => void;
+  onStop: () => void;
+  onBack: () => void;
+}) {
+  const { colors } = useTheme();
+  const insets = useSafeAreaInsets();
+  const { width, height } = useWindowDimensions();
+  const landscape = width > height;
+  const warnings = useLiveStore((s) => s.warnings);
+  const top = warnings[0];
+  const gaugeWidth = landscape ? Math.min(width / 2 - space.lg * 2, 360) : Math.min(width - space.lg * 2, 380);
+
+  const arcHeight = Math.round(Math.min(gaugeWidth * 0.42, height * (landscape ? 0.32 : 0.17)));
+  const gSize = landscape ? 80 : Math.round(Math.min(96, height * 0.1));
+  const mounted = props.layout === 'mounted';
+  const dashboard = mounted ? (
+    <View style={{ gap: space.sm, alignItems: 'center' }}>
+      <SpeedBlock units={props.units} hero />
+      <LeanBlock width={gaugeWidth} arcHeight={arcHeight} />
+    </View>
+  ) : (
+    <View style={{ gap: space.sm, alignItems: 'center' }}>
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: space.xl }}>
+        <SpeedBlock units={props.units} hero={false} />
+        <GBlock size={gSize} />
+      </View>
+      <LeanBlock width={gaugeWidth} arcHeight={arcHeight} />
+    </View>
+  );
+  const health = mounted ? (
+    <View style={{ flexDirection: 'row', alignItems: 'center', gap: space.lg }}>
+      <GBlock size={gSize} />
+      <HealthBlock units={props.units} large={false} stacked />
+    </View>
+  ) : (
+    <HealthBlock units={props.units} large stacked={false} />
+  );
+
+  return (
+    <View testID="live-screen" style={{ flex: 1, backgroundColor: colors.bg, paddingTop: insets.top, paddingBottom: insets.bottom + space.sm, paddingHorizontal: space.md }}>
+      <StatusBar style={colors.statusBar} />
+      <StatusRow paused={props.paused} onBack={props.onBack} />
+      {top ? (
+        <View
+          accessibilityRole="alert"
+          style={{ flexDirection: 'row', alignItems: 'center', gap: space.xs, minHeight: 48, paddingHorizontal: space.sm, borderRadius: radius.sm, borderWidth: 2, borderColor: top.severity === 'critical' ? colors.danger : colors.warn, backgroundColor: colors.surface1 }}
+        >
+          <Icon name="alert" tone={top.severity === 'critical' ? 'danger' : 'warn'} />
+          <Text variant="body" weight="700" numberOfLines={1} style={{ flex: 1 }}>
+            {warningText(top)}
+          </Text>
+          {warnings.length > 1 ? (
+            <Text variant="label" tone="text2">
+              +{warnings.length - 1}
+            </Text>
+          ) : null}
+        </View>
+      ) : null}
+
+      <View style={{ flex: 1, flexDirection: landscape ? 'row' : 'column', justifyContent: 'space-evenly', alignItems: 'center', gap: space.md }}>
+        {props.layout === 'pocket' ? (
+          <>
+            {health}
+            {dashboard}
+          </>
+        ) : (
+          <>
+            {dashboard}
+            {health}
+          </>
+        )}
+      </View>
+
+      {props.error ? (
+        <Text variant="body" tone="danger" center style={{ marginBottom: space.xs }}>
+          {props.error}
+        </Text>
+      ) : null}
+
+      <View style={{ gap: space.sm }}>
+        <View style={{ flexDirection: 'row', gap: space.sm }}>
+          <ToggleButton icon="white-balance-sunny" label="Sunlight" on={props.sunny} onPress={props.onToggleSun} testID="toggle-sunlight" />
+          <ToggleButton icon="cellphone-screenshot" label="Screen on" on={props.keepAwake} onPress={props.onToggleKeepAwake} testID="toggle-keep-awake" />
+          <View style={{ flex: 1.3 }}>
+            <HoldButton
+              label={props.paused ? 'Resume' : 'Pause'}
+              holdingLabel="Hold…"
+              icon={props.paused ? 'play' : 'pause'}
+              kind="secondary"
+              durationMs={holdMs.pause}
+              onComplete={props.onPauseResume}
+              disabled={props.stopping}
+              testID="hold-pause"
+            />
+          </View>
+        </View>
+        {props.stopping ? (
+          <View style={{ minHeight: touch.ride, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: space.sm }}>
+            <ActivityIndicator color={colors.accent} />
+            <Text variant="headline">Analysing ride…</Text>
+          </View>
+        ) : (
+          <HoldButton label="Hold to stop" holdingLabel="Keep holding…" icon="stop" kind="danger" durationMs={holdMs.stop} onComplete={props.onStop} testID="hold-stop" />
+        )}
+      </View>
+    </View>
+  );
+}
+
+function ToggleButton({ icon, label, on, onPress, testID }: { icon: 'white-balance-sunny' | 'cellphone-screenshot'; label: string; on: boolean; onPress: () => void; testID: string }) {
+  const { colors } = useTheme();
+  return (
+    <Pressable
+      onPress={onPress}
+      accessibilityRole="switch"
+      accessibilityLabel={label}
+      accessibilityState={{ checked: on }}
+      testID={testID}
+      style={{ flex: 1, minHeight: touch.ride, borderRadius: radius.md, borderWidth: 2, borderColor: on ? colors.accent : colors.border, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.surface1 }}
+    >
+      <Icon name={icon} tone={on ? 'accent' : 'text2'} />
+      <Text variant="label" tone={on ? 'accent' : 'text2'}>
+        {label}
+      </Text>
+    </Pressable>
+  );
+}
+
+function StatusRow({ paused, onBack }: { paused: boolean; onBack: () => void }) {
+  const { colors } = useTheme();
+  const [elapsed, gnss, placement] = useLive((m) => [m?.elapsedS ?? null, m?.gnss ?? null, m?.placement ?? null] as const);
+  const g = gnssWord(gnss);
+  return (
+    <View style={{ flexDirection: 'row', alignItems: 'center', gap: space.sm, minHeight: 48 }}>
+      <Pressable onPress={onBack} accessibilityRole="button" accessibilityLabel="Back to Home, the ride keeps recording" hitSlop={12} style={{ minWidth: 48, minHeight: 48, justifyContent: 'center' }}>
+        <Icon name="chevron-down" size={28} />
+      </Pressable>
+      <View style={{ width: 14, height: 14, borderRadius: 7, backgroundColor: paused ? colors.warn : colors.danger }} />
+      <Text variant="headline" weight="700" numeric accessibilityLabel={`${paused ? 'Paused' : 'Recording'}, ride time ${formatClock(elapsed)}`}>
+        {paused ? 'PAUSED' : 'REC'} {formatClock(elapsed)}
+      </Text>
+      <View style={{ flex: 1 }} />
+      <Text variant="label" weight="700" tone={g.tone} accessibilityLabel={`GPS ${g.word}`}>
+        GPS {g.word}
+        {gnss?.hAccM != null && g.word !== 'NO FIX' ? ` ${Math.round(gnss.hAccM)} m` : ''}
+      </Text>
+      {placement ? (
+        <Text variant="label" tone="text2">
+          {PLACEMENT_LABELS[placement].toUpperCase()}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
+function SpeedBlock({ units, hero }: { units: Units; hero: boolean }) {
+  const [v, conf] = useLive((m) => [m?.speedMps.value ?? null, m?.speedMps.confidence ?? null] as const);
+  const f = formatSpeed(v, units);
+  const text = conf === 'medium' ? `≈${f.value}` : f.value;
+  return (
+    <View style={{ alignItems: 'center' }} accessible accessibilityLabel={`Speed ${f.value} ${units === 'metric' ? 'kilometres per hour' : 'miles per hour'}, ${conf ?? 'no'} confidence`}>
+      <Text variant={hero ? 'liveHero' : 'liveMedium'} tone={conf === 'low' || conf === null ? 'text3' : 'text'} numeric testID="live-speed">
+        {text}
+      </Text>
+      <Text variant="body" tone="text2">
+        {f.unit}
+        {conf === 'low' ? ' · rough' : ''}
+      </Text>
+    </View>
+  );
+}
+
+function LeanBlock({ width, arcHeight }: { width: number; arcHeight: number }) {
+  const [lean, leanConf, maxL, maxLConf, maxR, maxRConf, method] = useLive(
+    (m) =>
+      [
+        m?.leanRad.value ?? null,
+        m?.leanRad.confidence ?? null,
+        m?.maxLeanLeftRad.value ?? null,
+        m?.maxLeanLeftRad.confidence ?? null,
+        m?.maxLeanRightRad.value ?? null,
+        m?.maxLeanRightRad.confidence ?? null,
+        m?.leanMethod ?? null,
+      ] as const,
+  );
+  const cur = formatLean(lean);
+  return (
+    <View style={{ alignItems: 'center', width }}>
+      <View style={{ flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'space-between', width }}>
+        <View accessible accessibilityLabel={`Max lean left ${formatLeanMagnitude(maxL)}, ${confidenceShort(maxLConf)}`}>
+          <Text variant="label" tone="leanLeft" weight="700">
+            MAX L
+          </Text>
+          <Text variant="liveMedium" tone="leanLeft" numeric>
+            {formatLeanMagnitude(maxL)}
+          </Text>
+          <Text variant="label" tone="text2">
+            {confidenceGlyph(maxLConf)} {confidenceShort(maxLConf)}
+          </Text>
+        </View>
+        <View style={{ alignItems: 'center' }} accessible accessibilityLabel={lean === null ? 'Lean not available at this speed' : `Lean ${cur.value} ${cur.side === 'L' ? 'left' : cur.side === 'R' ? 'right' : 'upright'}`}>
+          <Text variant="liveLarge" numeric tone={leanConf === 'low' ? 'text3' : 'text'} testID="live-lean">
+            {lean === null ? '—' : `${cur.side ?? ''}${leanConf === 'medium' ? '≈' : ''}${cur.value}`}
+          </Text>
+        </View>
+        <View style={{ alignItems: 'flex-end' }} accessible accessibilityLabel={`Max lean right ${formatLeanMagnitude(maxR)}, ${confidenceShort(maxRConf)}`}>
+          <Text variant="label" tone="leanRight" weight="700">
+            MAX R
+          </Text>
+          <Text variant="liveMedium" tone="leanRight" numeric>
+            {formatLeanMagnitude(maxR)}
+          </Text>
+          <Text variant="label" tone="text2">
+            {confidenceGlyph(maxRConf)} {confidenceShort(maxRConf)}
+          </Text>
+        </View>
+      </View>
+      <LeanArc width={width} height={arcHeight} />
+      <Text variant="label" tone="text2">
+        {liveLeanLabel(method ? { leanMethod: method } : null)}
+        {leanConf ? ` · ${confidenceShort(leanConf)}` : ''}
+      </Text>
+    </View>
+  );
+}
+
+const combinedG = (m: LiveMetrics | null): number | null => {
+  const a = m?.longAccelMps2.value;
+  const b = m?.latAccelMps2.value;
+  if (a == null || b == null) return null;
+  return Math.hypot(a, b);
+};
+
+function GBlock({ size }: { size: number }) {
+  const [g, braking] = useLive((m) => [combinedG(m), m?.braking.active ?? false] as const);
+  const f = formatG(g);
+  return (
+    <View style={{ flexDirection: 'row', alignItems: 'center', gap: space.md }}>
+      <GBall size={size} braking={braking} />
+      <View accessible accessibilityLabel={`Combined g force ${f.value}${braking ? ', braking' : ''}`}>
+        <Text variant="liveMedium" numeric tone={braking ? 'danger' : 'text'}>
+          {f.value} g
+        </Text>
+        <Text variant="label" tone="text2">
+          {braking ? 'braking' : `1 g = ${G0.toFixed(1)} m/s²`}
+        </Text>
+      </View>
+    </View>
+  );
+}
+
+function HealthBlock({ units, large, stacked }: { units: Units; large: boolean; stacked: boolean }) {
+  const [dist, distConf, moving] = useLive((m) => [m?.distanceM.value ?? null, m?.distanceM.confidence ?? null, m?.movingTimeS ?? null] as const);
+  const d = formatDistance(dist, units);
+  return (
+    <View style={{ flexDirection: stacked ? 'column' : 'row', gap: stacked ? space.xs : space.xl, justifyContent: 'center' }}>
+      <View accessible accessibilityLabel={`Distance ${d.value} ${d.unit}`}>
+        <Text variant="label" tone="text2" weight="700">
+          DISTANCE
+        </Text>
+        <Text variant={large ? 'liveLarge' : 'liveMedium'} numeric tone={distConf === 'low' ? 'text3' : 'text'} testID="live-distance" numberOfLines={1} adjustsFontSizeToFit>
+          {distConf === 'medium' ? '≈' : ''}
+          {d.value}
+          <Text variant="headline" tone="text2">
+            {' '}
+            {d.unit}
+          </Text>
+        </Text>
+      </View>
+      <View accessible accessibilityLabel={`Moving time ${formatClock(moving)}`}>
+        <Text variant="label" tone="text2" weight="700">
+          MOVING
+        </Text>
+        <Text variant={large ? 'liveLarge' : 'liveMedium'} numeric numberOfLines={1} adjustsFontSizeToFit>
+          {formatClock(moving)}
+        </Text>
+      </View>
+    </View>
+  );
+}

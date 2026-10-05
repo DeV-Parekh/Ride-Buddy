@@ -116,7 +116,11 @@ export function displayMeasured(
   }
   const f = format(m.value);
   const prefix = m.confidence === 'medium' ? '≈' : '';
-  const sdText = m.sd != null && Number.isFinite(m.sd) ? `± ${(opts.formatSd ?? format)(m.sd).value} ${f.unit}`.trim() : null;
+  let sdText: string | null = null;
+  if (m.sd != null && Number.isFinite(m.sd)) {
+    const sd = (opts.formatSd ?? format)(m.sd);
+    sdText = `± ${sd.value} ${sd.unit}`.trim();
+  }
   return {
     text: `${prefix}${f.value}`,
     unit: f.unit,

@@ -1,0 +1,208 @@
+import { migrate } from '@/data/migrations';
+import { useLiveStore } from '@/engine/liveStore';
+import { engineFromModule, unavailableEngine } from '@/engine/engine';
+import { engineErrorCode, isEngineError } from '@/engine/types';
+import { createTestDb } from '@/test/betterSqliteDb';
+import { FakeRideEngine, sampleLive } from '@/test/fakeRideEngine';
+import { fixtureRideResult, fixtureRolling, withIdAndStart } from '@/test/fixtures';
+
+import { createServices } from './index';
+
+async function setup() {
+  const db = createTestDb();
+  await migrate(db);
+  const engine = new FakeRideEngine();
+  const services = createServices({ db, engine: () => engine, appVersion: '0.2.0-test' });
+  await services.flags.load(false);
+  useLiveStore.getState().reset();
+  return { db, engine, services };
+}
+
+const flush = () => new Promise((r) => setTimeout(r, 0));
+
+describe('RideService', () => {
+  it('starts with settings, flags and the rolling baseline, and remembers bike/self-test for the result', async () => {
+    const { db, engine, services } = await setup();
+    await services.settings.set('defaultPlacement', 'MOUNTED');
+    await services.profiles.saveRolling(fixtureRolling('ROLLING_30D'));
+    const bikeId = await services.bikes.upsert({ make: 'Royal Enfield', model: 'Guerrilla 450', variant: null, year: 2026, nickname: null, catalogId: 're-guerrilla-450' });
+    const { rideId } = await services.rideService.startRide({ bikeId, selfTest: false });
+    const opts = engine.calls.find((c) => c.name === 'startRide')?.args[0] as { declaredPlacement: string; baselineProfileJson: string; featureFlags: object };
+    expect(opts.declaredPlacement).toBe('MOUNTED');
+    expect(JSON.parse(opts.baselineProfileJson)).toMatchObject({ scope: 'ROLLING_30D' });
+    expect(opts.featureFlags).toEqual({ obd_bike_health: false, crash_detection: false });
+
+    engine.nextResult = withIdAndStart(fixtureRideResult('pocket-twisty'), rideId, '2026-10-05T01:00:00.000Z');
+    engine.rolling = { rolling30d: fixtureRolling('ROLLING_30D'), allTime: fixtureRolling('ALL_TIME') };
+    await services.rideService.stopRide();
+    const saved = await services.rides.getRide(rideId);
+    expect(saved?.bikeId).toBe(bikeId);
+    expect(engine.acked).toEqual([rideId]);
+    expect(await services.meta.get(`pending_ride:${rideId}`)).toBeNull();
+    expect(await services.profiles.getRolling('ALL_TIME')).not.toBeNull();
+    db.close();
+  });
+
+  it('acknowledges only after the SQLite write committed; a failed write leaves the result pending', async () => {
+    const { db, engine, services } = await setup();
+    const r = fixtureRideResult('pocket-twisty');
+    engine.outbox.set(r.summary.rideId, r);
+    const original = services.rides.saveRideResult.bind(services.rides);
+    services.rides.saveRideResult = () => Promise.reject(new Error('disk full'));
+    const first = await services.rideService.drainPending();
+    expect(first.failed).toEqual([{ rideId: r.summary.rideId, error: 'disk full' }]);
+    expect(engine.calls.some((c) => c.name === 'acknowledgeRideResult')).toBe(false);
+    expect(engine.outbox.has(r.summary.rideId)).toBe(true);
+
+    services.rides.saveRideResult = original;
+    const second = await services.rideService.drainPending();
+    expect(second.saved).toEqual([r.summary.rideId]);
+    const order = engine.calls.map((c) => c.name).filter((n) => n === 'getRideResult' || n === 'acknowledgeRideResult');
+    expect(order.slice(-2)).toEqual(['getRideResult', 'acknowledgeRideResult']);
+    expect(await services.rides.getRide(r.summary.rideId)).not.toBeNull();
+    db.close();
+  });
+
+  it('handles the stop result and the outbox racing for the same ride exactly once', async () => {
+    const { db, engine, services } = await setup();
+    const r = fixtureRideResult('mounted-twisty');
+    engine.outbox.set(r.summary.rideId, r);
+    const [a, b] = await Promise.all([services.rideService.persistResult(r), services.rideService.drainPending()]);
+    expect(a).toBe(true);
+    expect(b.failed).toEqual([]);
+    expect(engine.acked).toEqual([r.summary.rideId]);
+    expect((await db.first<{ n: number }>('SELECT COUNT(*) AS n FROM rides'))?.n).toBe(1);
+    // a later duplicate (already acknowledged → NOT_FOUND) is tolerated
+    await expect(services.rideService.persistResult(r)).resolves.toBe(true);
+    db.close();
+  });
+
+  it('does not feed self-test rides into the rolling profiles', async () => {
+    const { db, engine, services } = await setup();
+    const { rideId } = await services.rideService.startRide({ bikeId: null, selfTest: true });
+    engine.nextResult = withIdAndStart(fixtureRideResult('short-no-corners'), rideId, '2026-10-05T01:00:00.000Z');
+    await services.rideService.stopRide();
+    expect(engine.calls.some((c) => c.name === 'aggregateStyleProfiles')).toBe(false);
+    expect((await services.rides.getRide(rideId))?.isSelfTest).toBe(true);
+    db.close();
+  });
+
+  it('deletes a ride with its raw files and clears rolling profiles when no rides remain', async () => {
+    const { db, engine, services } = await setup();
+    const r = fixtureRideResult('pocket-twisty');
+    engine.rolling = { rolling30d: fixtureRolling('ROLLING_30D'), allTime: null };
+    await services.rideService.persistResult(r);
+    expect(await services.profiles.getRolling('ROLLING_30D')).not.toBeNull();
+    await services.rideService.deleteRide(r.summary.rideId);
+    expect(engine.calls.some((c) => c.name === 'deleteRawRide' && c.args[0] === r.summary.rideId)).toBe(true);
+    expect(await services.profiles.getRolling('ROLLING_30D')).toBeNull();
+    db.close();
+  });
+
+  it('re-analyses a ride keeping its title and bike', async () => {
+    const { db, engine, services } = await setup();
+    const r = fixtureRideResult('pocket-twisty');
+    await services.rideService.persistResult(r);
+    await services.rides.setTitle(r.summary.rideId, 'Coastal run');
+    const re = fixtureRideResult('pocket-twisty');
+    re.summary.device.coreVersion = '0.2.0';
+    engine.nextResult = re;
+    await services.rideService.reanalyze(r.summary.rideId);
+    const back = await services.rides.getRide(r.summary.rideId);
+    expect(back?.title).toBe('Coastal run');
+    expect(back?.summary.device.coreVersion).toBe('0.2.0');
+    db.close();
+  });
+});
+
+describe('EngineBridge', () => {
+  it('syncs the active ride, drains finished results and lists unfinished rides on start', async () => {
+    const { db, engine, services } = await setup();
+    await services.rideService.startRide({ bikeId: null, selfTest: false });
+    const done = fixtureRideResult('mounted-twisty');
+    engine.outbox.set(done.summary.rideId, done);
+    engine.unfinished = [{ rideId: 'u1', startedAtUtcMs: 1, lastSampleUtcMs: 2, recordedS: 600, segmentCount: 1, totalBytes: 1000, canResume: true, reason: 'PROCESS_DIED' }];
+    const stop = services.bridge.start();
+    await flush();
+    await flush();
+    const s = useLiveStore.getState();
+    expect(s.activeRide?.state).toBe('RECORDING');
+    expect(s.unfinished.map((u) => u.rideId)).toEqual(['u1']);
+    expect(engine.acked).toEqual([done.summary.rideId]);
+    stop();
+    expect(engine.listenerCount('onRideState')).toBe(0);
+    db.close();
+  });
+
+  it('applies state, warning and live events and saves a result on onRideFinished', async () => {
+    const { db, engine, services } = await setup();
+    const { rideId } = await services.rideService.startRide({ bikeId: null, selfTest: false });
+    const stop = services.bridge.start();
+    await flush();
+    const unsubscribe = services.bridge.subscribeLive();
+    const unsubscribe2 = services.bridge.subscribeLive();
+    expect(engine.listenerCount('onLiveMetrics')).toBe(1);
+    engine.emit('onLiveMetrics', sampleLive(rideId));
+    expect(useLiveStore.getState().live?.rideId).toBe(rideId);
+    engine.emit('onLiveMetrics', sampleLive('some-other-ride'));
+    expect(useLiveStore.getState().live?.rideId).toBe(rideId);
+    unsubscribe();
+    expect(engine.listenerCount('onLiveMetrics')).toBe(1);
+    unsubscribe2();
+    unsubscribe2();
+    expect(engine.listenerCount('onLiveMetrics')).toBe(0);
+
+    engine.emit('onWarning', { code: 'gnss_lost', severity: 'warn', rideId, atUtcMs: 1, details: { gapS: 12 } });
+    expect(useLiveStore.getState().warnings.map((w) => w.code)).toEqual(['gnss_lost']);
+    engine.emit('onRideState', { rideId, state: 'PAUSED', previous: 'RECORDING', reason: 'USER', atUtcMs: 2 });
+    expect(useLiveStore.getState().engineState).toBe('PAUSED');
+
+    const result = withIdAndStart(fixtureRideResult('pocket-twisty'), rideId, '2026-10-05T01:00:00.000Z');
+    engine.outbox.set(rideId, result);
+    engine.active = null;
+    engine.emit('onRideState', { rideId, state: 'IDLE', previous: 'FINALIZING', reason: 'USER', atUtcMs: 3 });
+    engine.emit('onRideFinished', { rideId });
+    await flush();
+    await flush();
+    await flush();
+    expect(useLiveStore.getState().engineState).toBe('IDLE');
+    expect(useLiveStore.getState().warnings).toEqual([]);
+    expect(useLiveStore.getState().lastFinishedRideId).toBe(rideId);
+    expect(await services.rides.getRide(rideId)).not.toBeNull();
+    stop();
+    db.close();
+  });
+
+  it('reports a persist failure without acknowledging', async () => {
+    const { db, engine, services } = await setup();
+    const r = fixtureRideResult('pocket-twisty');
+    engine.outbox.set(r.summary.rideId, r);
+    services.rides.saveRideResult = () => Promise.reject(new Error('locked'));
+    await services.bridge.sync();
+    expect(useLiveStore.getState().lastPersistError).toBe('locked');
+    expect(engine.acked).toEqual([]);
+    db.close();
+  });
+});
+
+describe('engine binding', () => {
+  it('finds the engine in any module export shape', () => {
+    const e = new FakeRideEngine();
+    expect(engineFromModule({ RideEngine: e })).toBe(e);
+    expect(engineFromModule({ default: e })).toBe(e);
+    expect(engineFromModule({ createRideEngine: () => e })).toBe(e);
+    expect(engineFromModule({ something: 1 })).toBeNull();
+    expect(engineFromModule(null)).toBeNull();
+  });
+
+  it('the unavailable engine rejects with a code but answers the startup queries safely', async () => {
+    const e = unavailableEngine();
+    await expect(e.getActiveRide()).resolves.toBeNull();
+    await expect(e.listPendingResults()).resolves.toEqual([]);
+    const err: unknown = await e.startRide({} as never).catch((x: unknown) => x);
+    expect(engineErrorCode(err)).toBe('UNSUPPORTED_PLATFORM');
+    expect(isEngineError(err, 'UNSUPPORTED_PLATFORM')).toBe(true);
+    expect(isEngineError(new Error('x'))).toBe(false);
+    e.addListener('onLiveMetrics', () => undefined).remove();
+  });
+});

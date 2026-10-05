@@ -1,0 +1,442 @@
+import type { Confidence, Corner, MeasuredValue, Placement, RideExtras, RideResult, RideSummary, RouteGeoJson } from '@/engine/types';
+import { minConfidence } from '@/format/confidence';
+import { localParts } from '@/format/time';
+
+import type { Db } from '../db';
+import { bool, nowIso } from '../db';
+import { newId } from '../ids';
+
+export interface RideRecord {
+  id: string;
+  title: string | null;
+  bikeId: string | null;
+  isSelfTest: boolean;
+  rawState: 'ON_DEVICE' | 'DELETED';
+  createdAt: string;
+  summary: RideSummary;
+  extras: RideExtras | null;
+  routeGeoJson: RouteGeoJson | null;
+}
+
+export interface RideListItem {
+  id: string;
+  title: string | null;
+  bikeId: string | null;
+  isSelfTest: boolean;
+  startedAt: string;
+  endedAt: string;
+  timezone: string;
+  distanceM: MeasuredValue;
+  movingTimeS: number;
+  elapsedS: number;
+  cornerCount: number;
+  overallConfidence: Confidence;
+  placement: Placement;
+  serviceRestarts: number;
+  /** Encoded route polyline (precision 5) for the thumbnail, or null without GNSS. */
+  polyline: string | null;
+}
+
+export interface RideListQuery {
+  limit: number;
+  /** Keyset cursor from `nextCursor` of the previous page. */
+  before?: string | undefined;
+  bikeId?: string | undefined;
+  includeSelfTests?: boolean | undefined;
+}
+
+export interface RidePage {
+  items: RideListItem[];
+  nextCursor: string | null;
+}
+
+export interface RangeQuery {
+  from?: string | undefined;
+  to?: string | undefined;
+  bikeId?: string | undefined;
+}
+
+/** Totals over own rides, following `get_personal_stats` (CONTRACTS §10 v1.4). No speed aggregates by design. */
+export interface PersonalStats {
+  rideCount: number;
+  movingTimeS: number;
+  elapsedS: number;
+  cornerCount: number;
+  distanceM: MeasuredValue;
+  ridesWithUnknownDistance: number;
+  elevationGainM: MeasuredValue;
+  ridesWithUnknownElevationGain: number;
+  /** Max lean of the record ride (medium+ confidence only), as that ride's own MeasuredValue. */
+  maxLeanLeftRad: MeasuredValue;
+  maxLeanRightRad: MeasuredValue;
+  leanRecordRideIds: { left: string | null; right: string | null };
+  leanRecordBasisRideCount: number;
+  longestRide: { rideId: string; movingTimeS: number; distanceM: MeasuredValue } | null;
+}
+
+export interface TrendBucket {
+  /** Local start date of the bucket (YYYY-MM-DD; Monday for weeks, 1st for months). */
+  start: string;
+  rideCount: number;
+  distanceM: MeasuredValue;
+  movingTimeS: number;
+  cornerCount: number;
+}
+
+export interface RideRepository {
+  saveRideResult(r: RideResult, meta: { bikeId: string | null; isSelfTest: boolean }): Promise<void>;
+  getRide(id: string): Promise<RideRecord | null>;
+  listRides(q: RideListQuery): Promise<RidePage>;
+  getCorners(id: string): Promise<Corner[]>;
+  setTitle(id: string, title: string | null): Promise<void>;
+  setBike(id: string, bikeId: string | null): Promise<void>;
+  setRawState(id: string, state: 'ON_DEVICE' | 'DELETED'): Promise<void>;
+  deleteRide(id: string): Promise<void>;
+  listAllIds(): Promise<string[]>;
+  getPersonalStats(range: RangeQuery): Promise<PersonalStats>;
+  getTrends(range: { from: string; to: string; bikeId?: string | undefined }, bucket: 'week' | 'month'): Promise<TrendBucket[]>;
+}
+
+interface RideRow {
+  id: string;
+  title: string | null;
+  bike_id: string | null;
+  is_self_test: number;
+  raw_state: 'ON_DEVICE' | 'DELETED';
+  created_at: string;
+  summary: string;
+  extras: string | null;
+  route_geojson: string | null;
+}
+
+interface ListRow {
+  id: string;
+  title: string | null;
+  bike_id: string | null;
+  is_self_test: number;
+  started_at: string;
+  ended_at: string;
+  timezone: string;
+  distance_m: number | null;
+  distance_conf: Confidence | null;
+  distance_sd: number | null;
+  moving_time_s: number;
+  elapsed_s: number;
+  corner_count: number;
+  overall_confidence: Confidence;
+  placement: Placement;
+  service_restarts: number | null;
+  polyline: string | null;
+}
+
+interface StatsRow {
+  id: string;
+  started_at: string;
+  timezone: string;
+  moving_time_s: number;
+  elapsed_s: number;
+  corner_count: number;
+  distance_m: number | null;
+  distance_conf: Confidence | null;
+  distance_sd: number | null;
+  gain_m: number | null;
+  gain_conf: Confidence | null;
+  gain_sd: number | null;
+  left_v: number | null;
+  left_conf: Confidence | null;
+  left_sd: number | null;
+  right_v: number | null;
+  right_conf: Confidence | null;
+  right_sd: number | null;
+}
+
+const ZERO: MeasuredValue = { value: 0, confidence: 'high', sd: 0 };
+
+/** Σ of known values, minimum confidence, Σ sd (CONTRACTS v1.4 rule); `{0, high, 0}` when nothing is known. */
+export function sumMeasured(values: readonly MeasuredValue[]): { total: MeasuredValue; unknown: number } {
+  let sum = 0;
+  let sd = 0;
+  let sdKnown = true;
+  let unknown = 0;
+  const confs: Confidence[] = [];
+  for (const v of values) {
+    if (v.value == null || v.confidence == null) {
+      unknown++;
+      continue;
+    }
+    sum += v.value;
+    confs.push(v.confidence);
+    if (v.sd == null) sdKnown = false;
+    else sd += v.sd;
+  }
+  if (confs.length === 0) return { total: { ...ZERO }, unknown };
+  return { total: { value: sum, confidence: minConfidence(confs), sd: sdKnown ? sd : null }, unknown };
+}
+
+const atLeastMedium = (c: Confidence | null) => c === 'medium' || c === 'high';
+
+function encodeCursor(startedAt: string, id: string): string {
+  return `${startedAt}|${id}`;
+}
+
+function decodeCursor(c: string): { startedAt: string; id: string } | null {
+  const i = c.lastIndexOf('|');
+  if (i <= 0) return null;
+  return { startedAt: c.slice(0, i), id: c.slice(i + 1) };
+}
+
+function rangeWhere(range: RangeQuery): { sql: string; params: (string | number)[] } {
+  const parts = ['deleted_at IS NULL', 'is_self_test = 0'];
+  const params: (string | number)[] = [];
+  if (range.from) {
+    parts.push('started_at >= ?');
+    params.push(range.from);
+  }
+  if (range.to) {
+    parts.push('started_at < ?');
+    params.push(range.to);
+  }
+  if (range.bikeId) {
+    parts.push('bike_id = ?');
+    params.push(range.bikeId);
+  }
+  return { sql: parts.join(' AND '), params };
+}
+
+const STATS_COLUMNS = `id, started_at, timezone, moving_time_s, elapsed_s, corner_count,
+  distance_m, json_extract(summary,'$.distanceM.confidence') AS distance_conf, json_extract(summary,'$.distanceM.sd') AS distance_sd,
+  elevation_gain_m AS gain_m, json_extract(summary,'$.elevation.gainM.confidence') AS gain_conf, json_extract(summary,'$.elevation.gainM.sd') AS gain_sd,
+  max_lean_left_rad AS left_v, json_extract(summary,'$.lean.maxLeftRad.confidence') AS left_conf, json_extract(summary,'$.lean.maxLeftRad.sd') AS left_sd,
+  max_lean_right_rad AS right_v, json_extract(summary,'$.lean.maxRightRad.confidence') AS right_conf, json_extract(summary,'$.lean.maxRightRad.sd') AS right_sd`;
+
+const mv = (value: number | null, confidence: Confidence | null, sd: number | null): MeasuredValue =>
+  value == null || confidence == null ? { value: null, confidence: null, sd: null } : { value, confidence, sd };
+
+function pad(n: number): string {
+  return n < 10 ? `0${n}` : String(n);
+}
+
+/** Local bucket start (YYYY-MM-DD) of an instant in its ride timezone. */
+export function bucketStart(iso: string, timeZone: string | null, bucket: 'week' | 'month'): string | null {
+  const p = localParts(iso, timeZone);
+  if (!p) return null;
+  if (bucket === 'month') return `${p.year}-${pad(p.month)}-01`;
+  const d = new Date(Date.UTC(p.year, p.month - 1, p.day));
+  const mondayOffset = (p.weekday + 6) % 7;
+  d.setUTCDate(d.getUTCDate() - mondayOffset);
+  return d.toISOString().slice(0, 10);
+}
+
+function nextBucket(start: string, bucket: 'week' | 'month'): string {
+  const d = new Date(`${start}T00:00:00Z`);
+  if (bucket === 'week') d.setUTCDate(d.getUTCDate() + 7);
+  else d.setUTCMonth(d.getUTCMonth() + 1);
+  return d.toISOString().slice(0, 10);
+}
+
+export function createRideRepository(db: Db): RideRepository {
+  const repo: RideRepository = {
+    async saveRideResult(r, meta) {
+      const s = r.summary;
+      if (s.rideId !== r.style.rideId && r.style.rideId !== null) throw new Error('style profile belongs to another ride');
+      const now = nowIso();
+      await db.tx(async (t) => {
+        const bikeOk = meta.bikeId ? await t.first<{ id: string }>('SELECT id FROM bikes WHERE id = ?', [meta.bikeId]) : null;
+        const bikeId = bikeOk ? meta.bikeId : null;
+        await t.run(
+          `INSERT INTO rides (id, bike_id, group_ride_id, summary, route_geojson, extras, is_self_test, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET summary = excluded.summary, route_geojson = excluded.route_geojson, extras = excluded.extras,
+             bike_id = COALESCE(rides.bike_id, excluded.bike_id), updated_at = excluded.updated_at,
+             sync_state = CASE WHEN rides.sync_state = 'SYNCED' THEN 'PENDING' ELSE rides.sync_state END`,
+          [s.rideId, bikeId, s.groupRideId, JSON.stringify(s), r.routeGeoJson ? JSON.stringify(r.routeGeoJson) : null, JSON.stringify(r.extras), bool(meta.isSelfTest), now, now],
+        );
+        await t.run(
+          `INSERT INTO ride_corners (ride_id, schema_version, corners, corner_count) VALUES (?, 1, ?, ?)
+           ON CONFLICT(ride_id) DO UPDATE SET corners = excluded.corners, corner_count = excluded.corner_count, schema_version = excluded.schema_version`,
+          [s.rideId, JSON.stringify(r.corners), r.corners.length],
+        );
+        await t.run("DELETE FROM riding_style_profiles WHERE ride_id = ? AND scope = 'RIDE'", [s.rideId]);
+        await t.run(
+          "INSERT INTO riding_style_profiles (id, scope, ride_id, computed_at, core_version, profile) VALUES (?, 'RIDE', ?, ?, ?, ?)",
+          [newId(), s.rideId, r.style.computedAt, r.style.coreVersion, JSON.stringify(r.style)],
+        );
+      });
+    },
+
+    async getRide(id) {
+      const row = await db.first<RideRow>(
+        'SELECT id, title, bike_id, is_self_test, raw_state, created_at, summary, extras, route_geojson FROM rides WHERE id = ? AND deleted_at IS NULL',
+        [id],
+      );
+      if (!row) return null;
+      return {
+        id: row.id,
+        title: row.title,
+        bikeId: row.bike_id,
+        isSelfTest: row.is_self_test === 1,
+        rawState: row.raw_state,
+        createdAt: row.created_at,
+        summary: JSON.parse(row.summary) as RideSummary,
+        extras: row.extras ? (JSON.parse(row.extras) as RideExtras) : null,
+        routeGeoJson: row.route_geojson ? (JSON.parse(row.route_geojson) as RouteGeoJson) : null,
+      };
+    },
+
+    async listRides(q) {
+      const where = ['deleted_at IS NULL'];
+      const params: (string | number)[] = [];
+      if (q.includeSelfTests !== true) where.push('is_self_test = 0');
+      if (q.bikeId) {
+        where.push('bike_id = ?');
+        params.push(q.bikeId);
+      }
+      const cursor = q.before ? decodeCursor(q.before) : null;
+      if (cursor) {
+        where.push('(started_at < ? OR (started_at = ? AND id < ?))');
+        params.push(cursor.startedAt, cursor.startedAt, cursor.id);
+      }
+      const limit = Math.max(1, Math.min(200, Math.trunc(q.limit)));
+      const rows = await db.all<ListRow>(
+        `SELECT id, title, bike_id, is_self_test, started_at, ended_at, timezone, distance_m,
+           json_extract(summary,'$.distanceM.confidence') AS distance_conf, json_extract(summary,'$.distanceM.sd') AS distance_sd,
+           moving_time_s, elapsed_s, corner_count, overall_confidence, placement,
+           json_extract(summary,'$.dataQuality.serviceRestarts') AS service_restarts,
+           json_extract(summary,'$.route.polyline') AS polyline
+         FROM rides WHERE ${where.join(' AND ')} ORDER BY started_at DESC, id DESC LIMIT ?`,
+        [...params, limit + 1],
+      );
+      const page = rows.slice(0, limit);
+      const last = page[page.length - 1];
+      return {
+        items: page.map((r) => ({
+          id: r.id,
+          title: r.title,
+          bikeId: r.bike_id,
+          isSelfTest: r.is_self_test === 1,
+          startedAt: r.started_at,
+          endedAt: r.ended_at,
+          timezone: r.timezone,
+          distanceM: mv(r.distance_m, r.distance_conf, r.distance_sd),
+          movingTimeS: r.moving_time_s,
+          elapsedS: r.elapsed_s,
+          cornerCount: r.corner_count,
+          overallConfidence: r.overall_confidence,
+          placement: r.placement,
+          serviceRestarts: r.service_restarts ?? 0,
+          polyline: r.polyline,
+        })),
+        nextCursor: rows.length > limit && last ? encodeCursor(last.started_at, last.id) : null,
+      };
+    },
+
+    async getCorners(id) {
+      const row = await db.first<{ corners: string }>('SELECT corners FROM ride_corners WHERE ride_id = ?', [id]);
+      return row ? (JSON.parse(row.corners) as Corner[]) : [];
+    },
+
+    async setTitle(id, title) {
+      const t = title?.trim() ?? '';
+      await db.run('UPDATE rides SET title = ?, updated_at = ? WHERE id = ?', [t === '' ? null : t.slice(0, 80), nowIso(), id]);
+    },
+
+    async setBike(id, bikeId) {
+      await db.run('UPDATE rides SET bike_id = ?, updated_at = ? WHERE id = ?', [bikeId, nowIso(), id]);
+    },
+
+    async setRawState(id, state) {
+      await db.run('UPDATE rides SET raw_state = ?, updated_at = ? WHERE id = ?', [state, nowIso(), id]);
+    },
+
+    async deleteRide(id) {
+      await db.tx(async (t) => {
+        const row = await t.first<{ sync_state: string }>('SELECT sync_state FROM rides WHERE id = ?', [id]);
+        if (!row) return;
+        if (row.sync_state === 'LOCAL') {
+          // Never synced: hard delete; corners and the RIDE profile cascade.
+          await t.run('DELETE FROM rides WHERE id = ?', [id]);
+        } else {
+          // Phase 3: a synced ride becomes a tombstone until the remote delete succeeds.
+          const now = nowIso();
+          await t.run("UPDATE rides SET deleted_at = ?, updated_at = ?, sync_state = 'PENDING' WHERE id = ?", [now, now, id]);
+        }
+      });
+    },
+
+    async listAllIds() {
+      const rows = await db.all<{ id: string }>('SELECT id FROM rides');
+      return rows.map((r) => r.id);
+    },
+
+    async getPersonalStats(range) {
+      const w = rangeWhere(range);
+      const rows = await db.all<StatsRow>(`SELECT ${STATS_COLUMNS} FROM rides WHERE ${w.sql}`, w.params);
+      const dist = sumMeasured(rows.map((r) => mv(r.distance_m, r.distance_conf, r.distance_sd)));
+      const gain = sumMeasured(rows.map((r) => mv(r.gain_m, r.gain_conf, r.gain_sd)));
+      let left: StatsRow | null = null;
+      let right: StatsRow | null = null;
+      let leanBasis = 0;
+      let longest: StatsRow | null = null;
+      for (const r of rows) {
+        const leftOk = r.left_v != null && atLeastMedium(r.left_conf);
+        const rightOk = r.right_v != null && atLeastMedium(r.right_conf);
+        if (leftOk || rightOk) leanBasis++;
+        if (leftOk && (left === null || (r.left_v ?? 0) > (left.left_v ?? 0))) left = r;
+        if (rightOk && (right === null || (r.right_v ?? 0) > (right.right_v ?? 0))) right = r;
+        if (longest === null || r.moving_time_s > longest.moving_time_s) longest = r;
+      }
+      return {
+        rideCount: rows.length,
+        movingTimeS: rows.reduce((a, r) => a + (r.moving_time_s || 0), 0),
+        elapsedS: rows.reduce((a, r) => a + (r.elapsed_s || 0), 0),
+        cornerCount: rows.reduce((a, r) => a + (r.corner_count || 0), 0),
+        distanceM: dist.total,
+        ridesWithUnknownDistance: dist.unknown,
+        elevationGainM: gain.total,
+        ridesWithUnknownElevationGain: gain.unknown,
+        maxLeanLeftRad: left ? mv(left.left_v, left.left_conf, left.left_sd) : mv(null, null, null),
+        maxLeanRightRad: right ? mv(right.right_v, right.right_conf, right.right_sd) : mv(null, null, null),
+        leanRecordRideIds: { left: left?.id ?? null, right: right?.id ?? null },
+        leanRecordBasisRideCount: leanBasis,
+        longestRide: longest
+          ? { rideId: longest.id, movingTimeS: longest.moving_time_s, distanceM: mv(longest.distance_m, longest.distance_conf, longest.distance_sd) }
+          : null,
+      };
+    },
+
+    async getTrends(range, bucket) {
+      const w = rangeWhere(range);
+      const rows = await db.all<StatsRow>(`SELECT ${STATS_COLUMNS} FROM rides WHERE ${w.sql}`, w.params);
+      const byBucket = new Map<string, StatsRow[]>();
+      for (const r of rows) {
+        const k = bucketStart(r.started_at, r.timezone, bucket);
+        if (k === null) continue;
+        const list = byBucket.get(k) ?? [];
+        list.push(r);
+        byBucket.set(k, list);
+      }
+      const first = bucketStart(range.from, null, bucket);
+      const lastInstant = new Date(new Date(range.to).getTime() - 1).toISOString();
+      const last = bucketStart(lastInstant, null, bucket);
+      const keys = new Set(byBucket.keys());
+      if (first && last) {
+        let k = first;
+        for (let guard = 0; k <= last && guard < 1000; guard++) {
+          keys.add(k);
+          k = nextBucket(k, bucket);
+        }
+      }
+      return [...keys].sort().map((start) => {
+        const list = byBucket.get(start) ?? [];
+        return {
+          start,
+          rideCount: list.length,
+          distanceM: sumMeasured(list.map((r) => mv(r.distance_m, r.distance_conf, r.distance_sd))).total,
+          movingTimeS: list.reduce((a, r) => a + (r.moving_time_s || 0), 0),
+          cornerCount: list.reduce((a, r) => a + (r.corner_count || 0), 0),
+        };
+      });
+    },
+  };
+  return repo;
+}
