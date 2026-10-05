@@ -1,0 +1,2 @@
+# Splinter findings (WARN/ERROR) that are intentional. One cache_key per line; '#' starts a comment.
+# Every entry needs a reason. INFO-level findings are printed but never fail the run.

@@ -1,0 +1,1118 @@
+package app.ridebuddy.core.estimation
+
+import app.ridebuddy.core.RideConfig
+import app.ridebuddy.core.analysis.RideTrace
+import app.ridebuddy.core.analysis.TickFlags
+import app.ridebuddy.core.events.CrashDetector
+import app.ridebuddy.core.events.LiveBrakingTracker
+import app.ridebuddy.core.events.LiveCornerTracker
+import app.ridebuddy.core.math.Biquad
+import app.ridebuddy.core.math.BiquadCoefficients
+import app.ridebuddy.core.math.G0
+import app.ridebuddy.core.math.Mat3
+import app.ridebuddy.core.math.Vec3
+import app.ridebuddy.core.math.wrapPi
+import app.ridebuddy.core.model.Confidence
+import app.ridebuddy.core.model.DataQualityNote
+import app.ridebuddy.core.model.MotionState
+import app.ridebuddy.core.model.Placement
+import app.ridebuddy.core.sensor.AccelSample
+import app.ridebuddy.core.sensor.BaroSample
+import app.ridebuddy.core.sensor.GnssFix
+import app.ridebuddy.core.sensor.GyroSample
+import app.ridebuddy.core.sensor.ObdSample
+import app.ridebuddy.core.sensor.ObdSignal
+import kotlin.math.abs
+import kotlin.math.atan
+import kotlin.math.atan2
+import kotlin.math.exp
+import kotlin.math.max
+import kotlin.math.roundToLong
+import kotlin.math.sqrt
+
+/**
+ * The committed processing pipeline. It receives samples strictly in time order (from [StreamMerger]) and runs:
+ *
+ *  - per gyro sample: ESKF attitude propagation, crash tumble trigger;
+ *  - per accel sample: tick block accumulation, saturation check, crash impact/free-fall triggers;
+ *  - per tick (20 Hz): speed prediction, lag-compensated GNSS updates, compensated attitude update (10 Hz),
+ *    yaw rate, lean, accelerations, placement, motion state, corner/braking/crash state machines, and one
+ *    [RideTrace] row for the post-ride analysis.
+ *
+ * Everything here depends only on sample times and values, so replays are deterministic.
+ */
+internal class RidePipeline(private val config: RideConfig) {
+    val tickNs: Long = (1e9 / config.liveTickHz).roundToLong()
+    private val tickS = tickNs / 1e9
+
+    val eskf = AttitudeEskf()
+    val axis = ForwardAxisEstimator(PlacementParams.of(Placement.UNKNOWN).axisForgettingS)
+    val speed = SpeedFilter()
+    val lag = GnssLagEstimator()
+    val placementDetector = PlacementDetector(config.declaredPlacement)
+    private val changeDetector = PlacementChangeDetector()
+    val elevation = ElevationEstimator()
+    val gnss = GnssTracker(config.bootToUtcOffsetNs)
+    val motion = MotionTracker()
+    private val walking = WalkingDetector()
+    val crash = CrashDetector(config.accelMaxRangeMps2)
+    val corners = LiveCornerTracker()
+    val braking = LiveBrakingTracker()
+    val trace = RideTrace()
+    val extremes = LiveExtremes(config.liveTickHz)
+    private val history = TickHistory(((GnssLagEstimator.MAX_LAG_S + 4.0) * config.liveTickHz).toInt())
+    private val initWindow = InitWindow()
+
+    // Time base.
+    var startNs: Long? = null
+        private set
+    var lastTickEndNs = 0L
+        private set
+    private var nextTickEndNs = 0L
+    private var tickIndex = 0L
+    var paused = false
+        private set
+    private var pausedAtNs = 0L
+    var userPausedS = 0.0
+        private set
+    private var pauseBreakPending = false
+
+    // Tick block accumulators.
+    private var accSum = Vec3.ZERO
+    private var accSq = Vec3.ZERO
+    private var accN = 0
+    private var gyroSum = Vec3.ZERO
+    private var gyroN = 0
+    // 0.1 s accelerometer-update block (two ticks at 20 Hz).
+    private var updAccSum = Vec3.ZERO
+    private var updAccSq = Vec3.ZERO
+    private var updAccN = 0
+    private var updYawSum = 0.0
+    private var updYawN = 0
+    private var updTicks = 0
+
+    // Raw-sample bookkeeping.
+    private var lastAccelNs = Long.MIN_VALUE
+    private var lastGyroNs = Long.MIN_VALUE
+    var accelCount = 0L
+        private set
+    var gyroCount = 0L
+        private set
+    var accelGapS = 0.0
+        private set
+    var gyroGapS = 0.0
+        private set
+    var imuSaturated = false
+        private set
+    private val rate = RateMonitor()
+    private var lastGyroSampleNs = Long.MIN_VALUE
+
+    // GNSS-derived quantities.
+    private val pendingFixes = ArrayList<PendingFix>()
+    private var prevSpeedFix: GnssFix? = null
+    private var prevCourseFix: GnssFix? = null
+    var lastSpeedAcceptNs = Long.MIN_VALUE
+        private set
+    private var lastGnssFastNs = Long.MIN_VALUE
+    private var gnssAccel = Double.NaN
+    private var gnssAccelStampNs = Long.MIN_VALUE
+    private var courseRateYaw = Double.NaN
+    private var lastAImu = Double.NaN
+    private var courseRateStampNs = Long.MIN_VALUE
+
+    // Live signal state.
+    private val yawLpf = Biquad(BiquadCoefficients.butterworthLowPass(1.5, config.liveTickHz))
+    private val longLpf = Biquad(BiquadCoefficients.butterworthLowPass(3.0, config.liveTickHz))
+    private var lastYawForLpf = 0.0
+    private var prevALatRaw = Double.NaN
+    private var bodyYawUntilNs = Long.MIN_VALUE
+    var bodyYawS = 0.0
+        private set
+    private val yawNoise = YawNoiseEstimator()
+    private var prevLean = Double.NaN
+    private var leanRate = 0.0
+    private var prevOmegaH: Vec3? = null
+    private var omegaDotH = 0.0
+    private val longHistory = ArrayDeque<Double>()
+    private var noGyroDown: Vec3? = null
+    val mountReference = MountReference()
+
+    // Stillness.
+    private var gyroMagLpf = OnePole(0.5)
+    private var hMagLpf = OnePole(1.0)
+    private var stillS = 0.0
+    private var zeroRateOmegaSum = Vec3.ZERO
+    private var zeroRateTicks = 0
+
+    // Distances.
+    var distanceMovingM = 0.0
+        private set
+    var distanceAllM = 0.0
+        private set
+
+    // Placement bookkeeping.
+    var placementChanges = 0
+        private set
+    private var lastPlacementChangeNs = Long.MIN_VALUE
+    private var lastPlacement = placementDetector.placement
+    val placementSeconds = mutableMapOf<Placement, Double>()
+
+    // OBD.
+    val obdLatest = LinkedHashMap<ObdSignal, Pair<Long, Double>>()
+    var obdCoolantMax = Double.NaN
+        private set
+    var obdBatteryMin = Double.NaN
+        private set
+
+    var mockSeen = false
+        private set
+    var lowRateTicks = 0L
+        private set
+
+    /** Latest live signals (committed time), consumed by LiveMetrics and the head predictor. */
+    var signals = LiveSignals.EMPTY
+        private set
+
+    val placement: Placement get() = placementDetector.placement
+
+    // ---------------------------------------------------------------- inputs
+
+    fun onAccel(s: AccelSample) {
+        if (!ensureStarted(s.tNs)) return
+        advanceTicks(s.tNs)
+        val f = s.vec()
+        if (!f.isFinite()) return
+        if (lastAccelNs != Long.MIN_VALUE) {
+            val dt = (s.tNs - lastAccelNs) / 1e9
+            if (dt > IMU_GAP_S) accelGapS += dt
+        }
+        lastAccelNs = s.tNs
+        accelCount++
+        rate.onAccel(s.tNs)
+        config.accelMaxRangeMps2?.let { if (f.maxAbs() >= 0.95 * it) imuSaturated = true }
+        crash.onAccel(s.tNs, f)
+        accSum += f
+        accSq += Vec3(f.x * f.x, f.y * f.y, f.z * f.z)
+        accN++
+        if (!eskf.initialised) initWindow.addAccel(s.tNs, f)
+    }
+
+    fun onGyro(s: GyroSample) {
+        if (!ensureStarted(s.tNs)) return
+        advanceTicks(s.tNs)
+        val w = s.vec()
+        if (!w.isFinite()) return
+        if (lastGyroNs != Long.MIN_VALUE) {
+            val dt = (s.tNs - lastGyroNs) / 1e9
+            if (dt > IMU_GAP_S) {
+                gyroGapS += dt
+                // The rotation during the gap is unknown: propagate one nominal step, then inflate the tilt.
+                if (dt > 1.0) eskf.inflateTilt(minOf(0.05 + 0.02 * dt, 0.5), 0.005)
+            }
+            eskf.propagate(w, minOf(dt, IMU_GAP_S))
+        }
+        lastGyroNs = s.tNs
+        lastGyroSampleNs = s.tNs
+        gyroCount++
+        rate.onGyro(s.tNs)
+        crash.onGyro(s.tNs, w - eskf.bias, if (eskf.initialised) eskf.down() else null)
+        gyroSum += w
+        gyroN++
+        if (!eskf.initialised) initWindow.addGyro(w)
+    }
+
+    fun onGnss(fix: GnssFix) {
+        if (!ensureStarted(fix.tNs)) return
+        advanceTicks(fix.tNs)
+        if (fix.isMock) mockSeen = true
+        // The speed update is applied at once (it drives the live speed); updates that need tick history over the
+        // fix interval (forward-axis regression, lag estimation, course rate) run at the next tick.
+        val params = PlacementParams.of(placementDetector.placement)
+        val accepted = speedUpdate(fix)
+        gnss.onFix(fix, distanceAllM, motion.state == MotionState.MOVING, accepted)
+        elevation.onGnss(fix.tNs / 1e9, fix.altMslM, fix.altEllM, fix.vAccM, fix.speedMps?.takeIf { it.isFinite() } ?: max(0.0, speed.v))
+        pendingFixes.add(PendingFix(fix, accepted, params))
+    }
+
+    fun onBaro(s: BaroSample) {
+        if (!ensureStarted(s.tNs)) return
+        advanceTicks(s.tNs)
+        elevation.onBaro(s.tNs / 1e9, s.pressurePa)
+    }
+
+    fun onObd(s: ObdSample) {
+        if (!ensureStarted(s.tNs)) return
+        advanceTicks(s.tNs)
+        if (!s.value.isFinite()) return
+        obdLatest[s.signal] = Pair(s.tNs, s.value)
+        if (s.signal == ObdSignal.COOLANT_TEMP && !(s.value <= obdCoolantMax)) obdCoolantMax = s.value
+        if (s.signal == ObdSignal.CONTROL_MODULE_VOLTAGE && !(s.value >= obdBatteryMin)) obdBatteryMin = s.value
+    }
+
+    /** Advance the committed clock to [tNs] (used for pause and finish). */
+    fun advanceTo(tNs: Long) {
+        if (startNs == null || paused) return
+        advanceTicks(tNs)
+    }
+
+    fun pause(tNs: Long) {
+        if (paused || startNs == null) return
+        advanceTicks(tNs)
+        paused = true
+        pausedAtNs = tNs
+    }
+
+    fun resume(tNs: Long) {
+        if (!paused) return
+        paused = false
+        userPausedS += (tNs - pausedAtNs) / 1e9
+        lastTickEndNs = tNs
+        nextTickEndNs = tNs + tickNs
+        clearBlocks()
+        lastGyroNs = Long.MIN_VALUE
+        lastAccelNs = Long.MIN_VALUE
+        history.clear()
+        pendingFixes.clear()
+        prevSpeedFix = null
+        prevCourseFix = null
+        eskf.inflateTilt(0.1, 0.005)
+        speed.inflateSpeedVariance(4.0)
+        pauseBreakPending = true
+    }
+
+    fun finish(endNs: Long) {
+        if (startNs == null) return
+        if (!paused) advanceTicks(endNs)
+        gnss.finish(endNs, motion.state == MotionState.MOVING)
+    }
+
+    // ---------------------------------------------------------------- tick machinery
+
+    private fun ensureStarted(tNs: Long): Boolean {
+        if (paused) return false
+        if (startNs == null) {
+            startNs = tNs
+            lastTickEndNs = tNs
+            nextTickEndNs = tNs + tickNs
+        }
+        return true
+    }
+
+    private fun advanceTicks(tNs: Long) {
+        while (nextTickEndNs <= tNs) {
+            runTick(nextTickEndNs)
+            lastTickEndNs = nextTickEndNs
+            nextTickEndNs += tickNs
+        }
+    }
+
+    private fun clearBlocks() {
+        accSum = Vec3.ZERO; accSq = Vec3.ZERO; accN = 0
+        gyroSum = Vec3.ZERO; gyroN = 0
+        updAccSum = Vec3.ZERO; updAccSq = Vec3.ZERO; updAccN = 0; updYawSum = 0.0; updYawN = 0; updTicks = 0
+    }
+
+    private fun runTick(endNs: Long) {
+        val dt = (endNs - lastTickEndNs) / 1e9
+        if (dt <= 0) return
+        tickIndex++
+        var flags = 0
+        if (pauseBreakPending) {
+            flags = flags or TickFlags.PAUSED_BEFORE
+            pauseBreakPending = false
+        }
+
+        // 1. Block means.
+        val fMean = if (accN > 0) accSum / accN.toDouble() else null
+        val withinVar = if (accN > 1 && fMean != null) {
+            val m2 = accSq / accN.toDouble()
+            (m2.x - fMean.x * fMean.x) + (m2.y - fMean.y * fMean.y) + (m2.z - fMean.z * fMean.z)
+        } else {
+            0.0
+        }.coerceAtLeast(0.0)
+        val wMean = if (gyroN > 0) gyroSum / gyroN.toDouble() else null
+        val gyroRecent = lastGyroSampleNs != Long.MIN_VALUE && endNs - lastGyroSampleNs < NO_GYRO_AFTER_NS
+        if (fMean != null && wMean != null) flags = flags or TickFlags.IMU_OK
+        rate.onTick(endNs)
+        val lowRate = rate.lowRate()
+        if (lowRate) {
+            flags = flags or TickFlags.LOW_IMU_RATE
+            lowRateTicks++
+        }
+
+        // 2. Attitude initialisation (quasi-static window preferred).
+        if (!eskf.initialised) initWindow.tryInitialise(endNs, eskf)
+
+        // 3. Basic signals.
+        val down: Vec3? = when {
+            eskf.initialised && gyroRecent -> eskf.down()
+            fMean != null -> noGyroDown(fMean, dt)
+            else -> null
+        }
+        val omega = if (wMean != null && eskf.initialised) wMean - eskf.bias else wMean
+        // Rotation rate about the gravity vertical (what the ESKF course-rate model uses).
+        val yawVertical: Double = if (omega != null && down != null && gyroRecent) omega dot down else Double.NaN
+        val h = if (fMean != null && down != null) fMean.rejectFrom(down) else null
+        val omegaH = if (omega != null && down != null) omega.rejectFrom(down) else null
+        if (omegaH != null) {
+            prevOmegaH?.let { omegaDotH = (omegaH - it).norm() / dt }
+            prevOmegaH = omegaH
+        }
+        val params = PlacementParams.of(placementDetector.placement)
+        axis.setForgettingTau(params.axisForgettingS)
+
+        // 4. Speed filter mode and prediction.
+        val axisValid = axis.isValid && h != null
+        val xHat = if (axisValid) axis.estimate!!.rejectFrom(down!!).normalized() else null
+        val yawRaw = bikeYawRate(yawVertical, omega, down, xHat, prevLean)
+        val aImu = if (xHat != null) h!! dot xHat else Double.NaN
+        val desired = if (axisValid) SpeedFilter.Mode.IMU_AIDED else SpeedFilter.Mode.GNSS_ONLY
+        if (speed.mode != desired) {
+            if (DEBUG) println("DBG mode -> $desired at ${(endNs - (startNs ?: 0)) / 1e9} axisSd=${axis.angleSdRad} scale=${axis.scale}")
+            speed.switchMode(desired, if (desired == SpeedFilter.Mode.GNSS_ONLY && !gnssAccel.isNaN()) gnssAccel else 0.0)
+            flags = flags or TickFlags.MODE_RESET
+        }
+        val axisSd = if (axisValid) axis.angleSdRad else Double.NaN
+        val prevV = signals.speedMps.takeIf { it.isFinite() } ?: 0.0
+        val misalignPsd = if (axisValid) axisSd * abs(prevV * (if (yawRaw.isNaN()) 0.0 else yawRaw)) else 0.0
+        val psd = sqrt(params.speedAccelPsd * params.speedAccelPsd + misalignPsd * misalignPsd)
+        speed.predict(dt, if (aImu.isNaN()) 0.0 else aImu, psd)
+        lastAImu = aImu
+        if (speed.mode == SpeedFilter.Mode.IMU_AIDED) flags = flags or TickFlags.MODE_IMU
+        if (speed.initialised) flags = flags or TickFlags.SPEED_VALID
+
+        // 5. Tick history (needed by the GNSS updates below).
+        val vNow = max(0.0, speed.v)
+        history.add(
+            TickRecord(
+                tStart = lastTickEndNs, tEnd = endNs,
+                accelDv = if (aImu.isNaN()) Double.NaN else aImu * dt,
+                yawDelta = if (yawVertical.isNaN()) Double.NaN else yawVertical * dt,
+                down = down, omega = omega, h = h,
+                latDown = if (!yawRaw.isNaN() && down != null) down * (vNow * yawRaw) else null,
+            ),
+        )
+
+        // 6. GNSS fixes that arrived during this tick.
+        if (pendingFixes.isNotEmpty()) {
+            for (p in pendingFixes) afterFix(p)
+            pendingFixes.clear()
+        }
+
+        // 7. Compensated accelerometer update of the attitude filter at 10 Hz.
+        if (fMean != null) {
+            updAccSum += accSum
+            updAccSq += accSq
+            updAccN += accN
+        }
+        if (!yawRaw.isNaN()) {
+            updYawSum += yawRaw
+            updYawN++
+        }
+        updTicks++
+        if (updTicks >= UPDATE_TICKS) {
+            attitudeUpdate(params, xHat, down)
+            updAccSum = Vec3.ZERO; updAccSq = Vec3.ZERO; updAccN = 0; updYawSum = 0.0; updYawN = 0; updTicks = 0
+        }
+
+        // 8. Stillness, ZUPT and zero-rate updates.
+        val gnssRecentlyMoving = lastGnssFastNs != Long.MIN_VALUE && endNs - lastGnssFastNs < 3_000_000_000L
+        if (omega != null) gyroMagLpf.update(omega.norm(), dt)
+        if (h != null) hMagLpf.update(h.norm(), dt)
+        val stillNow = omega != null && gyroMagLpf.value < 0.05 && hMagLpf.value < 0.3 && !gnssRecentlyMoving
+        stillS = if (stillNow) stillS + dt else 0.0
+        val still = stillS >= 2.0
+        if (still) flags = flags or TickFlags.STILL
+        if (still && tickIndex % ZUPT_EVERY_TICKS == 0L) speed.zeroVelocityUpdate(0.05)
+        if (still && gyroMagLpf.value < 0.03 && wMean != null) {
+            zeroRateOmegaSum += wMean
+            zeroRateTicks++
+            if (zeroRateTicks >= ZUPT_EVERY_TICKS) {
+                eskf.zeroRateUpdate(zeroRateOmegaSum / zeroRateTicks.toDouble(), 0.005)
+                zeroRateOmegaSum = Vec3.ZERO
+                zeroRateTicks = 0
+            }
+        } else {
+            zeroRateOmegaSum = Vec3.ZERO
+            zeroRateTicks = 0
+        }
+
+        // 9. Live signals: yaw (with body-motion suppression), lateral/longitudinal acceleration, lean.
+        val v = if (speed.initialised) max(0.0, speed.v) else Double.NaN
+        val vForYaw = if (v.isNaN()) 0.0 else v
+        var yawInput = yawRaw
+        if (yawRaw.isNaN() && !courseRateYaw.isNaN() && endNs - courseRateStampNs < 3_000_000_000L) {
+            yawInput = courseRateYaw // no gyro: degrade to the GNSS course rate
+        }
+        if (!yawInput.isNaN()) {
+            val aLatRaw = vForYaw * yawInput
+            if (!prevALatRaw.isNaN() && vForYaw > 3.0 && abs(aLatRaw - prevALatRaw) / dt > BODY_YAW_SLEW) {
+                bodyYawUntilNs = endNs + BODY_YAW_HOLD_NS
+            }
+            prevALatRaw = aLatRaw
+        }
+        val bodyYaw = endNs <= bodyYawUntilNs
+        if (bodyYaw) {
+            flags = flags or TickFlags.BODY_YAW
+            bodyYawS += dt
+        }
+        if (!yawInput.isNaN() && !bodyYaw) lastYawForLpf = yawInput
+        val yawRate = if (yawInput.isNaN()) Double.NaN else yawLpf.filter(lastYawForLpf)
+        val vSd = speed.speedSd
+        val straightish = !yawRate.isNaN() && abs(yawRate) < 0.08
+        if (!yawRate.isNaN() && !v.isNaN() && v >= 5.0) yawNoise.onTick(dt, yawRate, straightish && !bodyYaw)
+        val tiltSd = if (eskf.initialised) eskf.horizontalTiltSd() else 0.2
+        val yawSd = sqrt(
+            sq(if (eskf.initialised) eskf.verticalBiasSd() else 0.02) + sq(yawNoise.sigma(params.bodyYawRate)) +
+                sq(tiltSd * (omegaH?.norm() ?: 0.0)) + if (yawRaw.isNaN()) sq(0.05) else 0.0,
+        )
+        val aLat = if (yawRate.isNaN() || v.isNaN()) Double.NaN else v * yawRate
+        val aLatSd = if (aLat.isNaN()) Double.NaN else LeanModel.latAccelSd(v, yawRate, vSd, yawSd)
+        var leanKin = Double.NaN
+        var leanKinSd = Double.NaN
+        if (!aLat.isNaN() && v >= LeanModel.MIN_SPEED_MPS) {
+            leanKin = atan(aLat / G0)
+            if (!prevLean.isNaN()) leanRate = 0.7 * leanRate + 0.3 * (leanKin - prevLean) / dt
+            prevLean = leanKin
+            leanKinSd = LeanModel.leanSd(v, yawRate, vSd, yawSd, leanRate)
+        } else {
+            prevLean = Double.NaN
+            leanRate = 0.0
+        }
+        val longAccelRaw = if (speed.initialised) speed.acceleration(if (aImu.isNaN()) 0.0 else aImu) else Double.NaN
+        val longAccel = if (longAccelRaw.isNaN()) Double.NaN else longLpf.filter(longAccelRaw)
+        val longSd = if (speed.mode == SpeedFilter.Mode.IMU_AIDED) {
+            sqrt(sq(speed.secondSd) + sq(axisSd * (if (aLat.isNaN()) 0.0 else aLat)) + sq(0.1))
+        } else {
+            speed.secondSd
+        }
+        longHistory.addLast(longAccel)
+        while (longHistory.size > JERK_TICKS + 1) longHistory.removeFirst()
+        val jerk = if (longHistory.size == JERK_TICKS + 1 && !longAccel.isNaN() && !longHistory.first().isNaN()) {
+            (longAccel - longHistory.first()) / (JERK_TICKS * dt)
+        } else {
+            Double.NaN
+        }
+
+        // 10. Mount reference and attitude lean (MOUNTED only).
+        val placementNow = placementDetector.placement
+        val steadyStraight = straightish && abs(aLat.takeIf { it.isFinite() } ?: 0.0) < 0.3 &&
+            abs(longAccel.takeIf { it.isFinite() } ?: 0.0) < 0.3 && !v.isNaN() && v >= 5.0
+        if (down != null && steadyStraight && eskf.initialised) mountReference.add(down, dt)
+        var leanAtt = Double.NaN
+        var leanAttSd = Double.NaN
+        if (placementNow == Placement.MOUNTED && xHat != null && down != null && mountReference.ready && eskf.initialised) {
+            val z0 = mountReference.down!!
+            val xv = xHat.rejectFrom(z0).normalized()
+            val y0 = z0 cross xv
+            leanAtt = atan2(down dot y0, down dot z0)
+            leanAttSd = sqrt(sq(eskf.tiltSdAbout(xv)) + sq(mountReference.sdRad) + sq(MOUNT_MODEL_SD))
+        }
+
+        // 11. Motion state, distance, time.
+        walking.onTick(dt, fMean?.norm(), if (v.isNaN()) 0.0 else v)
+        motion.onTick(dt, if (v.isNaN()) 0.0 else v, walking.walking)
+        val moving = motion.state == MotionState.MOVING
+        if (moving) flags = flags or TickFlags.MOVING
+        if (!v.isNaN()) {
+            distanceAllM += v * dt
+            if (moving) distanceMovingM += v * dt
+        }
+        if (lastSpeedAcceptNs != Long.MIN_VALUE && endNs - lastSpeedAcceptNs <= 1_500_000_000L) flags = flags or TickFlags.GNSS_FRESH
+        if (axisValid) flags = flags or TickFlags.AXIS_VALID
+        val gnssGap = gnss.lastFix?.let { endNs - it.tNs > 3_000_000_000L } ?: true
+        if (gnssGap) flags = flags or TickFlags.GNSS_GAP
+        if (mockSeen) flags = flags or TickFlags.MOCK
+
+        // 12. Placement classification and step changes.
+        if (moving && !v.isNaN() && v >= 5.0 && fMean != null && omegaH != null && down != null) {
+            val rollKinRate = if (xHat != null) leanRate else 0.0
+            val residual = if (xHat != null) omegaH - xHat * rollKinRate else omegaH
+            placementDetector.onRidingTick(dt, withinVar, fMean, residual, down, straightish && abs(leanRate) < 0.05)
+        }
+        val upright = down != null && (steadyStraight || still)
+        if (down != null && changeDetector.onTick(dt, down, upright)) onPlacementStepChange(endNs)
+        if (placementDetector.placement != lastPlacement) {
+            if (lastPlacement != Placement.UNKNOWN) placementChanges++
+            lastPlacement = placementDetector.placement
+            lastPlacementChangeNs = endNs
+        }
+        placementSeconds[placementNow] = (placementSeconds[placementNow] ?: 0.0) + if (moving) dt else 0.0
+        val unsettled = placementNow == Placement.UNKNOWN ||
+            lastPlacementChangeNs != Long.MIN_VALUE && endNs - lastPlacementChangeNs < 60_000_000_000L
+        if (unsettled) flags = flags or TickFlags.PLACEMENT_UNSETTLED
+
+        // 13. Live state machines and extremes.
+        val gnssFresh = flags and TickFlags.GNSS_FRESH != 0
+        corners.onTick(dt, if (v.isNaN()) 0.0 else v, if (yawRate.isNaN()) 0.0 else yawRate, if (aLat.isNaN()) 0.0 else aLat)
+        braking.onTick(dt, longAccel.takeIf { it.isFinite() })
+        val leanForMax = if (placementNow == Placement.MOUNTED && !leanAtt.isNaN()) leanAtt else leanKin
+        val leanSdForMax = if (placementNow == Placement.MOUNTED && !leanAtt.isNaN()) leanAttSd else leanKinSd
+        extremes.onTick(
+            speed = v, speedSd = vSd, speedEligible = gnssFresh && vSd <= 1.0 && !mockSeen,
+            lean = leanForMax, leanSd = leanSdForMax,
+            leanEligible = !v.isNaN() && v >= LeanModel.LOW_CONFIDENCE_SPEED_MPS && !leanForMax.isNaN() &&
+                leanSdForMax <= 0.087 && !bodyYaw,
+            longAccel = longAccel, longSd = longSd, latAccel = aLat, latSd = aLatSd,
+            accelEligible = moving && !v.isNaN(),
+        )
+
+        // 14. Crash state machine (speed: fresh GNSS Doppler when available).
+        val fixAge = gnss.fixAgeS(endNs)
+        val crashSpeed = gnss.lastFix?.speedMps?.takeIf { fixAge != null && fixAge < 2.0 } ?: (if (v.isNaN()) 0.0 else v)
+        val ridingMotion = (gnss.lastFix?.speedMps ?: 0.0) > 2.0 && fixAge != null && fixAge < 2.0
+        crash.onTick(endNs, crashSpeed, still, ridingMotion, down, mockSeen)
+
+        // 15. Trace row.
+        trace.tNs.add(endNs)
+        trace.dtS.add(dt)
+        trace.flags.add(flags)
+        trace.placement.add(placementNow.ordinal)
+        trace.aImu.add(aImu)
+        trace.yawRaw.add(yawInput)
+        trace.yawSd.add(yawSd)
+        trace.leanAtt.add(leanAtt)
+        trace.leanAttSd.add(leanAttSd)
+        trace.axisSd.add(axisSd)
+        trace.hX.add(h?.x ?: Double.NaN); trace.hY.add(h?.y ?: Double.NaN); trace.hZ.add(h?.z ?: Double.NaN)
+        trace.downX.add(down?.x ?: Double.NaN); trace.downY.add(down?.y ?: Double.NaN); trace.downZ.add(down?.z ?: Double.NaN)
+        trace.tiltSd.add(if (eskf.initialised) tiltSd else Double.NaN)
+        trace.omegaHorizontal.add(omegaH?.norm() ?: Double.NaN)
+
+        signals = LiveSignals(
+            tNs = endNs, speedMps = v, speedSd = vSd, yawRate = yawRate, yawSd = yawSd, latAccel = aLat,
+            latAccelSd = aLatSd, leanKin = leanKin, leanKinSd = leanKinSd, leanAtt = leanAtt, leanAttSd = leanAttSd,
+            longAccel = longAccel, longAccelSd = longSd, jerk = jerk, flags = flags, axis = xHat,
+            leanRate = leanRate,
+        )
+        clearTickBlock()
+    }
+
+    private fun clearTickBlock() {
+        accSum = Vec3.ZERO; accSq = Vec3.ZERO; accN = 0
+        gyroSum = Vec3.ZERO; gyroN = 0
+    }
+
+    /**
+     * Bike yaw rate about the vertical, ψ̇ = ω·d̂ − tan φ·(ω·ŷ_h), with ŷ_h = d̂ × x̂ (horizontal right).
+     *
+     * In a coordinated turn the angular velocity is ψ̇·d̂, so this is exact for any φ. Roll rate (about x̂) does not
+     * enter. Its purpose is the rider's body: a pitch sway of a thigh or torso about the bike's lateral axis
+     * y_b = cos φ·ŷ_h + sin φ·d̂ would leak sin φ·ω_s into the plain vertical projection ω·d̂ when leaned, and is
+     * cancelled exactly here when φ is the chassis lean (equivalently, ψ̇ = ω·z_b / cos φ with z_b the bike's own
+     * vertical axis). φ is the previous tick's effective lean raised by a nominal tyre-width factor (k = 0.15).
+     * Without a valid forward axis the plain vertical projection is used.
+     */
+    private fun bikeYawRate(yawVertical: Double, omega: Vec3?, down: Vec3?, xHat: Vec3?, leanEff: Double): Double {
+        if (yawVertical.isNaN() || omega == null || down == null || xHat == null || leanEff.isNaN()) return yawVertical
+        val phi = LeanModel.chassisFromEffective(leanEff, NOMINAL_TYRE_K)
+        if (abs(phi) > MAX_AXIS_YAW_LEAN) return yawVertical
+        val right = down cross xHat
+        return yawVertical - kotlin.math.tan(phi) * (omega dot right)
+    }
+
+    private fun noGyroDown(f: Vec3, dt: Double): Vec3 {
+        val n = f.norm()
+        val dir = if (n > 1e-3) -f / n else Vec3.Z
+        val prev = noGyroDown
+        noGyroDown = if (prev == null) dir else (prev * (1 - dt / 2.0) + dir * (dt / 2.0)).normalized()
+        return noGyroDown!!
+    }
+
+    // ---------------------------------------------------------------- GNSS
+
+    /**
+     * Lag-compensated Doppler speed update. The filter state is at the last tick T; the speed is valid at
+     * t_v = fix − τ. With delay d = T − t_v the model is z + ∫_{t_v}^{T} a_imu dt = v(T) + b·d (IMU mode). When the
+     * fix is slightly ahead of T (d < 0, at most one tick) the integral is extrapolated with the latest a_imu.
+     */
+    private fun speedUpdate(fix: GnssFix): Boolean {
+        val gnssSpeed = fix.speedMps?.takeIf { it.isFinite() && it >= 0 } ?: return false
+        val lagNs = (lag.lagS * 1e9).roundToLong()
+        val validNs = fix.tNs - lagNs
+        val filterNs = lastTickEndNs
+        val delayS = (filterNs - validNs) / 1e9
+        val aNow = lastAImu.takeIf { it.isFinite() } ?: 0.0
+        val dv = if (delayS >= 0) history.accelIntegral(validNs, filterNs) ?: aNow * delayS else aNow * delayS
+        val sigma = fix.speedAccMps?.takeIf { it.isFinite() && it > 0 }?.coerceAtLeast(0.1) ?: 0.5
+        val accepted = speed.gnssUpdate(gnssSpeed, sigma * sigma, delayS, dv)
+        if (accepted) {
+            lastSpeedAcceptNs = fix.tNs
+            if (gnssSpeed > 1.0) lastGnssFastNs = fix.tNs
+        }
+        return accepted
+    }
+
+    private class PendingFix(val fix: GnssFix, val speedAccepted: Boolean, val params: PlacementParams)
+
+    private fun afterFix(p: PendingFix) {
+        val fix = p.fix
+        val lagNs = (lag.lagS * 1e9).roundToLong()
+        if (p.speedAccepted) {
+            prevSpeedFix?.let { prev -> speedPair(prev, fix, fix.speedMps!!, fix.speedAccMps?.coerceAtLeast(0.1) ?: 0.5, lagNs, p.params) }
+            prevSpeedFix = fix
+        }
+        courseRate(fix, lagNs, p.params)
+    }
+
+    /** Uses two consecutive accepted Doppler speeds: GNSS acceleration, forward-axis regression, lag estimation. */
+    private fun speedPair(prev: GnssFix, fix: GnssFix, v1: Double, sigma: Double, lagNs: Long, params: PlacementParams) {
+        val v0 = prev.speedMps ?: return
+        val dtS = (fix.tNs - prev.tNs) / 1e9
+        if (dtS < 0.5 || dtS > 1.6) return
+        val a = (v1 - v0) / dtS
+        gnssAccel = a
+        gnssAccelStampNs = (prev.tNs + fix.tNs) / 2 - lagNs
+        val from = prev.tNs - lagNs
+        val to = fix.tNs - lagNs
+        if (minOf(v0, v1) >= 3.0) {
+            val meanH = history.mean(from, to) { it.h }
+            val meanLat = history.mean(from, to) { it.latDown }
+            val meanDown = history.mean(from, to) { it.down }
+            if (meanH != null && meanLat != null && meanDown != null) {
+                val sigmaA = sqrt(sq(params.unmodelledAccel) + 2 * sq(sigma / dtS))
+                axis.addInterval(meanH, a, meanLat, meanDown, dtS, sigmaA)
+            }
+        }
+        if (axis.isValid) {
+            lag.addInterval(v1 - v0, dtS) { d ->
+                val shift = (d * 1e9).roundToLong()
+                history.accelIntegral(prev.tNs - shift, fix.tNs - shift)
+            }
+        }
+    }
+
+    /** GNSS course-rate update of the attitude filter's vertical gyro bias (research §2.2). */
+    private fun courseRate(fix: GnssFix, lagNs: Long, params: PlacementParams) {
+        val c1 = fix.courseRad
+        val s1 = fix.speedMps
+        val prev = prevCourseFix
+        if (c1 == null || s1 == null || !c1.isFinite() || s1 < COURSE_MIN_SPEED) {
+            prevCourseFix = null
+            return
+        }
+        prevCourseFix = fix
+        if (prev == null) return
+        val c0 = prev.courseRad ?: return
+        val dtS = (fix.tNs - prev.tNs) / 1e9
+        if (dtS < 0.5 || dtS > 1.6) return
+        val measured = wrapPi(c1 - c0) / dtS
+        courseRateYaw = measured
+        courseRateStampNs = fix.tNs
+        val from = prev.tNs - lagNs
+        val to = fix.tNs - lagNs
+        val yawInt = history.yawIntegral(from, to) ?: return
+        val meanOmega = history.mean(from, to) { it.omega } ?: return
+        val meanDown = history.mean(from, to) { it.down } ?: return
+        val sigmaCourse = fix.courseAccRad?.takeIf { it.isFinite() && it > 0 }
+            ?: atan((fix.speedAccMps ?: 0.5) / s1)
+        val variance = 2 * sq(sigmaCourse) / (dtS * dtS) + sq(params.bodyYawRate)
+        eskf.yawRateUpdate(measured, yawInt / dtS, meanOmega, meanDown.normalized(), variance)
+    }
+
+    // ---------------------------------------------------------------- attitude update
+
+    private fun attitudeUpdate(params: PlacementParams, xHat: Vec3?, down: Vec3?) {
+        if (!eskf.initialised || updAccN == 0 || down == null) return
+        val f = updAccSum / updAccN.toDouble()
+        val m2 = updAccSq / updAccN.toDouble()
+        val vibVar = ((m2.x - f.x * f.x) + (m2.y - f.y * f.y) + (m2.z - f.z * f.z)).coerceAtLeast(0.0) / 3.0
+        // Vibration is periodic, not white: the block mean averages it less than 1/N would suggest.
+        val sigmaVib2 = VIB_FACTOR * vibVar / updAccN
+        val iso = sq(params.unmodelledAccel) + sigmaVib2 + sq(ACCEL_WHITE)
+        val v = max(0.0, speed.v)
+        val yaw = if (updYawN > 0) updYawSum / updYawN else Double.NaN
+        val gnssAccelFresh = !gnssAccel.isNaN() && lastTickEndNs - gnssAccelStampNs < 2_500_000_000L
+        if (xHat == null) {
+            // Bootstrap: accept only straight, steady motion where the vehicle acceleration is ≈ 0.
+            val steady = !yaw.isNaN() && abs(yaw) < 0.05 && abs(f.norm() - G0) < 0.5 &&
+                (if (gnssAccelFresh) abs(gnssAccel) < 0.3 else abs(f.norm() - G0) < 0.3)
+            if (!steady) return
+            val r = Mat3.IDENTITY.toMatrix() * iso
+            val rz = Mat3.outer(down, down).toMatrix() * sq(VERTICAL_SIGMA)
+            eskf.accelUpdate(f, toMat3(r + rz))
+            return
+        }
+        val yHat = down cross xHat
+        val aLongComp = if (gnssAccelFresh) gnssAccel else 0.0
+        val jerkLag = abs(signals.jerk.takeIf { it.isFinite() } ?: 0.0) * (lag.lagS + 0.75)
+        val sigmaX2 = if (gnssAccelFresh) sq(0.15) + sq(jerkLag) + sq(0.3) else sq(2.0)
+        val aLatComp = if (yaw.isNaN()) 0.0 else v * yaw
+        val yawSd = signals.yawSd.takeIf { it.isFinite() } ?: 0.02
+        val sigmaY2 = sq(yaw.takeIf { it.isFinite() } ?: 0.0) * sq(speed.speedSd) + sq(v * yawSd) +
+            sq(LEVER_ARM_M * omegaDotH) + sq(0.1)
+        val z = f - xHat * aLongComp - yHat * aLatComp
+        val r = Mat3.IDENTITY.toMatrix() * iso +
+            Mat3.outer(xHat, xHat).toMatrix() * sigmaX2 +
+            Mat3.outer(yHat, yHat).toMatrix() * sigmaY2 +
+            Mat3.outer(down, down).toMatrix() * sq(VERTICAL_SIGMA)
+        eskf.accelUpdate(z, toMat3(r))
+    }
+
+    private fun toMat3(m: app.ridebuddy.core.math.Matrix) = Mat3(
+        m[0, 0], m[0, 1], m[0, 2], m[1, 0], m[1, 1], m[1, 2], m[2, 0], m[2, 1], m[2, 2],
+    )
+
+    private fun onPlacementStepChange(tNs: Long) {
+        placementDetector.onPlacementChanged()
+        axis.reset(keepWeakPrior = true)
+        mountReference.reset()
+        eskf.inflateTilt(0.1, null)
+        yawNoise.reset()
+        lastPlacementChangeNs = tNs
+        placementChanges++
+        lastPlacement = Placement.UNKNOWN
+    }
+
+    // ---------------------------------------------------------------- live head prediction
+
+    /**
+     * Predict the live signals forward from the committed state over IMU samples that are buffered but not yet
+     * committed (they wait for possibly-late GNSS fixes). Only nominal states are propagated — attitude by the
+     * gyro, speed by the IMU forward acceleration — on copies, so the committed pipeline is unaffected and replays
+     * stay deterministic. Returns the committed signals when there is nothing to predict.
+     */
+    fun headPredict(gyro: List<GyroSample>, accel: List<AccelSample>): LiveSignals {
+        if (!eskf.initialised || !speed.initialised || paused) return signals
+        var q = eskf.q
+        val b = eskf.bias
+        val sp = speed.copyState()
+        val yl = yawLpf.copyState()
+        val ll = longLpf.copyState()
+        var lastYaw = lastYawForLpf
+        var prevALat = prevALatRaw
+        var aSum = accSum
+        var aN = accN
+        var gSum = gyroSum
+        var gN = gyroN
+        var tickStart = lastTickEndNs
+        var tickEnd = nextTickEndNs
+        var lastG = lastGyroNs
+        var out = signals
+        val params = PlacementParams.of(placementDetector.placement)
+        var gi = 0
+        var ai = 0
+        while (gi < gyro.size || ai < accel.size) {
+            val takeGyro = ai >= accel.size || gi < gyro.size && gyro[gi].tNs <= accel[ai].tNs
+            val t = if (takeGyro) gyro[gi].tNs else accel[ai].tNs
+            while (t > tickEnd) {
+                if (aN > 0 && gN > 0) {
+                    val dt = (tickEnd - tickStart) / 1e9
+                    val d = q.inverseRotate(Vec3.Z)
+                    val w = gSum / gN.toDouble() - b
+                    val f = aSum / aN.toDouble()
+                    val h = f.rejectFrom(d)
+                    val xHat = out.axis?.rejectFrom(d)?.takeIf { it.norm() > 1e-6 }?.normalized()
+                    val yawRaw = bikeYawRate(w dot d, w, d, xHat, out.leanKin)
+                    val aImu = if (xHat != null) h dot xHat else 0.0
+                    sp.predict(dt, aImu, params.speedAccelPsd)
+                    val v = max(0.0, sp.v)
+                    val aLatRaw = v * yawRaw
+                    val implausible = !prevALat.isNaN() && v > 3.0 && abs(aLatRaw - prevALat) / dt > BODY_YAW_SLEW
+                    prevALat = aLatRaw
+                    if (!implausible) lastYaw = yawRaw
+                    val yawRate = yl.filter(lastYaw)
+                    val aLat = v * yawRate
+                    val leanKin = if (v >= LeanModel.MIN_SPEED_MPS) atan(aLat / G0) else Double.NaN
+                    val leanKinSd = if (leanKin.isNaN()) Double.NaN else {
+                        LeanModel.leanSd(v, yawRate, sp.speedSd, out.yawSd.takeIf { it.isFinite() } ?: 0.02, out.leanRate)
+                    }
+                    val longAccel = ll.filter(sp.acceleration(aImu))
+                    var leanAtt = Double.NaN
+                    val ref = mountReference.down
+                    if (placementDetector.placement == Placement.MOUNTED && xHat != null && ref != null && mountReference.ready) {
+                        val xv = xHat.rejectFrom(ref).normalized()
+                        leanAtt = atan2(d dot (ref cross xv), d dot ref)
+                    }
+                    out = out.copy(
+                        tNs = tickEnd, speedMps = v, speedSd = sp.speedSd, yawRate = yawRate, latAccel = aLat,
+                        latAccelSd = LeanModel.latAccelSd(v, yawRate, sp.speedSd, out.yawSd.takeIf { it.isFinite() } ?: 0.02),
+                        leanKin = leanKin, leanKinSd = leanKinSd,
+                        leanAtt = leanAtt, leanAttSd = if (leanAtt.isNaN()) Double.NaN else out.leanAttSd,
+                        longAccel = longAccel,
+                    )
+                }
+                aSum = Vec3.ZERO; aN = 0; gSum = Vec3.ZERO; gN = 0
+                tickStart = tickEnd
+                tickEnd += tickNs
+            }
+            if (takeGyro) {
+                val g = gyro[gi++]
+                val w = g.vec()
+                if (lastG != Long.MIN_VALUE) {
+                    val dt = minOf((g.tNs - lastG) / 1e9, IMU_GAP_S)
+                    if (dt > 0) q = (q * app.ridebuddy.core.math.Quaternion.exp((w - b) * dt)).normalized()
+                }
+                lastG = g.tNs
+                gSum += w
+                gN++
+            } else {
+                val a = accel[ai++]
+                aSum += a.vec()
+                aN++
+            }
+        }
+        return out
+    }
+
+    // ---------------------------------------------------------------- quality summaries
+
+    fun accelRateHz(): Double = rate.accelRate(accelCount)
+    fun gyroRateHz(): Double = rate.gyroRate(gyroCount)
+    fun currentLowRate(): Boolean = rate.lowRate()
+
+    fun notes(): Set<DataQualityNote> {
+        val n = LinkedHashSet<DataQualityNote>()
+        if (gnss.longestGapWhileMovingS > 10.0) n.add(DataQualityNote.GNSS_GAP_TUNNEL)
+        if (placementChanges > 0) n.add(DataQualityNote.PLACEMENT_CHANGED)
+        if (lowRateTicks > 0) n.add(DataQualityNote.LOW_IMU_RATE)
+        if (gyroCount == 0L) n.add(DataQualityNote.NO_GYRO)
+        if (accelCount == 0L) n.add(DataQualityNote.NO_ACCEL)
+        if (gnss.fixCount == 0) n.add(DataQualityNote.NO_GNSS)
+        if (imuSaturated) n.add(DataQualityNote.IMU_SATURATION)
+        if (lag.adopted && lag.lagS >= 0.1) n.add(DataQualityNote.GNSS_SPEED_LAG_ESTIMATED)
+        if (gnss.positionRejections > 0 && gnss.positionRejections >= 0.01 * gnss.fixCount) {
+            n.add(DataQualityNote.GNSS_OUTLIERS_REJECTED)
+        }
+        if (mockSeen) n.add(DataQualityNote.MOCK_LOCATION)
+        if (bodyYawS > 0) n.add(DataQualityNote.BODY_MOTION_YAW_SUPPRESSED)
+        return n
+    }
+
+    /** Confidence cap applying to IMU-derived metrics right now (CONTRACTS §3.2 caps). */
+    fun liveCap(): Confidence {
+        var c = Confidence.HIGH
+        val f = signals.flags
+        if (f and TickFlags.PLACEMENT_UNSETTLED != 0) c = c.cap(Confidence.MEDIUM)
+        if (f and TickFlags.LOW_IMU_RATE != 0) c = c.cap(Confidence.LOW)
+        if (mockSeen) c = Confidence.LOW
+        return c
+    }
+
+    private fun sq(x: Double) = x * x
+
+    companion object {
+        var DEBUG = false
+        const val IMU_GAP_S = 0.05
+        const val NO_GYRO_AFTER_NS = 2_000_000_000L
+        const val UPDATE_TICKS = 2
+        const val ZUPT_EVERY_TICKS = 10
+        const val JERK_TICKS = 4
+        const val BODY_YAW_SLEW = 40.0 // m/s³: faster than any bike roll-in (≈ 10–25 m/s³)
+        const val BODY_YAW_HOLD_NS = 500_000_000L
+        const val COURSE_MIN_SPEED = 5.0
+        const val LEVER_ARM_M = 1.0
+        const val VERTICAL_SIGMA = 1.0
+        const val ACCEL_WHITE = 0.05
+        const val VIB_FACTOR = 4.0
+        const val MOUNT_MODEL_SD = 0.01 // rad: mount flex and road crown (estimate)
+        const val NOMINAL_TYRE_K = 0.15
+        const val MAX_AXIS_YAW_LEAN = 1.1 // rad (63°)
+    }
+}
+
+/** Snapshot of the committed live signals at the last tick. NaN = unavailable. */
+internal data class LiveSignals(
+    val tNs: Long,
+    val speedMps: Double,
+    val speedSd: Double,
+    val yawRate: Double,
+    val yawSd: Double,
+    val latAccel: Double,
+    val latAccelSd: Double,
+    val leanKin: Double,
+    val leanKinSd: Double,
+    val leanAtt: Double,
+    val leanAttSd: Double,
+    val longAccel: Double,
+    val longAccelSd: Double,
+    val jerk: Double,
+    val flags: Int,
+    val axis: Vec3?,
+    val leanRate: Double,
+) {
+    companion object {
+        val EMPTY = LiveSignals(
+            0L, Double.NaN, Double.NaN, Double.NaN, Double.NaN, Double.NaN, Double.NaN, Double.NaN, Double.NaN,
+            Double.NaN, Double.NaN, Double.NaN, Double.NaN, Double.NaN, 0, null, 0.0,
+        )
+    }
+}
+
+/** Exponential smoother on irregular steps. */
+internal class OnePole(private val tauS: Double) {
+    var value = Double.NaN
+        private set
+
+    fun update(x: Double, dtS: Double): Double {
+        value = if (value.isNaN()) x else value + (1 - exp(-dtS / tauS)) * (x - value)
+        return value
+    }
+}
+
+/**
+ * Down vector of a rigidly mounted phone when the bike is upright (mean over straight, steady riding), which
+ * removes the mount's own tilt from the attitude lean (research §3.1). Exponential average with τ = 60 s.
+ */
+internal class MountReference {
+    var down: Vec3? = null
+        private set
+    private var seconds = 0.0
+    private var spreadSq = 0.0
+
+    val ready get() = seconds >= 10.0
+
+    /** 1σ of the reference direction (rad), from the observed spread and the averaging time. */
+    val sdRad: Double get() = sqrt(spreadSq / maxOf(1.0, seconds / 0.5)).coerceAtLeast(0.003)
+
+    fun add(d: Vec3, dtS: Double) {
+        val prev = down
+        val a = dtS / 60.0
+        if (prev == null) {
+            down = d
+        } else {
+            val dev = (d - prev).norm()
+            spreadSq = spreadSq * (1 - a) + dev * dev * a
+            down = (prev * (1 - a) + d * a).normalized()
+        }
+        seconds += dtS
+    }
+
+    fun reset() {
+        down = null
+        seconds = 0.0
+        spreadSq = 0.0
+    }
+}
+
+/**
+ * Online estimate of yaw-rate noise not explained by the bike (rider body motion, steering corrections), measured
+ * on straights as the RMS of the 1.5 Hz low-passed yaw rate around its slow mean. Feeds the lean uncertainty.
+ */
+internal class YawNoiseEstimator {
+    private var slowMean = 0.0
+    private var variance = Double.NaN
+    private var seconds = 0.0
+
+    fun onTick(dtS: Double, yawRate: Double, straight: Boolean) {
+        if (!straight) return
+        slowMean += (dtS / 3.0).coerceAtMost(1.0) * (yawRate - slowMean)
+        val e = yawRate - slowMean
+        val a = (dtS / 20.0).coerceAtMost(1.0)
+        variance = if (variance.isNaN()) e * e else variance * (1 - a) + e * e * a
+        seconds += dtS
+    }
+
+    /** Estimated σ (rad/s); falls back to the placement prior until 10 s of straights were seen. */
+    fun sigma(prior: Double): Double = if (seconds < 10.0 || variance.isNaN()) prior else sqrt(variance)
+
+    fun reset() {
+        variance = Double.NaN
+        seconds = 0.0
+    }
+}
+
+/** Delivered IMU rate over a sliding 5 s window plus whole-ride averages. */
+internal class RateMonitor {
+    private val accelTimes = ArrayDeque<Long>()
+    private val gyroTimes = ArrayDeque<Long>()
+    private var firstNs = Long.MIN_VALUE
+    private var lastNs = Long.MIN_VALUE
+    private var accelSeen = false
+    private var gyroSeen = false
+
+    fun onAccel(t: Long) {
+        accelTimes.addLast(t)
+        accelSeen = true
+        mark(t)
+    }
+
+    fun onGyro(t: Long) {
+        gyroTimes.addLast(t)
+        gyroSeen = true
+        mark(t)
+    }
+
+    private fun mark(t: Long) {
+        if (firstNs == Long.MIN_VALUE) firstNs = t
+        lastNs = t
+    }
+
+    fun onTick(t: Long) {
+        val cut = t - WINDOW_NS
+        while (accelTimes.isNotEmpty() && accelTimes.first() < cut) accelTimes.removeFirst()
+        while (gyroTimes.isNotEmpty() && gyroTimes.first() < cut) gyroTimes.removeFirst()
+        window = minOf(t - firstNs, WINDOW_NS)
+    }
+
+    private var window = 0L
+
+    /** True when the delivered accel or gyro rate in the last 5 s is below 50 Hz (after the first 5 s). */
+    fun lowRate(): Boolean {
+        if (window < WINDOW_NS) return false
+        val s = window / 1e9
+        val a = accelTimes.size / s
+        val g = gyroTimes.size / s
+        return accelSeen && a < 50.0 || gyroSeen && g < 50.0
+    }
+
+    fun accelRate(count: Long): Double = averageRate(count)
+    fun gyroRate(count: Long): Double = averageRate(count)
+
+    private fun averageRate(count: Long): Double {
+        if (firstNs == Long.MIN_VALUE || lastNs <= firstNs) return 0.0
+        return count / ((lastNs - firstNs) / 1e9)
+    }
+
+    companion object {
+        const val WINDOW_NS = 5_000_000_000L
+    }
+}
+
+/**
+ * Selects a quasi-static window to initialise the attitude: 1 s with |ω̄| < 0.1 rad/s, ||f̄| − g₀| < 0.3 m/s² and
+ * low accel spread (research §2.2). If none appears within 5 s, falls back to the mean of the last second with a
+ * large initial uncertainty, letting the bootstrap updates converge.
+ */
+internal class InitWindow {
+    private var firstNs = Long.MIN_VALUE
+    private var windowStartNs = Long.MIN_VALUE
+    private var sum = Vec3.ZERO
+    private var sq = 0.0
+    private var n = 0
+    private var gyroSum = Vec3.ZERO
+    private var gyroN = 0
+
+    fun addAccel(t: Long, f: Vec3) {
+        if (firstNs == Long.MIN_VALUE) firstNs = t
+        if (windowStartNs == Long.MIN_VALUE) windowStartNs = t
+        sum += f
+        sq += f.normSq()
+        n++
+    }
+
+    fun addGyro(w: Vec3) {
+        gyroSum += w
+        gyroN++
+    }
+
+    fun tryInitialise(nowNs: Long, eskf: AttitudeEskf) {
+        if (n == 0 || windowStartNs == Long.MIN_VALUE || nowNs - windowStartNs < 1_000_000_000L) return
+        val mean = sum / n.toDouble()
+        val spread = sqrt((sq / n - mean.normSq()).coerceAtLeast(0.0))
+        val w = if (gyroN > 0) (gyroSum / gyroN.toDouble()).norm() else 0.0
+        val quasiStatic = w < 0.1 && abs(mean.norm() - G0) < 0.3 && spread < 0.5
+        val timedOut = nowNs - firstNs >= 5_000_000_000L
+        if ((quasiStatic || timedOut) && mean.norm() > 1.0) {
+            val tilt = if (quasiStatic) 5.0 else 20.0
+            eskf.initialise(-mean, tilt * kotlin.math.PI / 180, 0.5 * kotlin.math.PI / 180)
+            return
+        }
+        windowStartNs = nowNs
+        sum = Vec3.ZERO
+        sq = 0.0
+        n = 0
+        gyroSum = Vec3.ZERO
+        gyroN = 0
+    }
+}

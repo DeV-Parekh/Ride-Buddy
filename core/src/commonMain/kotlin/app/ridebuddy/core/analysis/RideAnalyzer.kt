@@ -1,0 +1,805 @@
+package app.ridebuddy.core.analysis
+
+import app.ridebuddy.core.CORE_VERSION
+import app.ridebuddy.core.EventInfo
+import app.ridebuddy.core.RideConfig
+import app.ridebuddy.core.RideExtras
+import app.ridebuddy.core.RideResult
+import app.ridebuddy.core.estimation.FixRecord
+import app.ridebuddy.core.estimation.LeanModel
+import app.ridebuddy.core.estimation.RidePipeline
+import app.ridebuddy.core.math.G0
+import app.ridebuddy.core.math.IsoTime
+import app.ridebuddy.core.math.PolylineEncoder
+import app.ridebuddy.core.math.Stats
+import app.ridebuddy.core.math.Wgs84
+import app.ridebuddy.core.math.savitzkyGolayDerivative
+import app.ridebuddy.core.math.slidingMin
+import app.ridebuddy.core.math.wrapPi
+import app.ridebuddy.core.model.AccelSummary
+import app.ridebuddy.core.model.BoundingBox
+import app.ridebuddy.core.model.BrakingPattern
+import app.ridebuddy.core.model.Confidence
+import app.ridebuddy.core.model.ConfidenceRules
+import app.ridebuddy.core.model.Corner
+import app.ridebuddy.core.model.CornerApex
+import app.ridebuddy.core.model.CornerBraking
+import app.ridebuddy.core.model.CornerCounts
+import app.ridebuddy.core.model.CornerPoint
+import app.ridebuddy.core.model.CornerSmoothness
+import app.ridebuddy.core.model.DataQuality
+import app.ridebuddy.core.model.DataQualityNote
+import app.ridebuddy.core.model.Durations
+import app.ridebuddy.core.model.ElevationSummary
+import app.ridebuddy.core.model.LatLon
+import app.ridebuddy.core.model.LeanMethod
+import app.ridebuddy.core.model.LeanSummary
+import app.ridebuddy.core.model.MeasuredValue
+import app.ridebuddy.core.model.ObdSummary
+import app.ridebuddy.core.model.Placement
+import app.ridebuddy.core.model.PlacementSummary
+import app.ridebuddy.core.model.RawSegments
+import app.ridebuddy.core.model.RideEvents
+import app.ridebuddy.core.model.RideSummary
+import app.ridebuddy.core.model.RouteSummary
+import app.ridebuddy.core.model.SpeedSummary
+import app.ridebuddy.core.model.StyleProfileRef
+import app.ridebuddy.core.model.StyleScope
+import app.ridebuddy.core.model.TurnDirection
+import app.ridebuddy.core.sensor.ObdSignal
+import kotlin.math.abs
+import kotlin.math.atan
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+/** Post-ride per-tick series (internal test/diagnostic seam; not part of any contract). */
+internal class AnalysisSeries(
+    val tNs: LongArray,
+    val speed: DoubleArray,
+    val speedSd: DoubleArray,
+    val yawRate: DoubleArray,
+    val latAccel: DoubleArray,
+    val longAccel: DoubleArray,
+    val longAccelSd: DoubleArray,
+    val lean: DoubleArray,
+    val leanSd: DoubleArray,
+    val leanMethod: LeanMethod,
+    val moving: BooleanArray,
+    val leanConfidence: Array<Confidence?>,
+    val speedConfidence: Array<Confidence?>,
+)
+
+/**
+ * Post-ride analysis (ARCHITECTURE §2.1 step 5). Works on the committed [RideTrace]:
+ *
+ *  1. RTS-smoothed speed (both past and future GNSS information at every instant);
+ *  2. zero-phase filtering: yaw rate 1.5 Hz (body-motion spans interpolated), longitudinal acceleration 3 Hz;
+ *  3. kinematic lean, accelerations and their uncertainties per tick;
+ *  4. summary statistics with sustained-window maxima, corners, braking/acceleration events, style profile.
+ *
+ * Offline results may differ slightly from the live values; the summary uses the offline ones (research §1).
+ */
+internal class RideAnalyzer(
+    private val config: RideConfig,
+    private val p: RidePipeline,
+    private val endNs: Long,
+    private val serviceRestarts: Int,
+) {
+    private val tr = p.trace
+    private val n = tr.size
+    private val hz = config.liveTickHz
+    private val startNs = p.startNs ?: endNs
+    private val bootToUtc = p.gnss.bootToUtcNs() ?: config.bootToUtcOffsetNs
+
+    private lateinit var v: DoubleArray
+    private lateinit var vSd: DoubleArray
+    private lateinit var yaw: DoubleArray
+    private lateinit var yawSd: DoubleArray
+    private lateinit var aLat: DoubleArray
+    private lateinit var aLatSd: DoubleArray
+    private lateinit var longAccel: DoubleArray
+    private lateinit var longSd: DoubleArray
+    private lateinit var lean: DoubleArray
+    private lateinit var leanSd: DoubleArray
+    private lateinit var leanKin: DoubleArray
+    private lateinit var movingOffset: DoubleArray
+    private lateinit var bodyYawSpan: BooleanArray
+    private var leanMethod = LeanMethod.KINEMATIC
+    private val notes = LinkedHashSet<DataQualityNote>()
+    private val positions: List<FixRecord> = p.gnss.fixes.filter { it.positionAccepted }
+
+    fun analyze(): RideResult {
+        notes.addAll(p.notes())
+        prepareSignals()
+        val durations = Durations(
+            elapsedS = round3(p.motion.movingTimeS + p.motion.stoppedTimeS),
+            movingTimeS = round3(p.motion.movingTimeS),
+            stoppedTimeS = round3(p.motion.stoppedTimeS),
+            userPausedS = round3(p.userPausedS),
+        )
+        val distance = distance()
+        val speedSummary = speedSummary(distance, durations)
+        val elevation = p.elevation.finish()
+        if (elevation.dynamicPressureDetected) notes.add(DataQualityNote.BARO_DYNAMIC_PRESSURE)
+        val leanSummary = leanSummary()
+        val braking = LongitudinalEvents.detect(longAccel, longSd, hz, LongitudinalEvent.Kind.BRAKING)
+        val accelEvents = LongitudinalEvents.detect(longAccel, longSd, hz, LongitudinalEvent.Kind.ACCELERATION)
+        val segments = CornerDetector.detect(v.map { if (it.isNaN()) 0.0 else it }.toDoubleArray(), yaw, aLat, hz)
+        val (corners, cornerStats) = buildCorners(segments, braking)
+        val accelSummary = AccelSummary(
+            maxBrakingMps2 = sustainedPeak(longAccel, longSd, sign = -1.0),
+            maxAccelMps2 = sustainedPeak(longAccel, longSd, sign = 1.0),
+            maxLatAccelMps2 = sustainedPeak(aLat.map { abs(it) }.toDoubleArray(), aLatSd, sign = 1.0),
+            brakingEventCount = braking.size,
+            hardBrakingEventCount = braking.count { it.peakMps2 >= LongitudinalEvents.HARD_BRAKING_MPS2 },
+        )
+        if (cornerStats.any { it.lowSpeed }) notes.add(DataQualityNote.LOW_SPEED_LEAN_SUPPRESSED)
+
+        val startedAt = iso(startNs)
+        val endedAt = iso(endNs)
+        val brakingStats = braking.map { eventStat(it) }
+        val accelStats = accelEvents.map { eventStat(it) }
+        val style = StyleProfileBuilder.build(
+            StyleProfileBuilder.Input(
+                rideId = config.rideId,
+                computedAt = endedAt,
+                movingTimeS = durations.movingTimeS,
+                distanceM = distance.value ?: 0.0,
+                corners = cornerStats,
+                braking = brakingStats,
+                acceleration = accelStats,
+                leanUsage = StyleProfileBuilder.leanUsage(
+                    leanAbsMoving(), leanSummary.maxLeftRad.value, leanSummary.maxRightRad.value,
+                ),
+                hardBrakingCount = accelSummary.hardBrakingEventCount,
+                baseline = config.baseline,
+            ),
+        )
+
+        val route = route()
+        val overall = minOf(
+            distance.confidence ?: Confidence.LOW,
+            speedSummary.movingAvgMps.confidence ?: Confidence.LOW,
+            leanSummary.maxLeftRad.confidence ?: leanSummary.maxRightRad.confidence ?: Confidence.HIGH,
+        ).let { if (p.mockSeen) Confidence.LOW else it }
+        val summary = RideSummary(
+            rideId = config.rideId,
+            startedAt = startedAt,
+            endedAt = endedAt,
+            timezone = config.timezone,
+            groupRideId = config.groupRideId,
+            bikeId = config.bikeId,
+            device = config.device.copy(coreVersion = CORE_VERSION),
+            placement = placementSummary(),
+            durations = durations,
+            distanceM = distance,
+            speed = speedSummary,
+            elevation = ElevationSummary(
+                gainM = MeasuredValue.of(elevation.gainM?.let(::round1), mockCap(elevation.confidence), elevation.sdM?.let(::round1)),
+                lossM = MeasuredValue.of(elevation.lossM?.let(::round1), mockCap(elevation.confidence), elevation.sdM?.let(::round1)),
+                minAltM = elevation.minAltM?.let(::round1),
+                maxAltM = elevation.maxAltM?.let(::round1),
+                altRef = elevation.altRef,
+                source = elevation.source,
+            ),
+            lean = leanSummary,
+            accel = accelSummary,
+            corners = CornerCounts(
+                corners.size, corners.count { it.direction == TurnDirection.LEFT }, corners.count { it.direction == TurnDirection.RIGHT },
+            ),
+            styleProfileRef = StyleProfileRef(StyleScope.RIDE, config.rideId),
+            route = route?.first,
+            dataQuality = DataQuality(
+                overallConfidence = overall,
+                accelRateHz = round1(p.accelRateHz()),
+                gyroRateHz = round1(p.gyroRateHz()),
+                baroAvailable = p.elevation.baroAvailable,
+                gnssGapS = round1(p.gnss.gapS),
+                gnssGapCount = p.gnss.gapCount,
+                imuGapS = round3(max(p.accelGapS, p.gyroGapS)),
+                serviceRestarts = serviceRestarts,
+                mockLocation = p.mockSeen,
+                notes = (notes + if (serviceRestarts > 0) setOf(DataQualityNote.SERVICE_RESTART) else emptySet())
+                    .sortedBy { it.ordinal },
+            ),
+            events = RideEvents(p.crash.confirmedCount, false),
+            obd = obdSummary(),
+            rawSegments = RawSegments(0, "1.0"),
+        )
+        val extras = RideExtras(
+            leanHistogramLeftS = histogram(left = true),
+            leanHistogramRightS = histogram(left = false),
+            leanHistogramBinDeg = HIST_BIN_DEG,
+            brakingEvents = braking.map { eventInfo(it, segments) },
+            accelerationEvents = accelEvents.map { eventInfo(it, segments) },
+            route = route?.second ?: emptyList(),
+            gnssSpeedLagS = round3(p.lag.lagS),
+            crashRejections = p.crash.rejections.size,
+        )
+        series = AnalysisSeries(
+            tNs = LongArray(n) { tr.tNs[it] }, speed = v, speedSd = vSd, yawRate = yaw, latAccel = aLat,
+            longAccel = longAccel, longAccelSd = longSd, lean = lean, leanSd = leanSd, leanMethod = leanMethod,
+            moving = BooleanArray(n) { tr.has(it, TickFlags.MOVING) },
+            leanConfidence = Array(n) { leanMv(it).confidence },
+            speedConfidence = Array(n) { speedMv(it).confidence },
+        )
+        return RideResult(summary, corners, style, extras)
+    }
+
+    var series: AnalysisSeries? = null
+        private set
+
+    // ------------------------------------------------------------------ signals
+
+    private fun prepareSignals() {
+        val rigidMount = dominantPlacement() == Placement.MOUNTED && p.placementChanges == 0 && p.axis.isValid
+        val sm = SpeedSmoother.smooth(tr, p.gnss.fixes, p.lag.lagS, if (rigidMount) p.axis.estimate else null)
+        v = sm.speed
+        vSd = sm.speedSd
+        val longRaw = DoubleArray(n)
+        longSd = DoubleArray(n)
+        for (i in 0 until n) {
+            longRaw[i] = when {
+                v[i].isNaN() -> Double.NaN
+                sm.imuMode[i] && !sm.aImu[i].isNaN() -> sm.aImu[i] - sm.second[i]
+                !sm.imuMode[i] -> sm.second[i]
+                else -> Double.NaN
+            }
+        }
+        longAccel = SignalPrep.zeroPhaseLowPass(SignalPrep.fillShortGaps(longRaw, (0.5 * hz).toInt()), 3.0, hz)
+
+        // Yaw: body-motion spans (and 0.4 s before each, the detector is causal) are interpolated across.
+        bodyYawSpan = BooleanArray(n)
+        val back = (0.4 * hz).roundToInt()
+        for (i in 0 until n) if (tr.has(i, TickFlags.BODY_YAW)) for (k in max(0, i - back)..i) bodyYawSpan[k] = true
+        val yawIn = DoubleArray(n) { if (bodyYawSpan[it]) Double.NaN else tr.yawRaw[it] }
+        yaw = SignalPrep.zeroPhaseLowPass(SignalPrep.fillShortGaps(yawIn, (3.0 * hz).toInt()), 1.5, hz)
+        yawSd = DoubleArray(n) { tr.yawSd[it] }
+
+        aLat = DoubleArray(n) { if (v[it].isNaN() || yaw[it].isNaN()) Double.NaN else v[it] * yaw[it] }
+        aLatSd = DoubleArray(n) {
+            if (aLat[it].isNaN()) Double.NaN else LeanModel.latAccelSd(v[it], yaw[it], vSd[it], yawSd[it])
+        }
+        for (i in 0 until n) {
+            val imu = sm.imuMode[i]
+            val axisSd = if (rigidMount) p.axis.angleSdRad else tr.axisSd[i].takeIf { it.isFinite() } ?: 0.0
+            longSd[i] = if (imu) {
+                sqrt(sq(sm.secondSd[i]) + sq(axisSd * (aLat[i].takeIf { it.isFinite() } ?: 0.0)) + sq(0.1))
+            } else {
+                sm.secondSd[i]
+            }
+        }
+
+        leanKin = DoubleArray(n) {
+            if (aLat[it].isNaN() || v[it] < LeanModel.MIN_SPEED_MPS) Double.NaN else atan(aLat[it] / G0)
+        }
+        val leanRate = savitzkyGolayDerivative(leanKin.map { if (it.isNaN()) 0.0 else it }.toDoubleArray(), 1.0 / hz, 4)
+        val kinSd = DoubleArray(n) {
+            if (leanKin[it].isNaN()) Double.NaN else LeanModel.leanSd(v[it], yaw[it], vSd[it], yawSd[it], leanRate[it])
+        }
+
+        // Lean method for the ride. A phone that stayed MOUNTED gets ATTITUDE lean for the whole ride, recomputed
+        // offline from the stored down vectors with the final mount reference and forward axis (a rigid mount
+        // does not move, so the reference found later applies from the start).
+        val dominant = dominantPlacement()
+        val offlineAtt = if (dominant == Placement.MOUNTED && p.placementChanges == 0) offlineAttitudeLean() else null
+        leanMethod = if (offlineAtt != null) LeanMethod.ATTITUDE else LeanMethod.KINEMATIC
+        lean = DoubleArray(n)
+        leanSd = DoubleArray(n)
+        for (i in 0 until n) {
+            val slowOrUnknown = v[i].isNaN() || v[i] < LeanModel.MIN_SPEED_MPS
+            if (offlineAtt != null) {
+                lean[i] = if (slowOrUnknown) Double.NaN else offlineAtt.first[i]
+                leanSd[i] = if (slowOrUnknown) Double.NaN else offlineAtt.second[i]
+            } else {
+                lean[i] = leanKin[i]
+                leanSd[i] = kinSd[i]
+            }
+        }
+        movingOffset = DoubleArray(n)
+        var acc = 0.0
+        for (i in 0 until n) {
+            if (tr.has(i, TickFlags.MOVING)) acc += tr.dtS[i]
+            movingOffset[i] = acc
+        }
+    }
+
+    /** Roll of the vehicle frame for every tick: φ = atan2(d̂·y₀, d̂·z₀) with the final mount reference. */
+    private fun offlineAttitudeLean(): Pair<DoubleArray, DoubleArray>? {
+        val ref = p.mountReference.down ?: return null
+        if (!p.mountReference.ready || !p.axis.isValid) return null
+        val x = p.axis.estimate ?: return null
+        val xv = x.rejectFrom(ref).takeIf { it.norm() > 1e-6 }?.normalized() ?: return null
+        val y0 = ref cross xv
+        val att = DoubleArray(n) { Double.NaN }
+        val sd = DoubleArray(n) { Double.NaN }
+        for (i in 0 until n) {
+            val dx = tr.downX[i]
+            if (dx.isNaN()) continue
+            val d = app.ridebuddy.core.math.Vec3(dx, tr.downY[i], tr.downZ[i])
+            att[i] = kotlin.math.atan2(d dot y0, d dot ref)
+            val tilt = tr.tiltSd[i].takeIf { it.isFinite() } ?: 0.1
+            sd[i] = sqrt(tilt * tilt + sq(p.mountReference.sdRad) + sq(MOUNT_MODEL_SD))
+        }
+        return Pair(att, sd)
+    }
+
+    // ------------------------------------------------------------------ caps and helpers
+
+    /** CONTRACTS §3.2 caps for an IMU+GNSS metric at tick i. */
+    private fun cap(i: Int, imu: Boolean = true, gnss: Boolean = true): Confidence {
+        var c = Confidence.HIGH
+        if (imu && tr.has(i, TickFlags.PLACEMENT_UNSETTLED)) c = c.cap(Confidence.MEDIUM)
+        if (imu && tr.has(i, TickFlags.LOW_IMU_RATE)) c = c.cap(Confidence.LOW)
+        if (gnss && tr.has(i, TickFlags.GNSS_GAP)) c = c.cap(Confidence.LOW)
+        if (tr.has(i, TickFlags.MOCK)) c = Confidence.LOW
+        return c
+    }
+
+    private fun mockCap(c: Confidence?): Confidence? = if (c != null && p.mockSeen) Confidence.LOW else c
+
+    private fun speedMv(i: Int): MeasuredValue {
+        if (i !in 0 until n || v[i].isNaN()) return MeasuredValue.UNAVAILABLE
+        val c = ConfidenceRules.speed(vSd[i]).cap(cap(i, imu = false))
+        return MeasuredValue.of(round3(v[i]), c, round3(vSd[i]))
+    }
+
+    private fun leanMv(i: Int): MeasuredValue {
+        if (i !in 0 until n || lean[i].isNaN() || v[i].isNaN() || v[i] < LeanModel.MIN_SPEED_MPS) return MeasuredValue.UNAVAILABLE
+        var c = ConfidenceRules.lean(leanSd[i]).cap(cap(i))
+        if (v[i] < LeanModel.LOW_CONFIDENCE_SPEED_MPS) c = c.cap(Confidence.LOW)
+        if (bodyYawSpan[i] && leanMethod == LeanMethod.KINEMATIC) c = c.cap(Confidence.LOW)
+        if (leanMethod == LeanMethod.ATTITUDE && config.mountIsHandlebar && v[i] < 8.0) c = c.cap(Confidence.MEDIUM)
+        return MeasuredValue.of(round4(lean[i]), c, round4(leanSd[i]))
+    }
+
+    private fun accelMv(value: Double, sd: Double, i: Int): MeasuredValue {
+        if (!value.isFinite()) return MeasuredValue.UNAVAILABLE
+        return MeasuredValue.of(round3(value), ConfidenceRules.acceleration(sd).cap(cap(i)), round3(sd))
+    }
+
+    private fun offsetS(i: Int): Double = round3((tr.tNs[i] - startNs) / 1e9)
+
+    private fun iso(tNs: Long): String = IsoTime.formatUtcMs(floorDiv(tNs + bootToUtc, 1_000_000L))
+
+    private fun floorDiv(a: Long, b: Long): Long = if (a >= 0) a / b else -((-a + b - 1) / b)
+
+    private fun positionAt(tNs: Long): Pair<Double, Double>? {
+        if (positions.isEmpty()) return null
+        var lo = 0
+        var hi = positions.size - 1
+        if (tNs <= positions[0].tNs) return if (positions[0].tNs - tNs < 2_000_000_000L) Pair(positions[0].lat, positions[0].lon) else null
+        if (tNs >= positions[hi].tNs) return if (tNs - positions[hi].tNs < 2_000_000_000L) Pair(positions[hi].lat, positions[hi].lon) else null
+        while (hi - lo > 1) {
+            val mid = (lo + hi) / 2
+            if (positions[mid].tNs <= tNs) lo = mid else hi = mid
+        }
+        val a = positions[lo]
+        val b = positions[hi]
+        if (b.tNs - a.tNs > 5_000_000_000L) return null
+        val f = (tNs - a.tNs).toDouble() / (b.tNs - a.tNs)
+        return Pair(round7(a.lat + (b.lat - a.lat) * f), round7(a.lon + (b.lon - a.lon) * f))
+    }
+
+    // ------------------------------------------------------------------ distance and speed
+
+    private var distanceValue = 0.0
+
+    private fun distance(): MeasuredValue {
+        if (n == 0) return MeasuredValue.UNAVAILABLE
+        var d = 0.0
+        var gapVar = 0.0
+        var i = 0
+        var anySpeed = false
+        while (i < n) {
+            if (!tr.has(i, TickFlags.MOVING) || v[i].isNaN()) {
+                i++
+                continue
+            }
+            anySpeed = true
+            if (!tr.has(i, TickFlags.GNSS_GAP)) {
+                d += v[i] * tr.dtS[i]
+                i++
+                continue
+            }
+            // A GNSS gap while moving: integrate the smoothed (IMU-bridged) speed, or use the chord between the fixes
+            // around the gap when the gap is long or the speed is poorly known (research §4.3).
+            var j = i
+            var gapD = 0.0
+            var sdSum = 0.0
+            var dur = 0.0
+            while (j < n && tr.has(j, TickFlags.GNSS_GAP)) {
+                if (tr.has(j, TickFlags.MOVING) && !v[j].isNaN()) {
+                    gapD += v[j] * tr.dtS[j]
+                    sdSum += vSd[j] * tr.dtS[j]
+                    dur += tr.dtS[j]
+                }
+                j++
+            }
+            val meanSd = if (dur > 0) sdSum / dur else 0.0
+            if (dur > 60.0 || meanSd > 1.5) {
+                val chord = chordAcross(tr.tNs[i], tr.tNs[min(j, n - 1)])
+                if (chord != null && chord > gapD) gapD = chord
+            }
+            d += gapD
+            gapVar += sq(sdSum)
+            i = j
+        }
+        if (!anySpeed) return MeasuredValue.UNAVAILABLE
+        distanceValue = d
+        val sd = sqrt(sq(DISTANCE_SCALE_SD * d) + gapVar)
+        var c = ConfidenceRules.distance(sd, d)
+        if (crossCheckDisagrees()) {
+            notes.add(DataQualityNote.DISTANCE_SOURCE_DISAGREE)
+            c = c.cap(Confidence.MEDIUM)
+        }
+        if (p.mockSeen) c = Confidence.LOW
+        return MeasuredValue.of(round1(d), c, round1(sd))
+    }
+
+    private fun chordAcross(fromNs: Long, toNs: Long): Double? {
+        val before = positions.lastOrNull { it.tNs <= fromNs } ?: return null
+        val after = positions.firstOrNull { it.tNs >= toNs } ?: return null
+        return Wgs84.stepDistance(before.lat, before.lon, after.lat, after.lon)
+    }
+
+    /**
+     * Doppler-integrated vs position-polyline distance over 5-minute windows of riding at ≥ 5 m/s mean speed:
+     * a disagreement above 3 % flags `DISTANCE_SOURCE_DISAGREE` (research §4.3).
+     */
+    private fun crossCheckDisagrees(): Boolean {
+        if (positions.size < 10) return false
+        val windowNs = 300_000_000_000L
+        var k = 0
+        while (k < positions.size - 1) {
+            val start = positions[k]
+            var polyline = 0.0
+            var m = k
+            while (m + 1 < positions.size && positions[m + 1].tNs - start.tNs <= windowNs) {
+                val a = positions[m]
+                val b = positions[m + 1]
+                if (b.tNs - a.tNs > 3_000_000_000L) break
+                polyline += Wgs84.stepDistance(a.lat, a.lon, b.lat, b.lon)
+                m++
+            }
+            val spanS = (positions[m].tNs - start.tNs) / 1e9
+            if (spanS >= 240.0) {
+                val doppler = integrateSpeed(start.tNs, positions[m].tNs)
+                if (doppler / spanS >= 5.0 && abs(doppler - polyline) / doppler > 0.03) return true
+            }
+            k = m + 1
+        }
+        return false
+    }
+
+    private fun integrateSpeed(fromNs: Long, toNs: Long): Double {
+        var d = 0.0
+        for (i in 0 until n) {
+            val t = tr.tNs[i]
+            if (t <= fromNs || t > toNs || v[i].isNaN()) continue
+            d += v[i] * tr.dtS[i]
+        }
+        return d
+    }
+
+    private fun speedSummary(distance: MeasuredValue, durations: Durations): SpeedSummary {
+        // Max speed: the minimum over a 1 s centred window must exceed it (no single-sample spikes), with a fresh
+        // accepted GNSS update, sd ≤ 1 m/s and no mock location (research §4.2).
+        val half = (0.5 * hz).roundToInt()
+        val eligible = BooleanArray(n) {
+            tr.has(it, TickFlags.GNSS_FRESH) && !v[it].isNaN() && vSd[it] <= 1.0 && !tr.has(it, TickFlags.MOCK)
+        }
+        val masked = DoubleArray(n) { if (eligible[it]) v[it] else Double.NEGATIVE_INFINITY }
+        val sustained = slidingMin(masked, half)
+        var best = -1
+        for (i in 0 until n) if (sustained[i].isFinite() && sustained[i] > 0 && (best < 0 || sustained[i] > sustained[best])) best = i
+        val maxMv = if (best < 0) {
+            MeasuredValue.UNAVAILABLE
+        } else {
+            MeasuredValue.of(round3(sustained[best]), ConfidenceRules.speed(vSd[best]).cap(cap(best, imu = false)), round3(vSd[best]))
+        }
+        val d = distance.value
+        val dSd = distance.sd ?: 0.0
+        fun avg(time: Double): MeasuredValue {
+            if (d == null || time <= 0) return MeasuredValue.UNAVAILABLE
+            val sd = dSd / time
+            var c = ConfidenceRules.speed(sd)
+            if (p.mockSeen) c = Confidence.LOW
+            return MeasuredValue.of(round3(d / time), c, round3(sd))
+        }
+        return SpeedSummary(maxMv, avg(durations.elapsedS), avg(durations.movingTimeS))
+    }
+
+    // ------------------------------------------------------------------ lean
+
+    private fun leanEligible(i: Int): Boolean =
+        tr.has(i, TickFlags.MOVING) && !lean[i].isNaN() && !v[i].isNaN() && v[i] >= LeanModel.LOW_CONFIDENCE_SPEED_MPS &&
+            leanSd[i] <= 0.087 && !bodyYawSpan[i]
+
+    private fun leanSummary(): LeanSummary {
+        val half = (0.25 * hz).roundToInt()
+        fun side(sign: Double): MeasuredValue {
+            val masked = DoubleArray(n) { if (leanEligible(it) && sign * lean[it] > 0) sign * lean[it] else Double.NEGATIVE_INFINITY }
+            val sustained = slidingMin(masked, half)
+            var best = -1
+            for (i in 0 until n) if (sustained[i].isFinite() && sustained[i] > 0 && (best < 0 || sustained[i] > sustained[best])) best = i
+            if (best < 0) return MeasuredValue.UNAVAILABLE
+            val mv = leanMv(best)
+            return MeasuredValue.of(round4(sustained[best]), mv.confidence ?: Confidence.LOW, mv.sd)
+        }
+        val left = side(-1.0)
+        val right = side(1.0)
+        val lefts = ArrayList<Double>()
+        val rights = ArrayList<Double>()
+        for (i in 0 until n) if (leanEligible(i)) {
+            if (lean[i] < 0) lefts.add(-lean[i]) else if (lean[i] > 0) rights.add(lean[i])
+        }
+        return LeanSummary(
+            method = leanMethod,
+            maxLeftRad = left,
+            maxRightRad = right,
+            p95LeftRad = if (lefts.size >= 10) round4(Stats.percentile(lefts, 95.0)) else null,
+            p95RightRad = if (rights.size >= 10) round4(Stats.percentile(rights, 95.0)) else null,
+        )
+    }
+
+    private fun leanAbsMoving(): List<Double> {
+        val out = ArrayList<Double>()
+        for (i in 0 until n) if (leanEligible(i)) out.add(abs(lean[i]))
+        return out
+    }
+
+    private fun histogram(left: Boolean): List<Double> {
+        val bins = DoubleArray(HIST_BINS)
+        for (i in 0 until n) {
+            if (!leanEligible(i)) continue
+            val l = lean[i]
+            if (left && l >= 0 || !left && l <= 0) continue
+            val deg = abs(l) * 180 / kotlin.math.PI
+            bins[min(HIST_BINS - 1, (deg / HIST_BIN_DEG).toInt())] += tr.dtS[i]
+        }
+        return bins.map { round3(it) }
+    }
+
+    // ------------------------------------------------------------------ accelerations and events
+
+    private fun sustainedPeak(signal: DoubleArray, sd: DoubleArray, sign: Double): MeasuredValue {
+        val half = (0.1 * hz).roundToInt()
+        val masked = DoubleArray(n) {
+            if (tr.has(it, TickFlags.MOVING) && !signal[it].isNaN() && sign * signal[it] > 0) sign * signal[it] else Double.NEGATIVE_INFINITY
+        }
+        val sustained = slidingMin(masked, half)
+        var best = -1
+        for (i in 0 until n) if (sustained[i].isFinite() && sustained[i] > 0 && (best < 0 || sustained[i] > sustained[best])) best = i
+        if (best < 0) return MeasuredValue.UNAVAILABLE
+        return accelMv(sustained[best], sd[best].takeIf { it.isFinite() } ?: 1.0, best)
+    }
+
+    private fun eventStat(e: LongitudinalEvent) = EventStat(
+        offsetS = offsetS(e.startIdx),
+        movingOffsetS = movingOffset[e.startIdx],
+        speedMps = v[e.startIdx].takeIf { it.isFinite() } ?: 0.0,
+        onsetJerk = e.onsetJerkMps3,
+        releaseJerk = e.releaseJerkMps3,
+        score = e.score,
+    )
+
+    private fun eventInfo(e: LongitudinalEvent, corners: List<CornerSegment>) = EventInfo(
+        startOffsetS = offsetS(e.startIdx),
+        endOffsetS = offsetS(e.endIdx),
+        peakMps2 = round3(e.peakMps2),
+        onsetJerkMps3 = e.onsetJerkMps3.takeIf { it.isFinite() }?.let(::round3),
+        releaseJerkMps3 = e.releaseJerkMps3.takeIf { it.isFinite() }?.let(::round3),
+        inCorner = corners.any { e.endIdx >= it.entryIdx && e.startIdx <= it.exitIdx },
+    )
+
+    // ------------------------------------------------------------------ corners
+
+    private fun buildCorners(segments: List<CornerSegment>, braking: List<LongitudinalEvent>): Pair<List<Corner>, List<CornerStat>> {
+        val corners = ArrayList<Corner>()
+        val stats = ArrayList<CornerStat>()
+        val dt = 1.0 / hz
+        val leanRate = savitzkyGolayDerivative(lean.map { if (it.isNaN()) 0.0 else it }.toDoubleArray(), dt, 4)
+        val latJerk = savitzkyGolayDerivative(aLat.map { if (it.isNaN()) 0.0 else it }.toDoubleArray(), dt, 4)
+        val longJerk = savitzkyGolayDerivative(longAccel.map { if (it.isNaN()) 0.0 else it }.toDoubleArray(), dt, 4)
+        for ((index, s) in segments.withIndex()) {
+            val dir = if (s.sign > 0) TurnDirection.RIGHT else TurnDirection.LEFT
+            var minSpeedIdx = s.entryIdx
+            var maxLeanIdx = -1
+            var length = 0.0
+            for (k in s.entryIdx..s.exitIdx) {
+                if (!v[k].isNaN() && (v[minSpeedIdx].isNaN() || v[k] < v[minSpeedIdx])) minSpeedIdx = k
+                if (!lean[k].isNaN() && (maxLeanIdx < 0 || abs(lean[k]) > abs(lean[maxLeanIdx]))) maxLeanIdx = k
+                if (!v[k].isNaN()) length += v[k] * dt
+            }
+            val minSpeed = v[minSpeedIdx]
+            val lowSpeed = minSpeed.isNaN() || minSpeed < LeanModel.MIN_SPEED_MPS
+            val apex = s.apexIdx
+            val apexYaw = abs(yaw[apex])
+            val radius = if (apexYaw > 1e-6 && !v[apex].isNaN()) min(v[apex] / apexYaw, MAX_RADIUS_M) else MAX_RADIUS_M
+            val radiusSd = radius * sqrt(sq(vSd[apex] / max(v[apex], 0.5)) + sq(yawSd[apex] / max(apexYaw, 1e-3)))
+            val crossCheckOk = gnssCrossCheck(s)
+            var cornerCap = cap(apex)
+            if (!crossCheckOk) cornerCap = cornerCap.cap(Confidence.MEDIUM)
+
+            val braked = brakingFor(s, braking)
+            val leanRateRms = if (lowSpeed) Double.NaN else Scoring.rms(leanRate, s.entryIdx, s.exitIdx)
+            val latJerkRms = if (lowSpeed) Double.NaN else Scoring.rms(latJerk, s.entryIdx, s.exitIdx)
+            val longJerkRms = Scoring.rms(longJerk, s.entryIdx, s.exitIdx)
+            val score = if (lowSpeed) Double.NaN else Scoring.cornerScore(leanRateRms, latJerkRms)
+
+            var exitAccel = 0.0
+            var exitN = 0
+            var exitSd = 0.0
+            for (k in apex..s.exitIdx) if (!longAccel[k].isNaN()) {
+                exitAccel += longAccel[k]
+                exitSd += longSd[k]
+                exitN++
+            }
+            val maxLeanMv = if (lowSpeed || maxLeanIdx < 0) MeasuredValue.UNAVAILABLE else leanMv(maxLeanIdx).let {
+                MeasuredValue.of(it.value?.let { l -> abs(l) }, it.confidence?.cap(cornerCap), it.sd)
+            }
+            val apexSpeedMv = speedMv(apex)
+            val apexLeanMv = if (lowSpeed) MeasuredValue.UNAVAILABLE else leanMv(apex)
+            val confidence = minOf(
+                apexSpeedMv.confidence ?: Confidence.LOW,
+                if (lowSpeed) Confidence.LOW else apexLeanMv.confidence ?: Confidence.LOW,
+                cornerCap,
+            )
+            val entryPos = positionAt(tr.tNs[s.entryIdx])
+            val apexPos = positionAt(tr.tNs[apex])
+            val exitPos = positionAt(tr.tNs[s.exitIdx])
+            val corner = Corner(
+                index = index,
+                direction = dir,
+                headingChangeRad = round4(s.headingChangeRad),
+                durationS = round3((tr.tNs[s.exitIdx] - tr.tNs[s.entryIdx]) / 1e9),
+                lengthM = round1(length),
+                entry = CornerPoint(
+                    offsetS(s.entryIdx), entryPos?.first, entryPos?.second, speedMv(s.entryIdx),
+                    if (lowSpeed) MeasuredValue.UNAVAILABLE else leanMv(s.entryIdx),
+                ),
+                apex = CornerApex(
+                    offsetS(apex), apexPos?.first, apexPos?.second, apexSpeedMv, apexLeanMv,
+                    MeasuredValue.of(round1(radius), if (radius >= MAX_RADIUS_M) Confidence.LOW else minOf(
+                        if (radiusSd <= 0.1 * radius) Confidence.HIGH else if (radiusSd <= 0.25 * radius) Confidence.MEDIUM else Confidence.LOW,
+                        cornerCap,
+                    ), round1(radiusSd)),
+                ),
+                exit = CornerPoint(
+                    offsetS(s.exitIdx), exitPos?.first, exitPos?.second, speedMv(s.exitIdx),
+                    if (lowSpeed) MeasuredValue.UNAVAILABLE else leanMv(s.exitIdx),
+                ),
+                maxLeanRad = maxLeanMv,
+                minSpeedMps = speedMv(minSpeedIdx),
+                braking = braked,
+                exitAccelMps2 = if (exitN == 0) MeasuredValue.UNAVAILABLE else accelMv(exitAccel / exitN, exitSd / exitN, apex),
+                smoothness = CornerSmoothness(
+                    score = score.takeIf { it.isFinite() }?.roundToInt(),
+                    leanRateRmsRadps = leanRateRms.takeIf { it.isFinite() }?.let(::round3),
+                    latJerkRmsMps3 = latJerkRms.takeIf { it.isFinite() }?.let(::round3),
+                    longJerkRmsMps3 = longJerkRms.takeIf { it.isFinite() }?.let(::round3),
+                ),
+                confidence = confidence,
+            )
+            corners.add(corner)
+            stats.add(
+                CornerStat(
+                    offsetS = offsetS(apex),
+                    movingOffsetS = movingOffset[apex],
+                    direction = dir,
+                    radiusM = radius,
+                    entrySpeedMps = v[s.entryIdx],
+                    apexSpeedMps = v[apex],
+                    apexLeanAbsRad = abs(lean[apex]),
+                    leanRateRms = leanRateRms,
+                    latJerkRms = latJerkRms,
+                    score = score,
+                    lowSpeed = lowSpeed,
+                    pattern = braked.pattern,
+                ),
+            )
+        }
+        return Pair(corners, stats)
+    }
+
+    /** Corner braking summary; the pattern rules live in [BrakingPatterns]. */
+    private fun brakingFor(s: CornerSegment, braking: List<LongitudinalEvent>): CornerBraking {
+        val entryNs = tr.tNs[s.entryIdx]
+        val exitNs = tr.tNs[s.exitIdx]
+        val windowStartNs = entryNs - BrakingPatterns.BEFORE_WINDOW_NS
+        val relevant = braking.filter { tr.tNs[it.endIdx] >= windowStartNs && tr.tNs[it.startIdx] <= exitNs }
+        val cls = BrakingPatterns.classify(
+            entryNs, tr.tNs[s.apexIdx], exitNs,
+            relevant.map { BrakingPatterns.Interval(tr.tNs[it.startIdx], tr.tNs[it.endIdx]) },
+        )
+        val pattern = cls.pattern
+        val defining = cls.definingIndex?.let { relevant[it] }
+        val maxDecel = relevant.maxByOrNull { it.peakMps2 }
+        val decelAtEntry = (-longAccel[s.entryIdx]).takeIf { it.isFinite() }?.let { max(0.0, it) }
+        val braked = pattern == BrakingPattern.TRAIL_BRAKING || pattern == BrakingPattern.MID_CORNER
+        return CornerBraking(
+            pattern = pattern,
+            brakedInCorner = braked,
+            maxDecelMps2 = maxDecel?.let { accelMv(it.peakMps2, it.peakSd.takeIf(Double::isFinite) ?: 1.0, it.peakIdx) }
+                ?: MeasuredValue.UNAVAILABLE,
+            decelAtEntryMps2 = if (pattern == BrakingPattern.NONE) null else decelAtEntry?.let(::round3),
+            brakeReleaseOffsetS = defining?.let { offsetS(it.endIdx) },
+        )
+    }
+
+    /** GNSS course change across the corner must agree with the gyro heading change (research §6.2). */
+    private fun gnssCrossCheck(s: CornerSegment): Boolean {
+        val from = tr.tNs[s.entryIdx] - 500_000_000L
+        val to = tr.tNs[s.exitIdx] + 500_000_000L
+        val fixes = p.gnss.fixes.filter { it.tNs in from..to && it.courseRad != null && (it.speedMps ?: 0.0) >= 5.0 }
+        if (fixes.size < 2) return true // nothing to compare with: no evidence against
+        var dCourse = 0.0
+        for (k in 1 until fixes.size) dCourse += wrapPi(fixes[k].courseRad!! - fixes[k - 1].courseRad!!)
+        var dPsi = 0.0
+        for (i in 0 until n) {
+            val t = tr.tNs[i]
+            if (t > fixes.first().tNs && t <= fixes.last().tNs && !yaw[i].isNaN()) dPsi += yaw[i] * tr.dtS[i]
+        }
+        return abs(dCourse - dPsi) <= max(0.2, 0.25 * abs(dPsi))
+    }
+
+    // ------------------------------------------------------------------ placement, route, obd
+
+    private fun dominantPlacement(): Placement {
+        val secs = p.placementSeconds
+        val best = secs.entries.filter { it.value > 0 }.maxByOrNull { it.value } ?: return Placement.UNKNOWN
+        return best.key
+    }
+
+    private fun placementSummary(): PlacementSummary {
+        val secs = p.placementSeconds
+        val total = secs.values.sum()
+        val shares = Placement.entries.associateWith { if (total > 0) round3((secs[it] ?: 0.0) / total) else if (it == Placement.UNKNOWN) 1.0 else 0.0 }
+        return PlacementSummary(dominantPlacement(), shares, p.placementChanges)
+    }
+
+    private fun route(): Pair<RouteSummary, List<LatLon>>? {
+        if (positions.size < 2) return null
+        val pts = positions.map { Pair(it.lat, it.lon) }
+        val simplified = RouteSimplifier.simplify(pts, 5.0, 2000)
+        val bbox = BoundingBox(
+            round7(pts.minOf { it.first }), round7(pts.minOf { it.second }),
+            round7(pts.maxOf { it.first }), round7(pts.maxOf { it.second }),
+        )
+        val summary = RouteSummary(
+            polyline = PolylineEncoder.encode(simplified),
+            pointCount = simplified.size,
+            bbox = bbox,
+            start = LatLon(round7(pts.first().first), round7(pts.first().second)),
+            end = LatLon(round7(pts.last().first), round7(pts.last().second)),
+        )
+        return Pair(summary, simplified.map { LatLon(round7(it.first), round7(it.second)) })
+    }
+
+    private fun obdSummary(): ObdSummary? {
+        if (p.obdLatest.isEmpty()) return null
+        return ObdSummary(
+            signalsRecorded = p.obdLatest.keys.sortedBy(ObdSignal::id),
+            coolantMaxC = p.obdCoolantMax.takeIf { it.isFinite() },
+            batteryMinV = p.obdBatteryMin.takeIf { it.isFinite() },
+            dtcsSeen = emptyList(),
+        )
+    }
+
+    private fun sq(x: Double) = x * x
+
+    companion object {
+        const val MOUNT_MODEL_SD = 0.01
+        const val DISTANCE_SCALE_SD = 0.003 // Doppler scale/latency/grade residual (research §4.3, estimate)
+        const val MAX_RADIUS_M = 2000.0
+        const val HIST_BIN_DEG = 5.0
+        const val HIST_BINS = 13
+        fun round1(x: Double) = kotlin.math.round(x * 10) / 10
+        fun round3(x: Double) = kotlin.math.round(x * 1000) / 1000
+        fun round4(x: Double) = kotlin.math.round(x * 10000) / 10000
+        fun round7(x: Double) = kotlin.math.round(x * 1e7) / 1e7
+    }
+}

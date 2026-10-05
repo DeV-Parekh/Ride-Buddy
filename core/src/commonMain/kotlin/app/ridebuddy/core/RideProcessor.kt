@@ -1,0 +1,319 @@
+package app.ridebuddy.core
+
+import app.ridebuddy.core.analysis.RideAnalyzer
+import app.ridebuddy.core.analysis.TickFlags
+import app.ridebuddy.core.estimation.LeanModel
+import app.ridebuddy.core.estimation.RidePipeline
+import app.ridebuddy.core.estimation.StreamMerger
+import app.ridebuddy.core.events.CrashDetector
+import app.ridebuddy.core.model.AltRef
+import app.ridebuddy.core.model.Confidence
+import app.ridebuddy.core.model.ConfidenceRules
+import app.ridebuddy.core.model.GnssInfo
+import app.ridebuddy.core.model.GnssStatus
+import app.ridebuddy.core.model.LeanMethod
+import app.ridebuddy.core.model.LiveBraking
+import app.ridebuddy.core.model.LiveDataQuality
+import app.ridebuddy.core.model.LiveMetrics
+import app.ridebuddy.core.model.MeasuredValue
+import app.ridebuddy.core.model.MotionState
+import app.ridebuddy.core.model.ObdLive
+import app.ridebuddy.core.model.Placement
+import app.ridebuddy.core.model.Position
+import app.ridebuddy.core.model.RecordingState
+import app.ridebuddy.core.sensor.AccelSample
+import app.ridebuddy.core.sensor.AttitudeSample
+import app.ridebuddy.core.sensor.BaroSample
+import app.ridebuddy.core.sensor.GnssFix
+import app.ridebuddy.core.sensor.GyroSample
+import app.ridebuddy.core.sensor.MagSample
+import app.ridebuddy.core.sensor.ObdSample
+import app.ridebuddy.core.sensor.ObdSignal
+import app.ridebuddy.core.sensor.SensorAccuracyEvent
+import app.ridebuddy.core.sensor.SensorKind
+import kotlin.math.roundToLong
+
+/**
+ * Streaming ride processor — the engine-facing entry point (CONTRACTS §2).
+ *
+ * Feed every sample as it arrives; streams may be mutually out of order (GNSS up to 2 s late), and within a stream
+ * out-of-order or duplicate samples are tolerated. Samples are reordered by a watermark merger and processed in
+ * strict time order by the committed pipeline; [liveMetrics] adds a cheap prediction over the not-yet-committed
+ * IMU samples so the live values are as current as the newest sensor sample. [finish] runs the post-ride analysis.
+ *
+ * Not thread-safe: call from one thread (the engine's sensor thread).
+ */
+class RideProcessor(val config: RideConfig) {
+    private val pipeline = RidePipeline(config)
+    private val merger = StreamMerger<Any>(
+        maxLatenessNs = mapOf(
+            SensorKind.GNSS to (config.gnssMaxLatenessS * 1e9).roundToLong(),
+            SensorKind.ACCEL to IMU_LATENESS_NS,
+            SensorKind.GYRO to IMU_LATENESS_NS,
+            SensorKind.BARO to 500_000_000L,
+            SensorKind.OBD to 1_000_000_000L,
+        ),
+        timeOf = ::timeOf,
+    )
+    private var result: RideResult? = null
+
+    init {
+        merger.expect(SensorKind.GNSS)
+    }
+
+    /** Post-ride per-tick series of the last [finish] (test and diagnostic seam). */
+    internal var analysisSeries: app.ridebuddy.core.analysis.AnalysisSeries? = null
+        private set
+    private var paused = false
+    private var serviceRestarts = 0
+    private var magCount = 0L
+    private var attitudeCount = 0L
+    private val lastAccuracy = HashMap<SensorKind, SensorAccuracyEvent>()
+
+    fun onAccel(s: AccelSample) = ingest(SensorKind.ACCEL, s)
+    fun onGyro(s: GyroSample) = ingest(SensorKind.GYRO, s)
+    fun onGnss(f: GnssFix) = ingest(SensorKind.GNSS, f)
+    fun onBaro(s: BaroSample) = ingest(SensorKind.BARO, s)
+    fun onObd(s: ObdSample) = ingest(SensorKind.OBD, s)
+
+    /** Magnetometer: recorded by the engine only; core does not use it (research §9). */
+    fun onMag(s: MagSample) {
+        if (s.tNs > 0) magCount++
+    }
+
+    /** Game rotation vector: diagnostic only (an OEM black box without centripetal compensation, research §9). */
+    fun onAttitude(s: AttitudeSample) {
+        if (s.tNs > 0) attitudeCount++
+    }
+
+    fun onAccuracy(e: SensorAccuracyEvent) {
+        lastAccuracy[e.sensor] = e
+    }
+
+    /** User pause: samples until [resume] are ignored and the paused time is excluded from elapsed time. */
+    fun pause(tNs: Long) {
+        if (result != null || paused) return
+        merger.drain(tNs) { k, s -> dispatch(k, s) }
+        pipeline.pause(tNs)
+        paused = true
+    }
+
+    fun resume(tNs: Long) {
+        if (result != null || !paused) return
+        // Anything buffered from before the resume belongs to the paused interval.
+        merger.drain(tNs) { _, _ -> }
+        pipeline.resume(tNs)
+        paused = false
+    }
+
+    /** The engine restarted its service (a gap in the recording); reported in data quality. */
+    fun noteServiceRestart() {
+        serviceRestarts++
+    }
+
+    /** The rider pressed "I'm OK" on the crash countdown. */
+    fun cancelCrashAlert() = pipeline.crash.cancel()
+
+    /** Crash detector state for the engine's countdown UI (feature flag `crash_detection`). */
+    fun crashStatus(): CrashStatus = CrashStatus(
+        state = pipeline.crash.state,
+        event = pipeline.crash.event,
+        countdownRemainingS = pipeline.crash.countdownRemainingS(pipeline.lastTickEndNs),
+    )
+
+    data class CrashStatus(
+        val state: CrashDetector.State,
+        val event: CrashDetector.CrashEvent?,
+        val countdownRemainingS: Double?,
+    )
+
+    private fun ingest(kind: SensorKind, sample: Any) {
+        if (result != null || paused) return
+        merger.add(kind, sample)
+        merger.drain { k, s -> dispatch(k, s) }
+    }
+
+    private fun dispatch(kind: SensorKind, s: Any) {
+        when (kind) {
+            SensorKind.ACCEL -> pipeline.onAccel(s as AccelSample)
+            SensorKind.GYRO -> pipeline.onGyro(s as GyroSample)
+            SensorKind.GNSS -> pipeline.onGnss(s as GnssFix)
+            SensorKind.BARO -> pipeline.onBaro(s as BaroSample)
+            SensorKind.OBD -> pipeline.onObd(s as ObdSample)
+            else -> Unit
+        }
+    }
+
+    /** Samples dropped because they arrived too late or were exact duplicates. */
+    fun droppedSamples(): Long = merger.lateDropped + merger.duplicatesDropped
+
+    /** Latest live snapshot (cheap; the engine polls at 10 Hz). */
+    fun liveMetrics(): LiveMetrics {
+        val committed = pipeline.signals
+        @Suppress("UNCHECKED_CAST")
+        val s = if (paused) committed else pipeline.headPredict(
+            merger.pending(SensorKind.GYRO) as List<GyroSample>,
+            merger.pending(SensorKind.ACCEL) as List<AccelSample>,
+        )
+        val tNs = maxOf(s.tNs, pipeline.lastTickEndNs)
+        val headExtraS = ((s.tNs - committed.tNs) / 1e9).coerceAtLeast(0.0)
+        val moving = pipeline.motion.state == MotionState.MOVING
+        val movingS = pipeline.motion.movingTimeS + if (moving) headExtraS else 0.0
+        val stoppedS = pipeline.motion.stoppedTimeS + if (!moving) headExtraS else 0.0
+        val elapsed = movingS + stoppedS
+
+        val gnssFix = pipeline.gnss.lastFix
+        val fixAge = pipeline.gnss.fixAgeS(tNs)
+        val speedFresh = pipeline.lastSpeedAcceptNs != Long.MIN_VALUE && tNs - pipeline.lastSpeedAcceptNs <= 3_000_000_000L
+        val mock = pipeline.mockSeen
+        val gnssCap = if (speedFresh) Confidence.HIGH else Confidence.LOW
+        val imuCap = pipeline.liveCap().cap(gnssCap)
+
+        val speed = mv(s.speedMps, s.speedSd, ConfidenceRules.speed(s.speedSd).cap(gnssCap), mock)
+        val distance = pipeline.distanceMovingM + if (moving && s.speedMps.isFinite()) s.speedMps * headExtraS else 0.0
+        val distanceSd = 0.003 * distance + (if (speedFresh) 0.0 else s.speedSd.takeIf { it.isFinite() } ?: 0.0) * 3.0
+        val distanceMv = if (gnssFix == null && distance == 0.0) MeasuredValue.UNAVAILABLE else {
+            mv(distance, distanceSd, ConfidenceRules.distance(distanceSd, distance), mock)
+        }
+        fun avg(time: Double) = if (time <= 0 || distanceMv.value == null) MeasuredValue.UNAVAILABLE else {
+            val sd = distanceSd / time
+            mv(distance / time, sd, ConfidenceRules.speed(sd), mock)
+        }
+
+        val placement = pipeline.placement
+        val useAttitude = placement == Placement.MOUNTED && s.leanAtt.isFinite()
+        val leanValue = if (useAttitude) s.leanAtt else s.leanKin
+        val leanSd = if (useAttitude) s.leanAttSd else s.leanKinSd
+        var leanCap = imuCap
+        if (s.speedMps.isFinite() && s.speedMps < LeanModel.LOW_CONFIDENCE_SPEED_MPS) leanCap = leanCap.cap(Confidence.LOW)
+        if (s.flags and TickFlags.BODY_YAW != 0 && !useAttitude) leanCap = leanCap.cap(Confidence.LOW)
+        if (useAttitude && config.mountIsHandlebar && s.speedMps < 8.0) leanCap = leanCap.cap(Confidence.MEDIUM)
+        val lean = mv(leanValue, leanSd, ConfidenceRules.lean(leanSd).cap(leanCap), mock)
+
+        val ex = pipeline.extremes
+        val (gain, loss) = pipeline.elevation.liveGainLoss()
+        val elevConf = pipeline.elevation.liveConfidence()
+        val utcOffset = pipeline.gnss.bootToUtcNs() ?: config.bootToUtcOffsetNs
+        return LiveMetrics(
+            rideId = config.rideId,
+            tNs = tNs,
+            utcMs = floorDiv(tNs + utcOffset, 1_000_000L),
+            state = if (paused) RecordingState.PAUSED else RecordingState.RECORDING,
+            motion = pipeline.motion.state,
+            elapsedS = round3(elapsed),
+            movingTimeS = round3(movingS),
+            stoppedTimeS = round3(stoppedS),
+            placement = placement,
+            placementConfidence = pipeline.placementDetector.confidence,
+            gnss = GnssInfo(
+                status = when {
+                    gnssFix == null -> GnssStatus.NO_FIX
+                    fixAge != null && fixAge > 3.0 -> GnssStatus.STALE
+                    else -> GnssStatus.FIX
+                },
+                hAccM = gnssFix?.hAccM,
+                satellitesUsed = gnssFix?.satellitesUsed,
+                fixAgeS = fixAge?.let(::round3),
+            ),
+            position = gnssFix?.let {
+                val ref = pipeline.elevation.altRef ?: AltRef.MSL
+                Position(it.lat, it.lon, if (ref == AltRef.MSL) it.altMslM else it.altEllM, ref, it.hAccM)
+            },
+            courseRad = gnssFix?.courseRad,
+            speedMps = speed,
+            maxSpeedMps = mv(ex.speed.max, ex.speed.sdAtMax, ConfidenceRules.speed(ex.speed.sdAtMax), mock),
+            avgSpeedMps = avg(elapsed),
+            movingAvgSpeedMps = avg(movingS),
+            distanceM = distanceMv,
+            elevationGainM = mv(gain, null, elevConf, mock),
+            elevationLossM = mv(loss, null, elevConf, mock),
+            elevationSource = pipeline.elevation.liveSource(),
+            leanRad = lean,
+            leanMethod = if (useAttitude) LeanMethod.ATTITUDE else LeanMethod.KINEMATIC,
+            maxLeanLeftRad = mv(ex.leanLeft.max, ex.leanLeft.sdAtMax, ConfidenceRules.lean(ex.leanLeft.sdAtMax), mock),
+            maxLeanRightRad = mv(ex.leanRight.max, ex.leanRight.sdAtMax, ConfidenceRules.lean(ex.leanRight.sdAtMax), mock),
+            longAccelMps2 = mv(s.longAccel, s.longAccelSd, ConfidenceRules.acceleration(s.longAccelSd).cap(imuCap), mock),
+            latAccelMps2 = mv(s.latAccel, s.latAccelSd, ConfidenceRules.acceleration(s.latAccelSd).cap(imuCap), mock),
+            yawRateRadps = s.yawRate.takeIf { it.isFinite() }?.let(::round4),
+            longJerkMps3 = committed.jerk.takeIf { it.isFinite() }?.let(::round3),
+            maxBrakingMps2 = mv(ex.braking.max, ex.braking.sdAtMax, ConfidenceRules.acceleration(ex.braking.sdAtMax), mock),
+            maxAccelMps2 = mv(ex.accel.max, ex.accel.sdAtMax, ConfidenceRules.acceleration(ex.accel.sdAtMax), mock),
+            maxLatAccelMps2 = mv(ex.lat.max, ex.lat.sdAtMax, ConfidenceRules.acceleration(ex.lat.sdAtMax), mock),
+            corner = pipeline.corners.current,
+            cornerCount = pipeline.corners.completedCount,
+            braking = LiveBraking(pipeline.braking.active, pipeline.braking.active && pipeline.corners.inCorner),
+            crashCandidate = pipeline.crash.crashCandidate,
+            dataQuality = LiveDataQuality(
+                accelRateHz = round1(pipeline.accelRateHz()),
+                gyroRateHz = round1(pipeline.gyroRateHz()),
+                baroAvailable = pipeline.elevation.baroAvailable,
+                gnssGapS = round1(pipeline.gnss.gapS),
+                imuGapS = round3(maxOf(pipeline.accelGapS, pipeline.gyroGapS)),
+                mockLocation = mock,
+            ),
+            obd = obdLive(tNs),
+        )
+    }
+
+    /** Finalise the ride and run the post-ride analysis. Idempotent: later calls return the same result. */
+    fun finish(endTNs: Long): RideResult {
+        result?.let { return it }
+        merger.drain(Long.MAX_VALUE) { k, s -> if (timeOf(s) <= endTNs) dispatch(k, s) }
+        val end = maxOf(endTNs, pipeline.startNs ?: endTNs)
+        pipeline.finish(end)
+        val analyzer = RideAnalyzer(config, pipeline, end, serviceRestarts)
+        val r = analyzer.analyze()
+        analysisSeries = analyzer.series
+        result = r
+        return r
+    }
+
+    private fun obdLive(nowNs: Long): ObdLive? {
+        val recent = pipeline.obdLatest.filterValues { nowNs - it.first <= 10_000_000_000L }
+        if (recent.isEmpty()) return null
+        fun v(sig: ObdSignal) = recent[sig]?.second
+        return ObdLive(
+            connected = true,
+            supportedSignals = pipeline.obdLatest.keys.sortedBy { it.id },
+            engineRpm = v(ObdSignal.ENGINE_RPM),
+            coolantTempC = v(ObdSignal.COOLANT_TEMP),
+            intakeAirTempC = v(ObdSignal.INTAKE_AIR_TEMP),
+            throttlePct = v(ObdSignal.THROTTLE_POS),
+            engineLoadPct = v(ObdSignal.ENGINE_LOAD),
+            mapPa = v(ObdSignal.MAP),
+            mafKgps = v(ObdSignal.MAF),
+            o2Voltage1V = v(ObdSignal.O2_B1S1_VOLTAGE),
+            stftPct = v(ObdSignal.STFT_B1),
+            ltftPct = v(ObdSignal.LTFT_B1),
+            batteryV = v(ObdSignal.CONTROL_MODULE_VOLTAGE),
+            vehicleSpeedMps = v(ObdSignal.VEHICLE_SPEED),
+            milOn = v(ObdSignal.MIL_ON)?.let { it >= 0.5 },
+            dtcCount = v(ObdSignal.DTC_COUNT)?.toInt(),
+        )
+    }
+
+    private fun mv(value: Double, sd: Double?, confidence: Confidence?, mock: Boolean): MeasuredValue {
+        if (!value.isFinite()) return MeasuredValue.UNAVAILABLE
+        val c = if (mock && confidence != null) Confidence.LOW else confidence
+        return MeasuredValue.of(round4(value), c, sd?.takeIf { it.isFinite() }?.let(::round4))
+    }
+
+    private fun timeOf(s: Any): Long = when (s) {
+        is AccelSample -> s.tNs
+        is GyroSample -> s.tNs
+        is GnssFix -> s.tNs
+        is BaroSample -> s.tNs
+        is ObdSample -> s.tNs
+        else -> error("unsupported sample type ${s::class}")
+    }
+
+    private fun round1(x: Double) = kotlin.math.round(x * 10) / 10
+    private fun round3(x: Double) = kotlin.math.round(x * 1000) / 1000
+    private fun round4(x: Double) = kotlin.math.round(x * 10000) / 10000
+
+    private fun floorDiv(a: Long, b: Long): Long = if (a >= 0) a / b else -((-a + b - 1) / b)
+
+    companion object {
+        const val IMU_LATENESS_NS = 200_000_000L
+    }
+}
