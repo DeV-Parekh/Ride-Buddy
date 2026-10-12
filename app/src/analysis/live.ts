@@ -33,3 +33,18 @@ export function sunlightActive(mode: Settings['sunlightMode'], brightness: numbe
   if (mode === 'off') return false;
   return brightness !== null && brightness >= 0.9;
 }
+
+/**
+ * Lean comes from speed × turn rate (core LeanModel, CONTRACTS §3.3), not from how the phone is tilted: in a pocket
+ * the phone sits at any angle. Core reports it only from LeanModel.MIN_SPEED_MPS = 4 m/s (14.4 km/h, shown as 15).
+ */
+export const LEAN_MIN_SPEED_MPS = 4;
+
+/** Why the lean dial is idle, in plain words, or null when lean is live. Shown on the dial so it never looks broken. */
+export function leanWaitingText(m: Pick<LiveMetrics, 'leanRad' | 'gnss' | 'speedMps' | 'state'> | null, units: 'metric' | 'imperial'): string | null {
+  if (m?.leanRad.value != null) return null;
+  if (m?.state === 'PAUSED') return 'Paused';
+  const min = units === 'metric' ? '15 km/h' : '9 mph';
+  if (!m || m.gnss.status === 'NO_FIX') return `Waiting for GPS · lean shows above ${min}`;
+  return `Lean shows once you ride above ${min}`;
+}

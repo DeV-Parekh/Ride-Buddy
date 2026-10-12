@@ -7,7 +7,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { ActivityIndicator, AppState, Pressable, View, useWindowDimensions } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { gnssWord, liveLayout, liveLeanLabel, shouldKeepAwake, sunlightActive } from '@/analysis/live';
+import { gnssWord, leanWaitingText, liveLayout, liveLeanLabel, shouldKeepAwake, sunlightActive } from '@/analysis/live';
 import { PLACEMENT_LABELS, warningText } from '@/analysis/dataQuality';
 import { useSettings } from '@/data/hooks';
 import { HoldButton } from '@/design/components/HoldButton';
@@ -188,7 +188,7 @@ function LiveBody(props: {
   const dashboard = mounted ? (
     <View style={{ gap: space.sm, alignItems: 'center' }}>
       <SpeedBlock units={props.units} hero />
-      <LeanBlock width={gaugeWidth} arcHeight={arcHeight} />
+      <LeanBlock width={gaugeWidth} arcHeight={arcHeight} units={props.units} />
     </View>
   ) : (
     <View style={{ gap: space.sm, alignItems: 'center' }}>
@@ -196,7 +196,7 @@ function LiveBody(props: {
         <SpeedBlock units={props.units} hero={false} />
         <GBlock size={gSize} />
       </View>
-      <LeanBlock width={gaugeWidth} arcHeight={arcHeight} />
+      <LeanBlock width={gaugeWidth} arcHeight={arcHeight} units={props.units} />
     </View>
   );
   const health = mounted ? (
@@ -342,7 +342,7 @@ function SpeedBlock({ units, hero }: { units: Units; hero: boolean }) {
   );
 }
 
-function LeanBlock({ width, arcHeight }: { width: number; arcHeight: number }) {
+function LeanBlock({ width, arcHeight, units }: { width: number; arcHeight: number; units: Units }) {
   const [lean, leanConf, maxL, maxLConf, maxR, maxRConf, method] = useLive(
     (m) =>
       [
@@ -356,6 +356,7 @@ function LeanBlock({ width, arcHeight }: { width: number; arcHeight: number }) {
       ] as const,
   );
   const cur = formatLean(lean);
+  const waiting = useLive((m) => leanWaitingText(m, units));
   return (
     <View style={{ alignItems: 'center', width }}>
       <View style={{ flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'space-between', width }}>
@@ -387,10 +388,12 @@ function LeanBlock({ width, arcHeight }: { width: number; arcHeight: number }) {
           </Text>
         </View>
       </View>
-      <LeanArc width={width} height={arcHeight} />
-      <Text variant="label" tone="text2">
-        {liveLeanLabel(method ? { leanMethod: method } : null)}
-        {leanConf ? ` · ${confidenceShort(leanConf)}` : ''}
+      <View style={{ opacity: waiting ? 0.35 : 1 }}>
+        <LeanArc width={width} height={arcHeight} />
+      </View>
+      {/* Fixed-height line: either why the dial is idle, or what the number means. */}
+      <Text variant="label" tone={waiting ? 'accent' : 'text2'} weight={waiting ? '700' : '400'} numberOfLines={1} testID="live-lean-note">
+        {waiting ?? `${liveLeanLabel(method ? { leanMethod: method } : null)}${leanConf ? ` · ${confidenceShort(leanConf)}` : ''}`}
       </Text>
       <PhaseStrip width={width} />
     </View>

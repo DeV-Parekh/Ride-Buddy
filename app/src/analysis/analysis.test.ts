@@ -7,7 +7,7 @@ import { fixtureRideResult, fixtureRolling, loadFixture } from '@/test/fixtures'
 import { guideFor, shouldResurfaceGuide, stepDone } from './batteryGuide';
 import { applyWarning, dataQualityView, NOTE_TEXT, noteText } from './dataQuality';
 import { INSIGHT_COPY, insightViews } from './insights';
-import { gnssWord, liveLayout, shouldKeepAwake, sunlightActive } from './live';
+import { gnssWord, LEAN_MIN_SPEED_MPS, leanWaitingText, liveLayout, shouldKeepAwake, sunlightActive } from './live';
 import { decodePolyline, downsample, encodePolyline } from './polyline';
 import { canStart, readinessChecks } from './readiness';
 import { rideTitle } from './rideTitle';
@@ -257,4 +257,22 @@ describe('ride title', () => {
 it('InsightKey type stays in sync with the copy table', () => {
   const k: InsightKey = 'HARD_BRAKING_MOMENTS';
   expect(INSIGHT_COPY[k].body({ count: 1 })).toMatch(/1 hard stop\./);
+});
+
+describe('lean waiting text', () => {
+  const base = { state: 'RECORDING' as const, gnss: { status: 'FIX' as const, hAccM: 4, satellitesUsed: 12, fixAgeS: 0.2 }, speedMps: { value: 2, confidence: 'high' as const, sd: 0.2 } };
+  it('explains an idle dial instead of looking broken', () => {
+    expect(leanWaitingText({ ...base, leanRad: { value: null, confidence: null, sd: null } }, 'metric')).toBe('Lean shows once you ride above 15 km/h');
+    expect(leanWaitingText({ ...base, leanRad: { value: null, confidence: null, sd: null } }, 'imperial')).toBe('Lean shows once you ride above 9 mph');
+    expect(leanWaitingText({ ...base, gnss: { ...base.gnss, status: 'NO_FIX' }, leanRad: { value: null, confidence: null, sd: null } }, 'metric')).toMatch(/^Waiting for GPS/);
+    expect(leanWaitingText({ ...base, state: 'PAUSED', leanRad: { value: null, confidence: null, sd: null } }, 'metric')).toBe('Paused');
+    expect(leanWaitingText(null, 'metric')).toMatch(/^Waiting for GPS/);
+  });
+  it('is silent while lean is live', () => {
+    expect(leanWaitingText({ ...base, speedMps: { value: 12, confidence: 'high', sd: 0.2 }, leanRad: { value: 0.3, confidence: 'medium', sd: 0.05 } }, 'metric')).toBeNull();
+  });
+  it('matches the core threshold (4 m/s = 14.4 km/h, shown rounded up to 15)', () => {
+    expect(LEAN_MIN_SPEED_MPS * 3.6).toBeLessThanOrEqual(15);
+    expect(LEAN_MIN_SPEED_MPS * 2.2369).toBeLessThanOrEqual(9);
+  });
 });
