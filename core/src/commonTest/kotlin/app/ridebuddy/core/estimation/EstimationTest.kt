@@ -296,8 +296,21 @@ class MotionTrackerTest {
         val m = MotionTracker()
         repeat(10) { m.onTick(0.05, 0.9, false) }
         assertEquals(MotionState.STOPPED, m.state) // < 1.0 m/s never starts MOVING
+        repeat(39) { m.onTick(0.05, 1.0, false) } // 1.95 s at 1 m/s: a noise burst until it holds 2 s
+        assertEquals(MotionState.STOPPED, m.state)
         m.onTick(0.05, 1.0, false)
         assertEquals(MotionState.MOVING, m.state)
+        assertEquals(2.0, m.movingTimeS, 1e-9) // the held 2 s are credited as riding
+        assertEquals(0.5, m.stoppedTimeS, 1e-9)
+        val quick = MotionTracker()
+        quick.onTick(0.05, 2.0, false) // ≥ 2 m/s starts at once
+        assertEquals(MotionState.MOVING, quick.state)
+        // A noisy standstill (σ 0.55 m/s reads ≈ 0.44 on average) stops with the noise-aware threshold.
+        val noisy = MotionTracker()
+        noisy.onTick(0.05, 2.0, false)
+        repeat(61) { noisy.onTick(0.05, 0.6, false, stopSpeed = MotionTracker.stopSpeedFor(0.55)) }
+        assertEquals(MotionState.STOPPED, noisy.state)
+        assertEquals(0.96, MotionTracker.stopSpeedFor(5.0), 1e-9) // σ capped: a 1.2 m/s crawl stays MOVING
         repeat(59) { m.onTick(0.05, 0.4, false) } // 2.95 s below 0.5 m/s
         assertEquals(MotionState.MOVING, m.state)
         m.onTick(0.05, 0.4, false)

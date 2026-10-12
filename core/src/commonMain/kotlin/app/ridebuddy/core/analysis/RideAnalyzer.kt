@@ -36,6 +36,7 @@ import app.ridebuddy.core.model.LatLon
 import app.ridebuddy.core.model.LeanMethod
 import app.ridebuddy.core.model.LeanSummary
 import app.ridebuddy.core.model.MeasuredValue
+import app.ridebuddy.core.model.MotionState
 import app.ridebuddy.core.model.ObdSummary
 import app.ridebuddy.core.model.Placement
 import app.ridebuddy.core.model.PlacementSummary
@@ -129,10 +130,14 @@ internal class RideAnalyzer(
         if (lateSamplesDropped > 0) notes.add(DataQualityNote.LATE_SAMPLES_DROPPED)
         if (futureSamplesDropped > 0) notes.add(DataQualityNote.IMPLAUSIBLE_TIMESTAMPS_DROPPED)
         prepareSignals()
+        val elapsed = p.motion.movingTimeS + p.motion.stoppedTimeS
+        var movingS = 0.0
+        for (i in 0 until n) if (movingPost[i]) movingS += tr.dtS[i]
+        movingS = min(movingS, elapsed)
         val durations = Durations(
-            elapsedS = round3(p.motion.movingTimeS + p.motion.stoppedTimeS),
-            movingTimeS = round3(p.motion.movingTimeS),
-            stoppedTimeS = round3(p.motion.stoppedTimeS),
+            elapsedS = round3(elapsed),
+            movingTimeS = round3(movingS),
+            stoppedTimeS = round3(elapsed - movingS),
             userPausedS = round3(p.userPausedS),
         )
         val distance = distance()
@@ -346,7 +351,7 @@ internal class RideAnalyzer(
         movingOffset = DoubleArray(n)
         var acc = 0.0
         for (i in 0 until n) {
-            if (tr.has(i, TickFlags.MOVING)) acc += tr.dtS[i]
+            if (movingPost[i]) acc += tr.dtS[i]
             movingOffset[i] = acc
         }
     }
@@ -432,18 +437,67 @@ internal class RideAnalyzer(
 
     private var distanceValue = 0.0
 
+    /**
+     * MOVING for the saved ride (audit H5). The live tracker can only react to the causal speed, so in stop-and-go it
+     * flags each start seconds late and every standstill-noise burst as a start. Post-ride, the same CONTRACTS §4 rules
+     * run on the RTS-smoothed speed, which tracks a pull-away from both sides; the seconds the rules held before saying
+     * MOVING are credited back as riding. A tick also needs live MOVING within ±5 s, which keeps walking (detected live
+     * from steps) out.
+     */
+    private val movingPost: BooleanArray by lazy {
+        val m = BooleanArray(n)
+        val tracker = app.ridebuddy.core.estimation.MotionTracker()
+        val stopSpeed = app.ridebuddy.core.estimation.MotionTracker.stopSpeedFor(dopplerSigmaMedian())
+        for (i in 0 until n) {
+            if (tr.has(i, TickFlags.PAUSED_BEFORE)) tracker.reset()
+            tracker.onTick(tr.dtS[i], if (v[i].isNaN()) 0.0 else max(0.0, v[i]), walking = false, stopSpeed = stopSpeed)
+            m[i] = tracker.state == MotionState.MOVING
+        }
+        for (k in 1 until n) {
+            if (!m[k] || m[k - 1]) continue
+            var held = 0.0
+            var j2 = k - 1
+            while (j2 >= 0 && !m[j2] && !v[j2].isNaN() && v[j2] >= app.ridebuddy.core.estimation.MotionTracker.MOVE_SPEED &&
+                held < app.ridebuddy.core.estimation.MotionTracker.MOVE_HOLD_S
+            ) {
+                m[j2] = true
+                held += tr.dtS[j2]
+                j2--
+            }
+        }
+        // Live MOVING within ±5 s (prefix sums over time).
+        val liveCum = DoubleArray(n + 1)
+        for (i in 0 until n) liveCum[i + 1] = liveCum[i] + if (tr.has(i, TickFlags.MOVING)) 1.0 else 0.0
+        var lo = 0
+        var hi = 0
+        for (i in 0 until n) {
+            while (tr.tNs[i] - tr.tNs[lo] > LIVE_MOVING_SLACK_NS) lo++
+            if (hi < i) hi = i
+            while (hi + 1 < n && tr.tNs[hi + 1] - tr.tNs[i] <= LIVE_MOVING_SLACK_NS) hi++
+            if (liveCum[hi + 1] - liveCum[lo] == 0.0) m[i] = false
+        }
+        m
+    }
+
     private fun distance(): MeasuredValue {
         if (n == 0) return MeasuredValue.UNAVAILABLE
         var d = 0.0
         var gapVar = 0.0
         var i = 0
         var anySpeed = false
+        // Crawling (speed within 2σ of the Doppler noise): the fold-corrected speed can still be off by a fraction of
+        // σ for the whole crawl, so its error is correlated within a crawl and independent between crawls (audit H5).
+        val sigmaZ = dopplerSigmaMedian()
+        var crawlS = 0.0
+        var crawlVar = 0.0
         while (i < n) {
-            if (!tr.has(i, TickFlags.MOVING) || v[i].isNaN()) {
+            if (!movingPost[i] || v[i].isNaN()) {
+                if (crawlS > 0) { crawlVar += sq(CRAWL_RESIDUAL_FRACTION * sigmaZ * crawlS); crawlS = 0.0 }
                 i++
                 continue
             }
             anySpeed = true
+            if (v[i] < 2 * sigmaZ) crawlS += tr.dtS[i] else if (crawlS > 0) { crawlVar += sq(CRAWL_RESIDUAL_FRACTION * sigmaZ * crawlS); crawlS = 0.0 }
             if (!tr.has(i, TickFlags.GNSS_GAP)) {
                 d += v[i] * tr.dtS[i]
                 i++
@@ -456,7 +510,7 @@ internal class RideAnalyzer(
             var sdSum = 0.0
             var dur = 0.0
             while (j < n && tr.has(j, TickFlags.GNSS_GAP)) {
-                if (tr.has(j, TickFlags.MOVING) && !v[j].isNaN()) {
+                if (movingPost[j] && !v[j].isNaN()) {
                     gapD += v[j] * tr.dtS[j]
                     sdSum += vSd[j] * tr.dtS[j]
                     dur += tr.dtS[j]
@@ -477,9 +531,10 @@ internal class RideAnalyzer(
             gapVar += sq(sdSum)
             i = j
         }
+        if (crawlS > 0) crawlVar += sq(CRAWL_RESIDUAL_FRACTION * sigmaZ * crawlS)
         if (!anySpeed) return MeasuredValue.UNAVAILABLE
         distanceValue = d
-        val sd = sqrt(sq(DISTANCE_SCALE_SD * d) + gapVar)
+        val sd = sqrt(sq(DISTANCE_SCALE_SD * d) + gapVar + crawlVar)
         var c = ConfidenceRules.distance(sd, d)
         if (crossCheckDisagrees()) {
             notes.add(DataQualityNote.DISTANCE_SOURCE_DISAGREE)
@@ -487,6 +542,12 @@ internal class RideAnalyzer(
         }
         if (p.mockSeen) c = Confidence.LOW
         return MeasuredValue.of(round1(d), c, round1(sd))
+    }
+
+    /** Median Doppler speed accuracy (1σ) of the accepted fixes, or 0.5 m/s without any. */
+    private fun dopplerSigmaMedian(): Double {
+        val acc = p.gnss.fixes.filter { it.speedAccepted }.mapNotNull { it.speedAccMps?.takeIf { a -> a.isFinite() && a > 0 } }.sorted()
+        return if (acc.isEmpty()) 0.5 else acc[acc.size / 2].coerceAtLeast(0.1)
     }
 
     private class GapScale(val scale: Double, val relSd: Double)
@@ -601,14 +662,24 @@ internal class RideAnalyzer(
         }
         val d = distance.value
         val dSd = distance.sd ?: 0.0
-        fun avg(time: Double): MeasuredValue {
+        // Moving time is uncertain by ≈ 1.5 s at every start and stop (the hysteresis meets a noisy speed), independent
+        // between transitions; a crawl-heavy ride (> 20 % of moving time under 2 m/s) is at most MEDIUM (audit H5).
+        var transitions = 0
+        var crawlS = 0.0
+        for (i in 1 until n) {
+            if (movingPost[i] != movingPost[i - 1]) transitions++
+            if (movingPost[i] && !v[i].isNaN() && v[i] < 2.0) crawlS += tr.dtS[i]
+        }
+        val movingSd = TRANSITION_TIME_SD_S * sqrt(transitions.toDouble())
+        fun avg(time: Double, timeSd: Double, crawlCap: Boolean): MeasuredValue {
             if (d == null || time <= 0) return MeasuredValue.UNAVAILABLE
-            val sd = dSd / time
+            val sd = sqrt(sq(dSd / time) + sq(d * timeSd / (time * time)))
             var c = ConfidenceRules.speed(sd)
+            if (crawlCap && crawlS > 0.2 * time) c = c.cap(Confidence.MEDIUM)
             if (p.mockSeen) c = Confidence.LOW
             return MeasuredValue.of(round3(d / time), c, round3(sd))
         }
-        return SpeedSummary(maxMv, avg(durations.elapsedS), avg(durations.movingTimeS))
+        return SpeedSummary(maxMv, avg(durations.elapsedS, 0.0, false), avg(durations.movingTimeS, movingSd, true))
     }
 
     // ------------------------------------------------------------------ lean
@@ -981,6 +1052,11 @@ internal class RideAnalyzer(
         const val MOUNT_MODEL_SD = 0.01
         const val MAX_INTERPOLATED_BODY_YAW_S = 2.5
         const val DISTANCE_SCALE_SD = 0.003 // Doppler scale/latency/grade residual (research §4.3, estimate)
+        /** Share of the Doppler σ that can remain as a bias through a crawl after the fold correction (simulation). */
+        const val CRAWL_RESIDUAL_FRACTION = 0.6
+        const val LIVE_MOVING_SLACK_NS = 5_000_000_000L
+        /** 1σ of where a start or stop falls in time (simulation, stop-and-go with urban Doppler noise). */
+        const val TRANSITION_TIME_SD_S = 1.5
         /** GNSS gaps from this long are bridged by scaled dead reckoning (audit H1). */
         const val MIN_BRIDGE_GAP_S = 5.0
         const val MIN_BRIDGE_LENGTH_M = 100.0

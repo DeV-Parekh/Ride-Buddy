@@ -119,6 +119,15 @@ internal class RidePipeline(private val config: RideConfig) {
         private set
     private var lastGnssFastNs = Long.MIN_VALUE
     private var seenSpeedResets = 0
+    private val recentSpeeds = ArrayDeque<Double>()
+    private var recentSpeedSigma = 0.5
+
+    private fun recentSpeedsSlow(): Boolean {
+        if (recentSpeeds.isEmpty()) return false
+        val sorted = recentSpeeds.sorted()
+        val median = sorted[sorted.size / 2]
+        return median < max(0.5, 1.2 * recentSpeedSigma.coerceAtMost(0.8))
+    }
     private var gnssAccel = Double.NaN
     private var gnssAccelStampNs = Long.MIN_VALUE
     private var courseRateYaw = Double.NaN
@@ -496,7 +505,9 @@ internal class RidePipeline(private val config: RideConfig) {
         // on a rigid mount (or an EV) inside a GNSS gap is not a stop. Either a fresh fix says slow, or there is no fresh
         // fix and the speed filter has itself come down near zero (a deceleration it integrated), or was never started.
         val lastFix = gnss.lastFix
-        val gnssSlowFresh = lastFix != null && (lastFix.speedMps ?: Double.MAX_VALUE) < 0.5 && endNs - lastFix.tNs < 1_500_000_000L
+        // A receiver reports |v + noise|, so at rest single fixes scatter up to ≈ 2σ (audit H5). The median of the last
+        // three speeds below max(0.5, 1.2σ) (σ capped at 0.8, so a 1.2 m/s crawl never qualifies) is the slow evidence.
+        val gnssSlowFresh = lastFix != null && endNs - lastFix.tNs < 1_500_000_000L && recentSpeedsSlow()
         val gnssAbsent = lastSpeedAcceptNs == Long.MIN_VALUE || endNs - lastSpeedAcceptNs > 1_500_000_000L
         val stillEvidence = gnssSlowFresh || (gnssAbsent && (!speed.initialised || speed.v < 1.0))
         val stillNow = omega != null && gyroMagLpf.value < 0.05 && hMagLpf.value < 0.3 && !gnssRecentlyMoving && stillEvidence
@@ -617,7 +628,7 @@ internal class RidePipeline(private val config: RideConfig) {
 
         // 11. Motion state, distance, time.
         walking.onTick(dt, fMean?.norm(), if (v.isNaN()) 0.0 else v)
-        motion.onTick(dt, if (v.isNaN()) 0.0 else v, walking.walking)
+        motion.onTick(dt, if (v.isNaN()) 0.0 else v, walking.walking, stopSpeed = MotionTracker.stopSpeedFor(recentSpeedSigma))
         val moving = motion.state == MotionState.MOVING
         if (moving) flags = flags or TickFlags.MOVING
         if (!v.isNaN()) {
@@ -778,10 +789,14 @@ internal class RidePipeline(private val config: RideConfig) {
         val aNow = lastAImu.takeIf { it.isFinite() } ?: 0.0
         val dv = if (delayS >= 0) history.accelIntegral(validNs, filterNs) ?: aNow * delayS else aNow * delayS
         val sigma = fix.speedAccMps?.takeIf { it.isFinite() && it > 0 }?.coerceAtLeast(0.1) ?: 0.5
+        recentSpeeds.addLast(gnssSpeed)
+        while (recentSpeeds.size > 3) recentSpeeds.removeFirst()
+        recentSpeedSigma = sigma
         val accepted = speed.gnssUpdate(gnssSpeed, sigma * sigma, delayS, dv)
         if (accepted) {
             lastSpeedAcceptNs = fix.tNs
-            if (gnssSpeed > 1.0) lastGnssFastNs = fix.tNs
+            // Only a speed clearly above the receiver's own noise is evidence of riding (audit H5).
+            if (gnssSpeed > max(1.0, FAST_SIGMAS * sigma)) lastGnssFastNs = fix.tNs
         }
         return accepted
     }
@@ -1057,6 +1072,8 @@ internal class RidePipeline(private val config: RideConfig) {
     private fun sq(x: Double) = x * x
 
     companion object {
+        /** A Doppler speed counts as riding only above this many of its own σ (and above 1 m/s). */
+        const val FAST_SIGMAS = 2.5
         const val IMU_GAP_S = 0.05
         const val MAX_GAP_BRIDGE_S = 1.0
         const val MAX_TICK_JUMP_NS = 3_600_000_000_000L

@@ -50,7 +50,12 @@ class ForwardAxisEstimator(private var forgettingTauS: Double) {
      * [intervalS] the interval length (drives forgetting), [sigma] the expected per-axis noise (m/s²).
      */
     fun addInterval(meanH: Vec3, aLong: Double, meanLatDown: Vec3, meanDown: Vec3, intervalS: Double, sigma: Double) {
-        val lambda = exp(-intervalS / forgettingTauS)
+        // Forget only as fast as new information arrives (audit H4). An interval of steady cruising (no longitudinal or
+        // lateral acceleration) says nothing about x, so it must not erase what earlier accelerations taught; otherwise
+        // the axis decays on every straight and speed/jerk fall back to GNSS only. A real placement change is caught
+        // by PlacementChangeDetector, which resets the regression.
+        val excitation = (aLong * aLong + meanLatDown.norm() * meanLatDown.norm()) / (sigma * sigma)
+        val lambda = exp(-intervalS / forgettingTauS * kotlin.math.min(1.0, excitation / EXCITATION_REF))
         a = a * lambda
         for (i in y.indices) y[i] *= lambda
         residualSq *= lambda
@@ -142,6 +147,8 @@ class ForwardAxisEstimator(private var forgettingTauS: Double) {
     }
 
     companion object {
+        /** Interval excitation (signal²/σ²) at which the full forgetting rate applies. */
+        const val EXCITATION_REF = 1.0
         val VALID_SD_RAD = 5.0 * kotlin.math.PI / 180.0
         const val MIN_EQUATIONS = 15.0
         private const val OFFSET_RIDGE = 1e-3

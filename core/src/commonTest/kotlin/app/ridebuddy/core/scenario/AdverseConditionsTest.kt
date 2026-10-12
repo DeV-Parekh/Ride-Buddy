@@ -1,5 +1,6 @@
 package app.ridebuddy.core.scenario
 
+import app.ridebuddy.core.estimation.MotionTracker
 import app.ridebuddy.core.model.Confidence
 import app.ridebuddy.core.model.MotionState
 import app.ridebuddy.core.sensor.AccelSample
@@ -87,6 +88,51 @@ class AdverseConditionsTest {
             val liveMax = run.live.last().maxSpeedMps
             val lv = assertNotNull(liveMax.value, tag)
             assertTrue(lv <= truthMax + 0.6 || liveMax.confidence == Confidence.LOW, "$tag: live max speed $lv (${liveMax.confidence}), truth $truthMax")
+        }
+    }
+
+    /** Truth moving time under the contract's own hysteresis (STOPPED < 0.5 m/s for 3 s, MOVING again at 1 m/s). */
+    private fun truthMovingS(run: app.ridebuddy.core.sim.SimRun): Double {
+        val m = MotionTracker()
+        val t = run.truth.tS
+        for (i in 1 until t.size) m.onTick(t[i] - t[i - 1], run.truth.speed[i], walking = false)
+        return m.movingTimeS
+    }
+
+    /**
+     * Audit H5: city stop-and-go with noisy Doppler (folded at zero) must not inflate distance and moving time, and
+     * whatever error remains must sit inside the stated sd, never behind a confident HIGH.
+     */
+    @Test
+    fun urbanStopAndGoKeepsTimeAndDistanceHonest() {
+        val b = RouteBuilder().stop(8.0)
+        repeat(12) { b.speedTo(4.0, 1.5).straight(20.0).speedTo(1.2, 1.0).straight(15.0).speedTo(0.0, 1.5).stop(25.0) }
+        val route = b.build()
+        val urban = SimOptions(
+            placement = SimPlacement.THIGH,
+            gnssSpeedSigmaRange = 0.4..0.7,
+            gnssPosSigmaRange = 5.0..10.0,
+            multipathProbability = 0.03,
+        )
+        for (o in listOf(urban, urban.copy(placement = SimPlacement.MOUNTED))) for (seed in seeds) {
+            val run = SimHarness.run(route, o, seed)
+            val tag = "${o.placement}/$seed"
+            val s = run.result.summary
+            val dTruth = run.truth.totalDistance
+            val d = assertNotNull(s.distanceM.value, tag)
+            val dErr = d - dTruth
+            assertTrue(abs(dErr) <= 2 * (s.distanceM.sd ?: 0.0) + 2.0, "$tag: distance error $dErr m vs sd ${s.distanceM.sd}")
+            assertTrue(abs(dErr) / dTruth <= 0.03, "$tag: distance error ${dErr / dTruth * 100} %")
+            // HIGH means sd ≤ 1 % (CONTRACTS §3.2), so a HIGH distance must be within 2 %.
+            if (s.distanceM.confidence == Confidence.HIGH) assertTrue(abs(dErr) / dTruth <= 0.02, "$tag: HIGH distance off by ${dErr / dTruth * 100} %")
+            val mTruth = truthMovingS(run)
+            val mErr = s.durations.movingTimeS - mTruth
+            assertTrue(abs(mErr) / mTruth <= 0.10, "$tag: moving time ${s.durations.movingTimeS} s vs truth $mTruth s")
+            val avg = s.speed.movingAvgMps
+            val avgTruth = dTruth / mTruth
+            val aErr = assertNotNull(avg.value, tag) - avgTruth
+            assertTrue(abs(aErr) <= 2 * (avg.sd ?: 0.0) + 0.02, "$tag: moving average ${avg.value} vs truth $avgTruth, sd ${avg.sd}")
+            if (avg.confidence == Confidence.HIGH) assertTrue(abs(aErr) / avgTruth <= 0.03, "$tag: HIGH moving average off by ${aErr / avgTruth * 100} %")
         }
     }
 }
