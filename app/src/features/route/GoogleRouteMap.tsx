@@ -54,7 +54,7 @@ export default function GoogleRouteMap({ points, corners, height, interactive }:
               key={m.index}
               coordinate={{ latitude: m.lat, longitude: m.lon }}
               title={`Corner ${m.index + 1} · ${m.direction === 'LEFT' ? 'left' : 'right'}`}
-              description={m.leanDeg != null ? `Max lean ${Math.round(m.leanDeg)}°` : 'Lean not measured'}
+              description={m.leanDeg != null ? `Max lean ${m.leanConfidence === 'medium' ? '≈' : ''}${Math.round(m.leanDeg)}°${m.leanConfidence === 'low' ? ' (rough)' : ''}` : 'Lean not measured'}
               pinColor={m.direction === 'LEFT' ? colors.leanLeft : colors.leanRight}
             />
           ))

@@ -65,7 +65,7 @@ export function dataQualityView(s: RideSummary): DataQualityView {
       value: dq.gnssGapCount === 0 ? 'None' : `${dq.gnssGapCount} · ${formatDurationWords(dq.gnssGapS)}`,
       tone: dq.gnssGapS > 60 ? 'warn' : 'ok',
     },
-    { label: 'Sensor gaps', value: dq.imuGapS < 0.5 ? 'None' : formatDurationWords(dq.imuGapS), tone: dq.imuGapS < 0.5 ? 'ok' : 'warn' },
+    { label: 'Sensor gaps', value: dq.imuGapS < 0.05 ? 'None' : dq.imuGapS < 60 ? `${dq.imuGapS.toFixed(1)} s` : formatDurationWords(dq.imuGapS), tone: dq.imuGapS < 0.5 ? 'ok' : 'warn' },
     {
       label: 'Recording interruptions',
       value: dq.serviceRestarts === 0 ? 'None' : String(dq.serviceRestarts),

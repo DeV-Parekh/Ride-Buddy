@@ -12,7 +12,7 @@ import { useServices } from '@/services/ServicesProvider';
  * unfinished one (once per launch).
  */
 export function EngineBridgeHost({ enabled }: { enabled: boolean }) {
-  const { bridge } = useServices();
+  const { bridge, rideService } = useServices();
   const router = useRouter();
   const routed = useRef(false);
   useRideChangeInvalidation();
@@ -20,14 +20,19 @@ export function EngineBridgeHost({ enabled }: { enabled: boolean }) {
   useEffect(() => {
     if (!enabled) return;
     const stop = bridge.start();
+    const refresh = () => void rideService.refreshRollingIfStale().catch(() => undefined);
+    refresh();
     const sub = AppState.addEventListener('change', (s) => {
-      if (s === 'active') void bridge.sync();
+      if (s === 'active') {
+        void bridge.sync();
+        refresh();
+      }
     });
     return () => {
       sub.remove();
       stop();
     };
-  }, [bridge, enabled]);
+  }, [bridge, rideService, enabled]);
 
   const engineState = useLiveStore((s) => s.engineState);
   const unfinishedCount = useLiveStore((s) => s.unfinished.length);

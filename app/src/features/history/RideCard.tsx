@@ -9,13 +9,14 @@ import { ConfidenceBadge } from '@/design/components/ConfidenceValue';
 import { Text } from '@/design/components/Text';
 import { space } from '@/design/tokens';
 import { formatDurationWords, formatRideDateTime } from '@/format/time';
-import { formatDistance, type Units } from '@/format/units';
+import { displayMeasured } from '@/format/confidence';
+import { formatDistance, formatNumber, type Units } from '@/format/units';
 import { RouteSketch } from '@/features/route/RouteSketch';
 
 /** History / Home ride row: thumbnail (Skia, cheap), title, date, distance, moving time, corners, confidence. */
 export function RideCard({ ride, units, styleTitle, testID }: { ride: RideListItem; units: Units; styleTitle?: string | null; testID?: string }) {
   const router = useRouter();
-  const d = formatDistance(ride.distanceM.value, units);
+  const dm = displayMeasured('Distance', ride.distanceM, (v) => formatDistance(v, units));
   const points = ride.polyline ? decodePolyline(ride.polyline) : [];
   const title = rideTitle({ title: ride.title, startedAt: ride.startedAt, timezone: ride.timezone, distanceM: ride.distanceM, isSelfTest: ride.isSelfTest }, units);
   return (
@@ -34,7 +35,10 @@ export function RideCard({ ride, units, styleTitle, testID }: { ride: RideListIt
             {formatRideDateTime(ride.startedAt, ride.timezone)}
           </Text>
           <Text variant="body" numeric>
-            {ride.distanceM.value == null ? 'No GPS distance' : `${ride.distanceM.confidence === 'medium' ? '≈' : ''}${d.value} ${d.unit}`} · {formatDurationWords(ride.movingTimeS)} · {ride.cornerCount} corners
+            <Text variant="body" tone={dm.muted ? 'text3' : 'text'} numeric>
+              {dm.confidence === null ? 'No GPS distance' : `${dm.text} ${dm.unit}${dm.chip ? ' (rough)' : ''}`}
+            </Text>
+            {` · ${formatDurationWords(ride.movingTimeS)} · ${formatNumber(ride.cornerCount)} corner${ride.cornerCount === 1 ? '' : 's'}`}
           </Text>
           <View style={{ flexDirection: 'row', gap: space.sm, alignItems: 'center', flexWrap: 'wrap' }}>
             <ConfidenceBadge confidence={ride.overallConfidence} />

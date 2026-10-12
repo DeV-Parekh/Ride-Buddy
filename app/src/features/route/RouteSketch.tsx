@@ -57,7 +57,7 @@ export function RouteSketch({
         <Canvas style={{ width, height }}>
           <Path path={path} style="stroke" strokeWidth={strokeWidth} color={colors.accent} strokeJoin="round" strokeCap="round" start={0} end={end} />
           {markers.map((m) => (
-            <Circle key={m.index} cx={m.x} cy={m.y} r={m.band === 'strong' ? 6 : m.band === 'moderate' ? 4.5 : 3} color={m.direction === 'LEFT' ? colors.leanLeft : colors.leanRight} />
+            <Circle key={m.index} cx={m.x} cy={m.y} r={m.band === 'strong' ? 6 : m.band === 'moderate' ? 4.5 : 3} color={m.band === 'unknown' ? colors.text3 : m.direction === 'LEFT' ? colors.leanLeft : colors.leanRight} />
           ))}
           {start ? <Circle cx={start.x} cy={start.y} r={strokeWidth * 1.6} color={colors.ok} /> : null}
           {finish ? <Circle cx={finish.x} cy={finish.y} r={strokeWidth * 1.6} color={colors.text} /> : null}

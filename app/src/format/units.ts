@@ -60,14 +60,30 @@ export function formatSpeed(mps: number | null | undefined, units: Units): Forma
 export function formatDistance(m: number | null | undefined, units: Units): Formatted {
   if (!isNum(m)) return { value: NO_VALUE, unit: units === 'metric' ? 'km' : 'mi' };
   const d = Math.max(0, m);
+  // Round first, then pick the unit and the decimals, so 999.7 m reads "1.0 km" (not "1,000 m") and 99.97 km reads
+  // "100 km" (not "100.0 km").
   if (units === 'metric') {
-    if (d < 1000) return { value: formatNumber(Math.round(d / 10) * 10, 0), unit: 'm' };
+    const r10 = Math.round(d / 10) * 10;
+    if (r10 < 1000) return { value: formatNumber(r10, 0), unit: 'm' };
     const km = d / 1000;
-    return { value: formatNumber(km, km < 100 ? 1 : 0), unit: 'km' };
+    return { value: formatNumber(km, Math.round(km * 10) / 10 < 100 ? 1 : 0), unit: 'km' };
   }
   const mi = d / M_PER_MILE;
-  if (mi < 0.1) return { value: formatNumber(Math.round(d / M_PER_FOOT / 10) * 10, 0), unit: 'ft' };
-  return { value: formatNumber(mi, mi < 100 ? 1 : 0), unit: 'mi' };
+  if (Math.round(mi * 10) / 10 < 0.1) return { value: formatNumber(Math.round(d / M_PER_FOOT / 10) * 10, 0), unit: 'ft' };
+  return { value: formatNumber(mi, Math.round(mi * 10) / 10 < 100 ? 1 : 0), unit: 'mi' };
+}
+
+/** A distance uncertainty: whole metres below 1 km (never "± 0 m"), then km with 1–2 decimals (audit L2). */
+export function formatSdDistance(sd: number, units: Units): Formatted {
+  if (!isNum(sd)) return { value: NO_VALUE, unit: units === 'metric' ? 'm' : 'ft' };
+  const d = Math.max(0, sd);
+  if (units === 'metric') {
+    if (d < 1000) return { value: formatNumber(Math.max(1, Math.round(d)), 0), unit: 'm' };
+    return { value: formatNumber(d / 1000, d < 10_000 ? 2 : 1), unit: 'km' };
+  }
+  const ft = d / M_PER_FOOT;
+  if (ft < 5280) return { value: formatNumber(Math.max(1, Math.round(ft)), 0), unit: 'ft' };
+  return { value: formatNumber(d / M_PER_MILE, 2), unit: 'mi' };
 }
 
 export function formatElevation(m: number | null | undefined, units: Units): Formatted {
@@ -118,8 +134,9 @@ export function formatPercent(ratio: number | null | undefined, decimals = 0): s
 export function formatBytes(bytes: number | null | undefined): string {
   if (!isNum(bytes)) return NO_VALUE;
   const b = Math.max(0, bytes);
-  if (b < 1024) return `${b} B`;
-  if (b < 1024 ** 2) return `${(b / 1024).toFixed(0)} KB`;
-  if (b < 1024 ** 3) return `${(b / 1024 ** 2).toFixed(1)} MB`;
-  return `${(b / 1024 ** 3).toFixed(2)} GB`;
+  // 1000-based, like Android Settings → Storage, so "free on phone" matches what the phone says.
+  if (b < 1e3) return `${b} B`;
+  if (b < 1e6) return `${(b / 1e3).toFixed(0)} KB`;
+  if (b < 1e9) return `${(b / 1e6).toFixed(1)} MB`;
+  return `${(b / 1e9).toFixed(2)} GB`;
 }

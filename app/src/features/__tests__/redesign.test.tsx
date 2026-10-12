@@ -58,7 +58,7 @@ describe('round-5 redesign', () => {
     await seed(app);
     await renderRouter(routes(app), { initialUrl: '/' });
     expect(await screen.findByTestId('garage-stage')).toBeTruthy();
-    await eventually(() => expect(screen.getByTestId('garage-odo').props.accessibilityLabel).toMatch(/^\d/));
+    await eventually(() => expect(screen.getByTestId('garage-odo').props.accessibilityLabel).toMatch(/^Ridden \d/));
     expect(screen.getByTestId('home-start')).toBeTruthy();
     app.db.close();
   });

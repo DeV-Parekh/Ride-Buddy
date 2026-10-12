@@ -148,6 +148,43 @@ describe('RideRepository', () => {
     expect(s.distanceM).toEqual({ value: 0, confidence: 'high', sd: 0 });
     expect(s.rideCount).toBe(0);
     expect(s.longestRide).toBeNull();
+    expect(s.longestByDistance).toBeNull();
+    db.close();
+  });
+
+  it('never reports a confident 0 when rides exist but none has a GPS distance (audit H4)', async () => {
+    const { db, rides } = await setup();
+    await rides.saveRideResult(fixtureRideResult('no-gnss'), { bikeId: null, isSelfTest: false });
+    const s = await rides.getPersonalStats({});
+    expect(s.rideCount).toBe(1);
+    expect(s.distanceM).toEqual({ value: null, confidence: null, sd: null });
+    expect(s.ridesWithUnknownDistance).toBe(1);
+    expect(s.longestByDistance).toBeNull();
+    db.close();
+  });
+
+  it('longest by distance is the farthest reliable ride, separate from the longest by time (audit H2)', async () => {
+    const { db, rides } = await setup();
+    const pocket = fixtureRideResult('pocket-twisty');
+    const mounted = fixtureRideResult('mounted-twisty');
+    for (const r of [pocket, mounted, fixtureRideResult('no-gnss')]) await rides.saveRideResult(r, { bikeId: null, isSelfTest: false });
+    const s = await rides.getPersonalStats({});
+    const reliable = [pocket, mounted].filter((r) => r.summary.distanceM.confidence === 'high' || r.summary.distanceM.confidence === 'medium');
+    const far = reliable.sort((a, b) => (b.summary.distanceM.value ?? 0) - (a.summary.distanceM.value ?? 0))[0];
+    expect(s.longestByDistance?.rideId ?? null).toBe(far?.summary.rideId ?? null);
+    if (far) expect(s.longestByDistance?.distanceM).toEqual(far.summary.distanceM);
+    db.close();
+  });
+
+  it('trend buckets disclose rides without GPS distance and stay unknown, not 0 (audit M5)', async () => {
+    const { db, rides } = await setup();
+    const t0 = fixtureRideResult('no-gnss');
+    await rides.saveRideResult(withIdAndStart(t0, '0192dddd-0000-7000-8000-000000000001', '2026-10-13T04:00:00.000Z'), { bikeId: null, isSelfTest: false });
+    const t = await rides.getTrends({ from: '2026-10-12T00:00:00.000Z', to: '2026-10-19T00:00:00.000Z' }, 'week');
+    const wk = t.find((b) => b.start === '2026-10-12');
+    expect(wk?.rideCount).toBe(1);
+    expect(wk?.ridesWithUnknownDistance).toBe(1);
+    expect(wk?.distanceM.value).toBeNull();
     db.close();
   });
 
@@ -178,6 +215,8 @@ describe('helpers', () => {
         { value: null, confidence: null, sd: null },
       ]),
     ).toEqual({ total: { value: 15, confidence: 'medium', sd: null }, unknown: 1 });
+    expect(sumMeasured([])).toEqual({ total: { value: 0, confidence: 'high', sd: 0 }, unknown: 0 });
+    expect(sumMeasured([{ value: null, confidence: null, sd: null }])).toEqual({ total: { value: null, confidence: null, sd: null }, unknown: 1 });
   });
 
   it('bucketStart handles months and falls back to the device zone for an unknown timezone', () => {

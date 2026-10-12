@@ -22,7 +22,7 @@ export function evaluateSelfTest(r: Pick<RideResult, 'summary'>): { passed: bool
     {
       id: 'accel',
       label: 'Accelerometer rate',
-      value: `${Math.round(dq.accelRateHz)} Hz`,
+      value: `${Math.floor(dq.accelRateHz)} Hz`,
       passed: dq.accelRateHz >= 190,
       required: true,
       fix: 'The phone throttled the sensors with the screen off. Turn battery saver off and set battery usage to "No restrictions".',
@@ -30,7 +30,7 @@ export function evaluateSelfTest(r: Pick<RideResult, 'summary'>): { passed: bool
     {
       id: 'gyro',
       label: 'Gyroscope rate',
-      value: dq.gyroRateHz > 0 ? `${Math.round(dq.gyroRateHz)} Hz` : 'No gyroscope',
+      value: dq.gyroRateHz > 0 ? `${Math.floor(dq.gyroRateHz)} Hz` : 'No gyroscope',
       passed: dq.gyroRateHz >= 190,
       required: true,
       fix: 'Same as above. If the phone has no gyroscope, lean cannot be measured.',

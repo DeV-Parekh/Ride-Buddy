@@ -9,16 +9,18 @@ import { Button } from '@/design/components/Button';
 import { Card } from '@/design/components/Card';
 import { Chip } from '@/design/components/Chip';
 import { ConfidenceValue } from '@/design/components/ConfidenceValue';
-import { Odometer } from '@/design/components/Odometer';
+import { MeasuredOdometer, Odometer } from '@/design/components/Odometer';
 import { Screen } from '@/design/components/Screen';
 import { Text } from '@/design/components/Text';
 import { useTheme } from '@/design/theme';
 import { fonts, space, touch } from '@/design/tokens';
 import { useCapabilities, usePermissions, usePowerStatus, useStorageUsage } from '@/engine/hooks';
 import { isRecordingState, useLiveStore } from '@/engine/liveStore';
+import { useLiveFeed } from '@/engine/useLiveFeed';
+import { WARN_FREE_BYTES } from '@/analysis/readiness';
 import { displayMeasured } from '@/format/confidence';
 import { formatClock, formatDurationWords } from '@/format/time';
-import { formatDistance } from '@/format/units';
+import { formatDistance, formatNumber } from '@/format/units';
 import { RideCard } from '@/features/history/RideCard';
 import { BikeArt } from '@/features/garage/BikeArt';
 
@@ -61,10 +63,13 @@ export default function HomeScreen() {
   const lastRide = useLastRide().data;
   const lastProfile = useRideProfile(lastRide?.id).data;
   const week = useStats({ from: startOfWeekIso() }).data;
-  const allTime = useStats({}).data;
   const bikes = useBikes().data ?? [];
   const bike = bikes.find((b) => b.isDefault) ?? bikes[0];
-  const ridden = formatDistance(allTime?.distanceM.value ?? 0, units);
+  // The hero sits under one bike's name, so it is that bike's own distance (all rides when no bike is set up).
+  const ridden = useStats(bike ? { bikeId: bike.id } : {}).data;
+  const riddenD = ridden ? displayMeasured('Ridden', ridden.distanceM, (v) => formatDistance(v, units), { nullReason: 'no GPS distance yet' }) : null;
+  // Live metrics keep flowing while the Garage shows the recording banner (otherwise the time would freeze).
+  useLiveFeed(recording);
   const consentOk = consents?.ride_recording?.granted === true;
 
   const resurface = shouldResurfaceGuide({
@@ -86,7 +91,7 @@ export default function HomeScreen() {
           importantForAccessibility="no"
           style={{ position: 'absolute', top: 64, left: 0, right: 0, textAlign: 'center', fontFamily: fonts.body, fontWeight: '700', fontSize: 120, lineHeight: 124, color: colors.text, opacity: 0.05 }}
         >
-          {ridden.value}
+          {riddenD && riddenD.confidence !== null ? riddenD.text.replace('≈', '') : ''}
         </Text>
         <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start' }}>
           <View style={{ flex: 1 }}>
@@ -100,11 +105,15 @@ export default function HomeScreen() {
           <Kicker>Garage</Kicker>
         </View>
         <BikeArt height={176} />
-        <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: space.xs, paddingBottom: space.xs }}>
-          <Kicker>Ridden</Kicker>
-          <Odometer value={ridden.value} size={20} testID="garage-odo" />
-          <Kicker>{ridden.unit}</Kicker>
+        <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: space.xs, paddingBottom: space.xs, minHeight: 40 }}>
+          <Kicker>{bike ? 'Ridden on this bike' : 'Ridden'}</Kicker>
+          {riddenD ? <MeasuredOdometer display={riddenD} size={20} testID="garage-odo" /> : null}
         </View>
+        {ridden && ridden.ridesWithUnknownDistance > 0 ? (
+          <Text variant="caption" tone="text3" style={{ paddingBottom: space.xs }}>
+            {ridden.ridesWithUnknownDistance} ride{ridden.ridesWithUnknownDistance === 1 ? '' : 's'} without GPS not included
+          </Text>
+        ) : null}
       </View>
 
       {recording ? (
@@ -116,7 +125,10 @@ export default function HomeScreen() {
             </Text>
           </Row>
           <Text tone="text2" numeric>
-            {live?.distanceM.value != null ? `${formatDistance(live.distanceM.value, units).value} ${formatDistance(live.distanceM.value, units).unit} · ` : ''}Tap to open the live screen
+            {live?.distanceM.value != null && live.distanceM.confidence !== null
+              ? `${live.distanceM.confidence === 'medium' ? '≈' : ''}${formatDistance(live.distanceM.value, units).value} ${formatDistance(live.distanceM.value, units).unit}${live.distanceM.confidence === 'low' ? ' (rough)' : ''} · `
+              : ''}
+            Tap to open the live screen
           </Text>
         </Card>
       ) : (
@@ -151,7 +163,7 @@ export default function HomeScreen() {
           icon="battery-heart-variant"
           onPress={() => router.push('/settings/battery')}
         />
-        {storage ? <Chip label={storage.freeBytes < 300e6 ? 'Storage low' : 'Storage OK'} tone={storage.freeBytes < 300e6 ? 'warn' : 'ok'} icon="database" /> : null}
+        {storage ? <Chip label={storage.freeBytes < WARN_FREE_BYTES ? 'Storage low' : 'Storage OK'} tone={storage.freeBytes < WARN_FREE_BYTES ? 'warn' : 'ok'} icon="database" /> : null}
       </Row>
 
       {unfinished.map((u) => (
@@ -197,7 +209,7 @@ export default function HomeScreen() {
                 <Text variant="label" tone="text2">
                   Rides
                 </Text>
-                <Odometer value={String(week.rideCount)} size={24} />
+                <Odometer value={formatNumber(week.rideCount)} size={24} />
               </View>,
               <ConfidenceValue key="dist" label="Distance" display={displayMeasured('Distance this week', week.distanceM, (v) => formatDistance(v, units))} />,
               <View key="time">
@@ -212,7 +224,7 @@ export default function HomeScreen() {
                 <Text variant="label" tone="text2">
                   Corners
                 </Text>
-                <Odometer value={String(week.cornerCount)} size={24} />
+                <Odometer value={formatNumber(week.cornerCount)} size={24} />
               </View>,
             ]}
           </Grid>

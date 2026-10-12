@@ -11,11 +11,28 @@ export interface BarDatum extends Record<string, unknown> {
   value: number;
 }
 
-/** Bars per week/month; `labels[i]` names bucket i. */
-export function WeeklyBars({ values, labels, format, height = 180, testID }: { values: readonly number[]; labels: readonly string[]; format: (v: number) => string; height?: number; testID?: string }) {
+/**
+ * Bars per week/month; `labels[i]` names bucket i. The empty state comes from the ride counts, not the values: rides
+ * whose distance is unknown are still rides (audit M5).
+ */
+export function WeeklyBars({
+  values,
+  labels,
+  format,
+  rideCounts,
+  height = 180,
+  testID,
+}: {
+  values: readonly number[];
+  labels: readonly string[];
+  format: (v: number) => string;
+  rideCounts: readonly number[];
+  height?: number;
+  testID?: string;
+}) {
   const { colors } = useTheme();
   const font = useChartFont(11);
-  if (values.length === 0 || values.every((v) => v === 0)) return <Text tone="text2">No rides in this period.</Text>;
+  if (values.length === 0 || rideCounts.every((n) => n === 0)) return <Text tone="text2">No rides in this period.</Text>;
   const data: BarDatum[] = values.map((value, i) => ({ i, value }));
   const step = Math.max(1, Math.ceil(values.length / 6));
   return (

@@ -24,7 +24,7 @@ import { holdMs, space } from '@/design/tokens';
 import { engineErrorCode } from '@/engine/types';
 import { displayMeasured } from '@/format/confidence';
 import { formatDurationWords, formatRideDateTime } from '@/format/time';
-import { formatDistance, formatElevation, formatG, formatLeanMagnitude, formatSpeed, type Units } from '@/format/units';
+import { formatDistance, formatElevation, formatSdDistance, formatG, formatLeanMagnitude, formatSpeed, type Units } from '@/format/units';
 import { TextField } from '@/features/bikes/BikePicker';
 import { RouteView } from '@/features/route/RouteView';
 import { useServices } from '@/services/ServicesProvider';
@@ -124,7 +124,7 @@ function KeyStats({ ride, units }: { ride: RideRecord; units: Units }) {
     <Card title="Key stats">
       <Grid>
         {[
-          <ConfidenceValue key="d" label="Distance" display={displayMeasured('Distance', s.distanceM, (v) => formatDistance(v, units), { nullReason: noGps })} showSd testID="stat-distance" />,
+          <ConfidenceValue key="d" label="Distance" display={displayMeasured('Distance', s.distanceM, (v) => formatDistance(v, units), { nullReason: noGps, formatSd: (sd) => formatSdDistance(sd, units) })} showSd testID="stat-distance" />,
           <View key="m">
             <Text variant="label" tone="text2">
               Moving time

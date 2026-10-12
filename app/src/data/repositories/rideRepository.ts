@@ -71,7 +71,10 @@ export interface PersonalStats {
   maxLeanRightRad: MeasuredValue;
   leanRecordRideIds: { left: string | null; right: string | null };
   leanRecordBasisRideCount: number;
+  /** The ride with the longest moving time. */
   longestRide: { rideId: string; movingTimeS: number; distanceM: MeasuredValue } | null;
+  /** The ride with the longest distance among rides whose distance is at least medium confidence. */
+  longestByDistance: { rideId: string; distanceM: MeasuredValue } | null;
 }
 
 export interface TrendBucket {
@@ -79,6 +82,8 @@ export interface TrendBucket {
   start: string;
   rideCount: number;
   distanceM: MeasuredValue;
+  /** Rides in the bucket whose distance is unknown (no GPS); they are not in `distanceM`. */
+  ridesWithUnknownDistance: number;
   movingTimeS: number;
   cornerCount: number;
 }
@@ -152,7 +157,10 @@ interface StatsRow {
 
 const ZERO: MeasuredValue = { value: 0, confidence: 'high', sd: 0 };
 
-/** Σ of known values, minimum confidence, Σ sd (CONTRACTS v1.4 rule); `{0, high, 0}` when nothing is known. */
+/**
+ * Σ of known values, minimum confidence, Σ sd (CONTRACTS v1.4 rule). `{0, high, 0}` only when there are no values at
+ * all (no rides); when rides exist but none has a known value the total is unknown (`null`), never a confident 0.
+ */
 export function sumMeasured(values: readonly MeasuredValue[]): { total: MeasuredValue; unknown: number } {
   let sum = 0;
   let sd = 0;
@@ -169,7 +177,7 @@ export function sumMeasured(values: readonly MeasuredValue[]): { total: Measured
     if (v.sd == null) sdKnown = false;
     else sd += v.sd;
   }
-  if (confs.length === 0) return { total: { ...ZERO }, unknown };
+  if (confs.length === 0) return { total: unknown > 0 ? { value: null, confidence: null, sd: null } : { ...ZERO }, unknown };
   return { total: { value: sum, confidence: minConfidence(confs), sd: sdKnown ? sd : null }, unknown };
 }
 
@@ -377,7 +385,9 @@ export function createRideRepository(db: Db): RideRepository {
       let right: StatsRow | null = null;
       let leanBasis = 0;
       let longest: StatsRow | null = null;
+      let farthest: StatsRow | null = null;
       for (const r of rows) {
+        if (r.distance_m != null && atLeastMedium(r.distance_conf) && (farthest === null || r.distance_m > (farthest.distance_m ?? 0))) farthest = r;
         const leftOk = r.left_v != null && atLeastMedium(r.left_conf);
         const rightOk = r.right_v != null && atLeastMedium(r.right_conf);
         if (leftOk || rightOk) leanBasis++;
@@ -401,6 +411,7 @@ export function createRideRepository(db: Db): RideRepository {
         longestRide: longest
           ? { rideId: longest.id, movingTimeS: longest.moving_time_s, distanceM: mv(longest.distance_m, longest.distance_conf, longest.distance_sd) }
           : null,
+        longestByDistance: farthest ? { rideId: farthest.id, distanceM: mv(farthest.distance_m, farthest.distance_conf, farthest.distance_sd) } : null,
       };
     },
 
@@ -428,10 +439,12 @@ export function createRideRepository(db: Db): RideRepository {
       }
       return [...keys].sort().map((start) => {
         const list = byBucket.get(start) ?? [];
+        const dist = sumMeasured(list.map((r) => mv(r.distance_m, r.distance_conf, r.distance_sd)));
         return {
           start,
           rideCount: list.length,
-          distanceM: sumMeasured(list.map((r) => mv(r.distance_m, r.distance_conf, r.distance_sd))).total,
+          distanceM: dist.total,
+          ridesWithUnknownDistance: dist.unknown,
           movingTimeS: list.reduce((a, r) => a + (r.moving_time_s || 0), 0),
           cornerCount: list.reduce((a, r) => a + (r.corner_count || 0), 0),
         };

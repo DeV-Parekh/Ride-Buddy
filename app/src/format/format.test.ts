@@ -42,7 +42,8 @@ describe('units', () => {
     expect(formatLean(null)).toEqual({ value: '—', side: null, deg: null });
     expect(formatLeanMagnitude(0.61)).toBe('35°');
     expect(formatPercent(0.385)).toBe('39 %');
-    expect(formatBytes(30 * 1024 * 1024)).toBe('30.0 MB');
+    expect(formatBytes(30 * 1000 * 1000)).toBe('30.0 MB');
+    expect(formatBytes(2.5e9)).toBe('2.50 GB');
   });
 });
 
@@ -90,5 +91,15 @@ describe('confidence display (plan §3.4 rule 2)', () => {
     expect(atLeast('medium', 'medium')).toBe(true);
     expect(atLeast('low', 'medium')).toBe(false);
     expect(new Set(['high', 'medium', 'low', null].map((c) => confidenceGlyph(c as 'high'))).size).toBe(4);
+  });
+});
+
+describe('unit-switch rounding (audit L1)', () => {
+  it('rounds before choosing the unit and the decimals', () => {
+    expect(formatDistance(994, 'metric')).toEqual({ value: '990', unit: 'm' });
+    expect(formatDistance(997, 'metric')).toEqual({ value: '1.0', unit: 'km' });
+    expect(formatDistance(99_970, 'metric')).toEqual({ value: '100', unit: 'km' });
+    expect(formatDistance(99_940, 'metric')).toEqual({ value: '99.9', unit: 'km' });
+    expect(formatDistance(160.6, 'imperial').unit).toBe('mi');
   });
 });

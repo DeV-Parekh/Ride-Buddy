@@ -13,7 +13,8 @@ export interface ReadinessCheck {
 }
 
 const MIN_FREE_BYTES = 100 * 1024 * 1024;
-const WARN_FREE_BYTES = 300 * 1024 * 1024;
+/** 300 MB in the 1000-based units Android Settings uses (formatBytes matches). */
+export const WARN_FREE_BYTES = 300 * 1000 * 1000;
 
 /**
  * Pre-ride checks (research §7.3, D-E). Blocking: no precise location, location/GPS off, the battery "Restricted"

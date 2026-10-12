@@ -13,8 +13,10 @@ import { palettes, slant, space, THEME_IDS, THEME_INFO, touch } from '@/design/t
 import { atLeast } from '@/format/confidence';
 import type { RidingStyleProfile, Trait } from '@/engine/types';
 
+/** Medium+ scores only; medium carries "≈" like every other medium value (audit L15). */
 function score(t: Trait | undefined): string {
-  return t && t.score != null && atLeast(t.confidence, 'medium') ? String(t.score).padStart(2, '0') : '--';
+  if (!t || t.score == null || !atLeast(t.confidence, 'medium')) return '--';
+  return `${t.confidence === 'medium' ? '≈' : ''}${String(t.score).padStart(2, '0')}`;
 }
 
 /**

@@ -81,7 +81,7 @@ function CornerRow({ corner: c, onPress }: { corner: Corner; onPress: () => void
             {formatLeanMagnitude(c.maxLeanRad.value)}
           </Text>
           <Text variant="caption" tone="text3">
-            {confidenceGlyph(c.confidence)} lean
+            {confidenceGlyph(c.maxLeanRad.confidence)} lean{c.maxLeanRad.confidence === 'low' ? ' · rough' : ''}
           </Text>
         </View>
       </View>

@@ -2,6 +2,8 @@ import { useEffect } from 'react';
 import { View } from 'react-native';
 import Animated, { Easing, useAnimatedStyle, useSharedValue, withDelay, withTiming } from 'react-native-reanimated';
 
+import type { MeasuredDisplay } from '@/format/confidence';
+
 import { useReduceMotion } from '../motion';
 import { useTheme } from '../theme';
 import { fonts, type Palette } from '../tokens';
@@ -69,6 +71,53 @@ export function Odometer({
           </Animated.Text>
         );
       })}
+    </View>
+  );
+}
+
+/**
+ * An Odometer that follows the honest-display rules (CONTRACTS §3, PHASE2_PLAN §3.4): high → plain drums, medium →
+ * a fixed "≈" before the drums, low → muted drums plus "rough estimate", unknown → "—" plus the reason. Screen readers
+ * get the full sentence from `displayMeasured`.
+ */
+export function MeasuredOdometer({
+  display,
+  size = 28,
+  delayMs,
+  showUnit = true,
+  testID,
+}: {
+  display: MeasuredDisplay;
+  size?: number;
+  delayMs?: number;
+  showUnit?: boolean;
+  testID?: string;
+}) {
+  const { colors } = useTheme();
+  const unknown = display.confidence === null;
+  const approx = display.text.startsWith('≈');
+  const digits = approx ? display.text.slice(1) : display.text;
+  const tone = display.muted ? 'text3' : 'text';
+  return (
+    <View accessible accessibilityLabel={display.a11y} testID={testID} style={{ gap: 2 }}>
+      <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: 4 }} importantForAccessibility="no-hide-descendants">
+        {unknown ? (
+          <Animated.Text style={{ fontSize: size, lineHeight: Math.round(size * 1.1), fontFamily: fonts.body, fontWeight: '700', color: colors.text3 }}>—</Animated.Text>
+        ) : (
+          <>
+            {approx ? (
+              <Animated.Text style={{ fontSize: size, lineHeight: Math.round(size * 1.1), fontFamily: fonts.body, fontWeight: '700', color: colors[tone] }}>≈</Animated.Text>
+            ) : null}
+            <Odometer value={digits} size={size} tone={tone} {...(delayMs !== undefined ? { delayMs } : {})} />
+          </>
+        )}
+        {showUnit && !unknown ? (
+          <Animated.Text style={{ fontFamily: fonts.label, fontSize: 11, lineHeight: 18, letterSpacing: 1.4, color: colors.text3, textTransform: 'uppercase' }}>{display.unit}</Animated.Text>
+        ) : null}
+      </View>
+      {display.chip ? (
+        <Animated.Text style={{ fontFamily: fonts.body, fontSize: 12, lineHeight: 16, color: colors.text3 }}>{display.chip}</Animated.Text>
+      ) : null}
     </View>
   );
 }

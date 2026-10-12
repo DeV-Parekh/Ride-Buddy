@@ -32,6 +32,11 @@ export interface RideService {
   reanalyze(rideId: string): Promise<void>;
   deleteRide(rideId: string): Promise<void>;
   recomputeRolling(): Promise<void>;
+  /**
+   * Recomputes the rolling profiles when they were last computed on an earlier local day, so "last 30 days" never
+   * describes rides that have aged out of the window (audit M7). Returns true when it recomputed.
+   */
+  refreshRollingIfStale(): Promise<boolean>;
   onChanged(cb: (rideId: string | null) => void): () => void;
 }
 
@@ -189,6 +194,19 @@ export function createRideService(deps: {
       else await deps.profiles.clearRolling('ROLLING_30D');
       if (allTime) await deps.profiles.saveRolling(allTime);
       else await deps.profiles.clearRolling('ALL_TIME');
+    },
+
+    async refreshRollingIfStale() {
+      const rolling = await deps.profiles.getRolling('ROLLING_30D');
+      if (!rolling) return false;
+      const computed = new Date(rolling.computedAt);
+      const today = new Date(now());
+      const sameDay =
+        computed.getFullYear() === today.getFullYear() && computed.getMonth() === today.getMonth() && computed.getDate() === today.getDate();
+      if (sameDay && !Number.isNaN(computed.getTime())) return false;
+      await service.recomputeRolling();
+      emit(null);
+      return true;
     },
 
     onChanged(cb) {

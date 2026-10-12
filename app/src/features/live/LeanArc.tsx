@@ -15,8 +15,9 @@ const selectLean = (m: { leanRad: { value: number | null } } | null): number => 
   if (v == null) return 0;
   return Math.max(-MAX_DEG, Math.min(MAX_DEG, (v * 180) / Math.PI));
 };
-const selectMaxL = (m: { maxLeanLeftRad: { value: number | null } } | null) => Math.min(MAX_DEG, ((m?.maxLeanLeftRad.value ?? 0) * 180) / Math.PI);
-const selectMaxR = (m: { maxLeanRightRad: { value: number | null } } | null) => Math.min(MAX_DEG, ((m?.maxLeanRightRad.value ?? 0) * 180) / Math.PI);
+// −1 = no max yet: the marker is hidden instead of sitting at 0°, which would read as a measured value (audit L11).
+const selectMaxL = (m: { maxLeanLeftRad: { value: number | null } } | null) => (m?.maxLeanLeftRad.value == null ? -1 : Math.min(MAX_DEG, (m.maxLeanLeftRad.value * 180) / Math.PI));
+const selectMaxR = (m: { maxLeanRightRad: { value: number | null } } | null) => (m?.maxLeanRightRad.value == null ? -1 : Math.min(MAX_DEG, (m.maxLeanRightRad.value * 180) / Math.PI));
 
 /**
  * TFT-style lean dial (design round 5): ticks every 5° with 15/30/45 marked, an accent wedge from upright to the
@@ -78,8 +79,8 @@ export function LeanArc({ width, height }: { width: number; height: number }) {
     const c = toXY(deg + 3, r + 17);
     return Skia.PathBuilder.Make().moveTo(a.x, a.y).lineTo(b.x, b.y).lineTo(c.x, c.y).close().build();
   };
-  const markL = useDerivedValue(() => tri(-maxL.get()));
-  const markR = useDerivedValue(() => tri(maxR.get()));
+  const markL = useDerivedValue(() => (maxL.get() < 0 ? Skia.PathBuilder.Make().build() : tri(-maxL.get())));
+  const markR = useDerivedValue(() => (maxR.get() < 0 ? Skia.PathBuilder.Make().build() : tri(maxR.get())));
 
   return (
     <View style={{ width, height }} importantForAccessibility="no-hide-descendants" accessibilityElementsHidden>

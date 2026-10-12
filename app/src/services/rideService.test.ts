@@ -87,6 +87,21 @@ describe('RideService', () => {
     db.close();
   });
 
+  it('recomputes a rolling profile computed on an earlier day, and leaves a fresh one alone (audit M7)', async () => {
+    const { db, engine, services } = await setup();
+    const stale = { ...fixtureRolling('ROLLING_30D'), computedAt: '2020-01-01T00:00:00.000Z' };
+    engine.rolling = { rolling30d: stale, allTime: null };
+    await services.rideService.persistResult(fixtureRideResult('pocket-twisty'));
+    const fresh = { ...fixtureRolling('ROLLING_30D'), computedAt: new Date().toISOString() };
+    engine.rolling = { rolling30d: fresh, allTime: null };
+    const before = engine.calls.filter((c) => c.name === 'aggregateStyleProfiles').length;
+    expect(await services.rideService.refreshRollingIfStale()).toBe(true);
+    expect(engine.calls.filter((c) => c.name === 'aggregateStyleProfiles').length).toBe(before + 1);
+    expect((await services.profiles.getRolling('ROLLING_30D'))?.computedAt).toBe(fresh.computedAt);
+    expect(await services.rideService.refreshRollingIfStale()).toBe(false);
+    db.close();
+  });
+
   it('deletes a ride with its raw files and clears rolling profiles when no rides remain', async () => {
     const { db, engine, services } = await setup();
     const r = fixtureRideResult('pocket-twisty');

@@ -42,7 +42,7 @@ export default function AnalysisScreen() {
   const extras = ride.data.extras;
   return (
     <Screen header testID="analysis">
-      <StyleCard profile={p} />
+      <StyleCard profile={p} lean={ride.data.summary.lean} />
       <Card title="Corners" testID="analysis-corners">
         <CornerChart corners={corners} height={200} />
         {corners.length > 0 ? (

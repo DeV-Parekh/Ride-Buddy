@@ -12,11 +12,10 @@ import { space } from '@/design/tokens';
 import type { CornerPoint, LatLon } from '@/engine/types';
 import { displayMeasured } from '@/format/confidence';
 import { formatClock } from '@/format/time';
-import { formatDistance, formatG, formatLean, formatRadius, formatSpeed, toDeg, type Units } from '@/format/units';
+import { formatG, formatLean, formatLeanMagnitude, formatRadius, formatSpeed, toDeg, type Units } from '@/format/units';
 import { RouteSketch } from '@/features/route/RouteSketch';
 
 function PhaseColumn({ name, p, units }: { name: string; p: CornerPoint; units: Units }) {
-  const lean = formatLean(p.leanRad.value);
   return (
     <View style={{ flex: 1, gap: space.xs }}>
       <Text variant="label" tone="text2" weight="700">
@@ -26,7 +25,15 @@ function PhaseColumn({ name, p, units }: { name: string; p: CornerPoint; units: 
       <ConfidenceValue
         label="Lean"
         variant="headline"
-        display={displayMeasured(`${name} lean`, p.leanRad, () => ({ value: `${lean.side ?? ''}${lean.value}`, unit: '' }), { nullReason: 'too slow to measure' })}
+        display={displayMeasured(
+          `${name} lean`,
+          p.leanRad,
+          (v) => {
+            const l = formatLean(v);
+            return { value: `${l.side ?? ''}${l.value}`, unit: '' };
+          },
+          { nullReason: 'too slow to measure', formatSd: (sd) => ({ value: formatLeanMagnitude(sd), unit: '' }) },
+        )}
       />
       <Text variant="caption" tone="text3" numeric>
         at {formatClock(p.offsetS)}
@@ -59,7 +66,7 @@ export default function CornerDetailScreen() {
         {c.direction === 'LEFT' ? 'Left' : 'Right'} · {Math.round(Math.abs(toDeg(c.headingChangeRad)))}°
       </Text>
       <Text tone="text2">
-        {formatDistance(c.lengthM, units).value} {formatDistance(c.lengthM, units).unit} long · {c.durationS.toFixed(1)} s · <ConfidenceBadge confidence={c.confidence} />
+        {formatRadius(c.lengthM, units).value} {formatRadius(c.lengthM, units).unit} long · {c.durationS.toFixed(1)} s · <ConfidenceBadge confidence={c.confidence} />
       </Text>
       {local.length >= 2 ? (
         <Card>

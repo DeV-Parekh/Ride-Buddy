@@ -1,14 +1,18 @@
 import { View } from 'react-native';
 
+import { leanMethodLabel } from '@/analysis/dataQuality';
+
 import { BAND_LABELS, brakingTimingSegments, deltaText, isEarlyEstimate, leanBalanceText, styleTitle, TRAIT_LABELS } from '@/analysis/style';
 import { Card } from '@/design/components/Card';
-import { ConfidenceBadge } from '@/design/components/ConfidenceValue';
+import { ConfidenceBadge, ConfidenceValue } from '@/design/components/ConfidenceValue';
 import { Bar, Divider } from '@/design/components/Layout';
 import { Text } from '@/design/components/Text';
 import { useTheme } from '@/design/theme';
 import { radius, space } from '@/design/tokens';
-import { TRAIT_KEYS, type RidingStyleProfile, type Trait, type TraitBand, type TraitKey } from '@/engine/types';
-import { formatLeanMagnitude } from '@/format/units';
+import { TRAIT_KEYS, type RideSummary, type RidingStyleProfile, type Trait, type TraitBand, type TraitKey } from '@/engine/types';
+import { displayMeasured } from '@/format/confidence';
+import { formatDurationWords } from '@/format/time';
+import { formatLeanMagnitude, formatNumber } from '@/format/units';
 
 const BAND_TONE: Record<TraitBand, 'ok' | 'accent' | 'warn' | 'text2'> = { EXCELLENT: 'ok', GOOD: 'accent', FAIR: 'warn', DEVELOPING: 'text2' };
 
@@ -90,9 +94,13 @@ export function BrakingTimingBar({ profile }: { profile: RidingStyleProfile }) {
 }
 
 /** The style card at the top of the analysis (plan §3.4 rule 3). Titles come from bands and braking shares only. */
-export function StyleCard({ profile }: { profile: RidingStyleProfile }) {
+export function StyleCard({ profile, lean }: { profile: RidingStyleProfile; lean?: RideSummary['lean'] | undefined }) {
   const t = styleTitle(profile);
   const lu = profile.leanUsage;
+  const leanFmt = (v: number) => ({ value: formatLeanMagnitude(v), unit: '' });
+  // Max lean comes from the ride summary with its confidence, so it matches the summary screen (audit M12).
+  const maxL = displayMeasured('Max left', lean ? lean.maxLeftRad : { value: lu.maxLeftRad, confidence: null, sd: null }, leanFmt, { nullReason: 'not enough data' });
+  const maxR = displayMeasured('Max right', lean ? lean.maxRightRad : { value: lu.maxRightRad, confidence: null, sd: null }, leanFmt, { nullReason: 'not enough data' });
   const balance = leanBalanceText(lu.leftRightBalance);
   return (
     <Card testID="style-card">
@@ -112,10 +120,13 @@ export function StyleCard({ profile }: { profile: RidingStyleProfile }) {
       <BrakingTimingBar profile={profile} />
       <Divider />
       <Text variant="headline">Lean usage</Text>
+      <Text variant="caption" tone="text3">
+        {lean ? leanMethodLabel(lean.method) : 'effective lean (bike + rider)'} · while moving, straights included
+      </Text>
       <View style={{ flexDirection: 'row', gap: space.lg, flexWrap: 'wrap' }}>
         <View>
           <Text variant="label" tone="text2">
-            Typical (median)
+            Median
           </Text>
           <Text variant="title" numeric>
             {formatLeanMagnitude(lu.p50Rad)}
@@ -123,28 +134,14 @@ export function StyleCard({ profile }: { profile: RidingStyleProfile }) {
         </View>
         <View>
           <Text variant="label" tone="text2">
-            Most corners (95 %)
+            95 % of the time below
           </Text>
           <Text variant="title" numeric>
             {formatLeanMagnitude(lu.p95Rad)}
           </Text>
         </View>
-        <View>
-          <Text variant="label" tone="leanLeft">
-            Max left
-          </Text>
-          <Text variant="title" numeric tone="leanLeft">
-            {formatLeanMagnitude(lu.maxLeftRad)}
-          </Text>
-        </View>
-        <View>
-          <Text variant="label" tone="leanRight">
-            Max right
-          </Text>
-          <Text variant="title" numeric tone="leanRight">
-            {formatLeanMagnitude(lu.maxRightRad)}
-          </Text>
-        </View>
+        <ConfidenceValue label="Max left" display={maxL} />
+        <ConfidenceValue label="Max right" display={maxR} />
       </View>
       {balance ? <Text tone="text2">{balance}</Text> : null}
       {profile.vsBaseline ? (
@@ -159,7 +156,11 @@ export function StyleCard({ profile }: { profile: RidingStyleProfile }) {
 export function FatigueCard({ profile }: { profile: RidingStyleProfile }) {
   const f = profile.fatigue;
   if (!f.evaluated) return null;
-  const pct = (v: number | null) => (v == null ? '—' : `${v > 0 ? '+' : ''}${v.toFixed(0)} %`);
+  const pct = (v: number | null) => {
+    if (v == null) return '—';
+    const r = Math.round(v);
+    return `${r > 0 ? '+' : ''}${formatNumber(r, 0)} %`;
+  };
   return (
     <Card title={f.detected ? 'Late-ride fatigue' : 'Steady to the end'} right={<ConfidenceBadge confidence={f.confidence} />} testID="fatigue-card">
       <Text tone="text2">
@@ -190,7 +191,7 @@ export function FatigueCard({ profile }: { profile: RidingStyleProfile }) {
               From about
             </Text>
             <Text variant="title" numeric>
-              {Math.round(f.onsetOffsetS / 60)} min
+              {formatDurationWords(f.onsetOffsetS)}
             </Text>
           </View>
         ) : null}

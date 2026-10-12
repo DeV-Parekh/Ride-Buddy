@@ -46,15 +46,18 @@ export function projectRoute(points: readonly LatLon[], width: number, height: n
   return f ? points.map(f) : [];
 }
 
-export type LeanBand = 'gentle' | 'moderate' | 'strong';
+export type LeanBand = 'gentle' | 'moderate' | 'strong' | 'unknown';
 
 /** Corner apex markers coloured by lean band (research §4 interim until per-point lean exists, D-A). */
-export function cornerMarkers(corners: readonly Corner[]): { index: number; lat: number; lon: number; direction: Corner['direction']; band: LeanBand; leanDeg: number | null }[] {
+export function cornerMarkers(
+  corners: readonly Corner[],
+): { index: number; lat: number; lon: number; direction: Corner['direction']; band: LeanBand; leanDeg: number | null; leanConfidence: Corner['maxLeanRad']['confidence'] }[] {
   return corners
     .filter((c): c is Corner & { apex: { lat: number; lon: number } } => c.apex.lat != null && c.apex.lon != null)
     .map((c) => {
       const deg = c.maxLeanRad.value == null ? null : (c.maxLeanRad.value * 180) / Math.PI;
-      const band: LeanBand = deg == null || deg < 15 ? 'gentle' : deg < 30 ? 'moderate' : 'strong';
-      return { index: c.index, lat: c.apex.lat, lon: c.apex.lon, direction: c.direction, band, leanDeg: deg };
+      // Unknown lean gets its own neutral band, never 'gentle', which would read as a measured low lean (audit L12).
+      const band: LeanBand = deg == null ? 'unknown' : deg < 15 ? 'gentle' : deg < 30 ? 'moderate' : 'strong';
+      return { index: c.index, lat: c.apex.lat, lon: c.apex.lon, direction: c.direction, band, leanDeg: deg, leanConfidence: c.maxLeanRad.confidence };
     });
 }

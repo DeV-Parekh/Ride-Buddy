@@ -1,8 +1,8 @@
 import { useRouter } from 'expo-router';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Pressable, View } from 'react-native';
 
-import { BAND_LABELS, TRAIT_LABELS, styleTitle } from '@/analysis/style';
+import { BAND_LABELS, isEarlyEstimate, TRAIT_LABELS, styleTitle } from '@/analysis/style';
 import { useRolling, useSettings, useStats, useTraitHistory, useTrends } from '@/data/hooks';
 import type { RideProfileEntry } from '@/data/repositories/styleProfileRepository';
 import { Card } from '@/design/components/Card';
@@ -13,23 +13,21 @@ import { Screen } from '@/design/components/Screen';
 import { Text } from '@/design/components/Text';
 import { space, touch } from '@/design/tokens';
 import { TRAIT_KEYS, type RidingStyleProfile, type TraitKey } from '@/engine/types';
-import { atLeast, displayMeasured } from '@/format/confidence';
+import { atLeast, confidenceGlyph, displayMeasured } from '@/format/confidence';
 import { formatDurationWords, formatShortDate } from '@/format/time';
 import { formatDistance, formatLeanMagnitude, formatNumber } from '@/format/units';
 import { TraitTrend, type TrendPoint } from '@/features/charts/TraitTrend';
 import { WeeklyBars } from '@/features/charts/WeeklyBars';
+import { rangeBounds, type Range } from '@/analysis/periods';
 
 import { RiderLicence, ThemeSwatches } from './RiderLicence';
 
-type Range = '4w' | '3m' | 'all';
 type Metric = 'distance' | 'time' | 'corners';
 
-/** Range bounds; `all` starts at the earliest plausible ride date. Exported for tests. */
-export function rangeBounds(range: Range, now: Date): { from: string; to: string; bucket: 'week' | 'month' } {
-  const to = new Date(now.getTime() + 24 * 3600 * 1000).toISOString();
-  if (range === '4w') return { from: new Date(now.getTime() - 27 * 24 * 3600 * 1000).toISOString(), to, bucket: 'week' };
-  if (range === '3m') return { from: new Date(now.getTime() - 90 * 24 * 3600 * 1000).toISOString(), to, bucket: 'week' };
-  return { from: new Date(now.getTime() - 365 * 24 * 3600 * 1000).toISOString(), to, bucket: 'month' };
+/** Local midnight of today as a number: changes once a day, so query keys built from it stay stable (audit H1). */
+function todayKey(): number {
+  const n = new Date();
+  return new Date(n.getFullYear(), n.getMonth(), n.getDate()).getTime();
 }
 
 /** Trait points per ride, oldest first: filled when the trait is at least medium confidence (plan §3.4 rule 9). */
@@ -51,12 +49,18 @@ function ProgressDeltas({ rolling }: { rolling: RidingStyleProfile }) {
         const d = deltas[k];
         if (d === undefined) return null;
         const r = Math.round(d);
+        // A change is only shown as progress when the current score itself is reliable (audit M8).
+        const solid = atLeast(rolling.traits[k].confidence, 'medium') && !isEarlyEstimate(rolling.traits[k]);
         return (
           <View key={k} style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
             <Text tone="text2">{TRAIT_LABELS[k]}</Text>
-            <Text weight="700" tone={r >= 3 ? 'ok' : r <= -3 ? 'warn' : 'text'} numeric>
-              {r > 0 ? `+${r}` : r} pts
-            </Text>
+            {solid ? (
+              <Text weight="700" tone={r >= 3 ? 'ok' : r <= -3 ? 'warn' : 'text'} numeric>
+                {r > 0 ? `+${formatNumber(r)}` : formatNumber(r)} pts
+              </Text>
+            ) : (
+              <Text tone="text3">too early to compare</Text>
+            )}
           </View>
         );
       })}
@@ -77,7 +81,8 @@ export default function ProgressScreen() {
   const [range, setRange] = useState<Range>('4w');
   const [metric, setMetric] = useState<Metric>('distance');
   const [trait, setTrait] = useState<TraitKey>('overallSmoothness');
-  const b = rangeBounds(range, new Date());
+  const today = todayKey();
+  const b = useMemo(() => rangeBounds(range, new Date(today)), [range, today]);
   const stats = useStats({ from: b.from, to: b.to }).data;
   const allTime = useStats({}).data;
   const trends = useTrends({ from: b.from, to: b.to }, b.bucket).data ?? [];
@@ -85,8 +90,19 @@ export default function ProgressScreen() {
   const rolling = useRolling('ROLLING_30D').data;
 
   const values = trends.map((t) => (metric === 'distance' ? (t.distanceM.value ?? 0) / 1000 : metric === 'time' ? t.movingTimeS / 3600 : t.cornerCount));
+  const rideCounts = trends.map((t) => t.rideCount);
   const labels = trends.map((t) => formatShortDate(`${t.start}T12:00:00.000Z`, 'UTC'));
-  const fmt = (v: number) => (metric === 'distance' ? formatNumber(units === 'metric' ? v : v / 1.609344, 0) : metric === 'time' ? `${v.toFixed(1)} h` : formatNumber(v, 0));
+  const maxV = Math.max(0, ...values);
+  const fmt = (v: number) =>
+    metric === 'distance' ? formatNumber(units === 'metric' ? v : v / 1.609344, maxV < 10 ? 1 : 0) : metric === 'time' ? `${v.toFixed(1)} h` : formatNumber(Math.round(v), 0);
+  const unknownDistRides = trends.reduce((a, t) => a + t.ridesWithUnknownDistance, 0);
+  const roughDist = trends.some((t) => t.distanceM.confidence === 'low');
+  const allDist = allTime ? displayMeasured('All-time distance', allTime.distanceM, (v) => formatDistance(v, units), { nullReason: 'no GPS distance yet' }) : null;
+  const farthest = allTime?.longestByDistance ? displayMeasured('Longest ride', allTime.longestByDistance.distanceM, (v) => formatDistance(v, units)) : null;
+  const leanFmt = (v: number) => ({ value: formatLeanMagnitude(v), unit: '' });
+  const leanL = allTime ? displayMeasured('Most lean, left', allTime.maxLeanLeftRad, leanFmt, { nullReason: 'no reliable corners yet' }) : null;
+  const leanR = allTime ? displayMeasured('Most lean, right', allTime.maxLeanRightRad, leanFmt, { nullReason: 'no reliable corners yet' }) : null;
+  const openRide = (id: string | null | undefined) => (id ? { onPress: () => router.push({ pathname: '/ride/[rideId]', params: { rideId: id } }) } : {});
   const rt = styleTitle(rolling);
 
   return (
@@ -174,7 +190,17 @@ export default function ProgressScreen() {
           value={metric}
           onChange={setMetric}
         />
-        <WeeklyBars values={values} labels={labels} format={fmt} testID="progress-bars" />
+        <WeeklyBars values={values} labels={labels} format={fmt} rideCounts={rideCounts} testID="progress-bars" />
+        {metric === 'distance' && unknownDistRides > 0 ? (
+          <Text variant="caption" tone="text3">
+            {unknownDistRides} ride{unknownDistRides === 1 ? '' : 's'} without GPS distance not included.
+          </Text>
+        ) : null}
+        {metric === 'distance' && roughDist ? (
+          <Text variant="caption" tone="text3">
+            Some bars include rough GPS distances.
+          </Text>
+        ) : null}
       </Card>
 
       <Card title="Style trend">
@@ -202,11 +228,15 @@ export default function ProgressScreen() {
             </Text>
             {TRAIT_KEYS.map((k) => {
               const t = rolling.traits[k];
+              const solid = atLeast(t.confidence, 'medium') && !isEarlyEstimate(t);
               return (
-                <View key={k} style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+                <View key={k} style={{ flexDirection: 'row', justifyContent: 'space-between', gap: space.sm }}>
                   <Text tone="text2">{TRAIT_LABELS[k]}</Text>
-                  <Text weight="600" tone={atLeast(t.confidence, 'medium') ? 'text' : 'text3'}>
-                    {t.band ? BAND_LABELS[t.band] : '—'} {t.score != null ? `· ${t.score}` : ''}
+                  {/* Never colour alone: a glyph and words mark anything below medium confidence (audit M9). */}
+                  <Text weight="600" tone={solid ? 'text' : 'text3'}>
+                    {t.band ? BAND_LABELS[t.band] : '—'}
+                    {t.score != null ? ` · ${t.confidence === 'medium' ? '≈' : ''}${t.score}` : ''}
+                    {t.score != null && !solid ? ` ${confidenceGlyph(t.confidence)} early estimate` : ''}
                   </Text>
                 </View>
               );
@@ -227,9 +257,37 @@ export default function ProgressScreen() {
               icon="timer-outline"
               {...(allTime.longestRide ? { onPress: () => router.push({ pathname: '/ride/[rideId]', params: { rideId: allTime.longestRide?.rideId ?? '' } }) } : {})}
             />
-            <ListRow title="Most lean, left" subtitle="Effective lean, reliable rides only" value={formatLeanMagnitude(allTime.maxLeanLeftRad.value)} icon="arrow-left-bold" />
-            <ListRow title="Most lean, right" subtitle="Effective lean, reliable rides only" value={formatLeanMagnitude(allTime.maxLeanRightRad.value)} icon="arrow-right-bold" />
-            <ListRow title="All-time distance" value={`${formatDistance(allTime.distanceM.value, units).value} ${formatDistance(allTime.distanceM.value, units).unit}`} icon="map-marker-distance" />
+            <ListRow
+              title="Farthest ride"
+              subtitle={farthest ? (farthest.chip ?? undefined) : 'No ride with a reliable GPS distance yet'}
+              value={farthest ? `${farthest.text} ${farthest.unit}` : '—'}
+              icon="map-marker-distance"
+              {...openRide(allTime.longestByDistance?.rideId)}
+            />
+            <ListRow
+              title="Most lean, left"
+              subtitle={leanL?.confidence ? `Effective lean · from ${allTime.leanRecordBasisRideCount} reliable ride${allTime.leanRecordBasisRideCount === 1 ? '' : 's'}` : (leanL?.chip ?? undefined)}
+              value={leanL?.text ?? '—'}
+              icon="arrow-left-bold"
+              {...openRide(allTime.leanRecordRideIds.left)}
+            />
+            <ListRow
+              title="Most lean, right"
+              subtitle={leanR?.confidence ? `Effective lean · from ${allTime.leanRecordBasisRideCount} reliable ride${allTime.leanRecordBasisRideCount === 1 ? '' : 's'}` : (leanR?.chip ?? undefined)}
+              value={leanR?.text ?? '—'}
+              icon="arrow-right-bold"
+              {...openRide(allTime.leanRecordRideIds.right)}
+            />
+            <ListRow
+              title="All-time distance"
+              subtitle={
+                [allDist?.chip, allTime.ridesWithUnknownDistance > 0 ? `${allTime.ridesWithUnknownDistance} ride${allTime.ridesWithUnknownDistance === 1 ? '' : 's'} without GPS not included` : null]
+                  .filter(Boolean)
+                  .join(' · ') || undefined
+              }
+              value={allDist ? (allDist.confidence ? `${allDist.text} ${allDist.unit}` : '—') : '—'}
+              icon="map-marker-path"
+            />
           </>
         ) : (
           <Text tone="text2">Records appear after your first ride.</Text>

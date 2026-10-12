@@ -9,14 +9,15 @@ import { makeProjector } from '@/analysis/route';
 import { useAtlasRoutes, useSettings, useStats } from '@/data/hooks';
 import { Card } from '@/design/components/Card';
 import { EmptyState } from '@/design/components/Layout';
-import { Odometer } from '@/design/components/Odometer';
+import { MeasuredOdometer, Odometer } from '@/design/components/Odometer';
 import { Screen } from '@/design/components/Screen';
 import { Text } from '@/design/components/Text';
 import { useReduceMotion } from '@/design/motion';
 import { useTheme } from '@/design/theme';
 import { space } from '@/design/tokens';
 import type { LatLon } from '@/engine/types';
-import { formatDistance } from '@/format/units';
+import { displayMeasured } from '@/format/confidence';
+import { formatDistance, formatNumber } from '@/format/units';
 
 const MAP_H = 380;
 const HEX_R = 15;
@@ -84,8 +85,10 @@ export default function AtlasScreen() {
   const routes = useAtlasRoutes().data;
   const stats = useStats({}).data;
   const decoded = useMemo(() => (routes ?? []).map((r) => decodePolyline(r.polyline)).filter((r) => r.length >= 2), [routes]);
-  const dist = formatDistance(stats?.distanceM.value ?? 0, units);
-  const longest = formatDistance(stats?.longestRide?.distanceM.value ?? 0, units);
+  const fmtD = (v: number) => formatDistance(v, units);
+  const dist = stats ? displayMeasured('Ridden', stats.distanceM, fmtD, { nullReason: 'no GPS distance yet' }) : null;
+  // "Farthest" is the longest by distance among reliable rides, not the longest by time (audit H2).
+  const farthest = stats ? displayMeasured('Farthest ride', stats.longestByDistance?.distanceM, fmtD, { nullReason: 'no reliable GPS ride yet' }) : null;
   return (
     <Screen testID="atlas">
       <View style={{ gap: 2 }}>
@@ -104,31 +107,40 @@ export default function AtlasScreen() {
         </View>
       )}
       <Card>
-        <View style={{ flexDirection: 'row', flexWrap: 'wrap', rowGap: space.md }}>
-          {[
-            { k: 'Ridden', v: dist.value, u: dist.unit },
-            { k: 'Rides', v: String(stats?.rideCount ?? 0), u: '' },
-            { k: 'Corners', v: String(stats?.cornerCount ?? 0), u: '' },
-            { k: 'Longest ride', v: longest.value, u: longest.unit },
-          ].map((c) => (
-            <View key={c.k} style={{ width: '50%', gap: 2 }} testID={`atlas-${c.k.toLowerCase().replace(' ', '-')}`}>
+        {stats ? (
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', rowGap: space.md }}>
+            <View style={{ width: '50%', gap: 2 }} testID="atlas-ridden">
               <Text variant="tag" tone="text3">
-                {c.k}
+                Ridden
               </Text>
-              <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: space.xxs }}>
-                <Odometer value={c.v} size={26} delayMs={500} />
-                {c.u ? (
-                  <Text variant="tag" tone="text3">
-                    {c.u}
-                  </Text>
-                ) : null}
-              </View>
+              {dist ? <MeasuredOdometer display={dist} size={26} delayMs={500} /> : null}
             </View>
-          ))}
-        </View>
+            <View style={{ width: '50%', gap: 2 }} testID="atlas-rides">
+              <Text variant="tag" tone="text3">
+                Rides
+              </Text>
+              <Odometer value={formatNumber(stats.rideCount)} size={26} delayMs={500} />
+            </View>
+            <View style={{ width: '50%', gap: 2 }} testID="atlas-corners">
+              <Text variant="tag" tone="text3">
+                Corners
+              </Text>
+              <Odometer value={formatNumber(stats.cornerCount)} size={26} delayMs={500} />
+            </View>
+            <View style={{ width: '50%', gap: 2 }} testID="atlas-farthest">
+              <Text variant="tag" tone="text3">
+                Farthest ride
+              </Text>
+              {farthest ? <MeasuredOdometer display={farthest} size={26} delayMs={500} /> : null}
+            </View>
+          </View>
+        ) : null}
       </Card>
       <Text variant="caption" tone="text3">
-        Only your own rides, kept on this phone. Lines come from each ride’s GPS; rides without GPS add to the totals but not the map.
+        Only your own rides, kept on this phone. Lines come from each ride’s GPS.
+        {stats && stats.ridesWithUnknownDistance > 0
+          ? ` ${stats.ridesWithUnknownDistance} ride${stats.ridesWithUnknownDistance === 1 ? '' : 's'} without GPS count in Rides and Corners but not in Ridden or on the map.`
+          : ''}
       </Text>
     </Screen>
   );

@@ -251,6 +251,8 @@ describe('ride title', () => {
     expect(rideTitle({ title: null, startedAt: '2026-10-05T01:00:00.000Z', timezone: 'Asia/Kolkata', distanceM: { value: 64234, confidence: 'high', sd: 1 } }, 'metric')).toBe('Early morning ride · 64.2 km');
     expect(rideTitle({ title: null, startedAt: '2026-10-05T06:00:00.000Z', timezone: 'Asia/Kolkata', distanceM: { value: null, confidence: null, sd: null } }, 'metric')).toBe('Morning ride');
     expect(rideTitle({ title: 'Nandi', startedAt: 'x', timezone: null, distanceM: { value: 1, confidence: 'high', sd: 0 } }, 'metric')).toBe('Nandi');
+    expect(rideTitle({ title: null, startedAt: '2026-10-05T01:00:00.000Z', timezone: 'Asia/Kolkata', distanceM: { value: 64234, confidence: 'medium', sd: 900 } }, 'metric')).toBe('Early morning ride · ≈64.2 km');
+    expect(rideTitle({ title: null, startedAt: '2026-10-05T01:00:00.000Z', timezone: 'Asia/Kolkata', distanceM: { value: 64234, confidence: 'low', sd: 9000 } }, 'metric')).toBe('Early morning ride');
   });
 });
 

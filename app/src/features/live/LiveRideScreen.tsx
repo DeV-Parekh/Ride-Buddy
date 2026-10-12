@@ -19,7 +19,7 @@ import { holdMs, radius, space, touch } from '@/design/tokens';
 import { haptic } from '@/design/haptics';
 import { useLiveStore } from '@/engine/liveStore';
 import { engineErrorCode, type LiveMetrics } from '@/engine/types';
-import { confidenceGlyph, confidenceShort } from '@/format/confidence';
+import { confidenceGlyph, confidenceShort, minConfidence } from '@/format/confidence';
 import { formatClock } from '@/format/time';
 import { formatDistance, formatG, formatLean, formatLeanMagnitude, formatSpeed, G0, type Units } from '@/format/units';
 import { useServices } from '@/services/ServicesProvider';
@@ -364,8 +364,8 @@ function LeanBlock({ width, arcHeight, units }: { width: number; arcHeight: numb
           <Text variant="tag" tone="text2">
             Max L
           </Text>
-          <Text variant="liveMedium" numeric>
-            {formatLeanMagnitude(maxL)}
+          <Text variant="liveMedium" numeric tone={maxLConf === 'low' || maxLConf === null ? 'text3' : 'text'}>
+            {maxL === null ? '—' : `${maxLConf === 'medium' ? '≈' : ''}${formatLeanMagnitude(maxL)}`}
           </Text>
           <Text variant="label" tone="text2">
             {confidenceGlyph(maxLConf)} {confidenceShort(maxLConf)}
@@ -380,8 +380,8 @@ function LeanBlock({ width, arcHeight, units }: { width: number; arcHeight: numb
           <Text variant="tag" tone="text2">
             Max R
           </Text>
-          <Text variant="liveMedium" numeric>
-            {formatLeanMagnitude(maxR)}
+          <Text variant="liveMedium" numeric tone={maxRConf === 'low' || maxRConf === null ? 'text3' : 'text'}>
+            {maxR === null ? '—' : `${maxRConf === 'medium' ? '≈' : ''}${formatLeanMagnitude(maxR)}`}
           </Text>
           <Text variant="label" tone="text2">
             {confidenceGlyph(maxRConf)} {confidenceShort(maxRConf)}
@@ -438,17 +438,18 @@ const combinedG = (m: LiveMetrics | null): number | null => {
 };
 
 function GBlock({ size }: { size: number }) {
-  const [g, braking] = useLive((m) => [combinedG(m), m?.braking.active ?? false] as const);
+  const [g, braking, gConf] = useLive((m) => [combinedG(m), m?.braking.active ?? false, minConfidence([m?.longAccelMps2.confidence, m?.latAccelMps2.confidence])] as const);
   const f = formatG(g);
+  const gText = g === null || gConf === null ? '—' : `${gConf === 'medium' ? '≈' : ''}${f.value} g`;
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: space.md }}>
       <GBall size={size} braking={braking} />
-      <View accessible accessibilityLabel={`Combined g force ${f.value}${braking ? ', braking' : ''}`}>
-        <Text variant="liveMedium" numeric tone={braking ? 'danger' : 'text'}>
-          {f.value} g
+      <View accessible accessibilityLabel={`Combined g force ${g === null ? 'not available' : f.value}${braking ? ', braking' : ''}, ${confidenceShort(gConf)}`}>
+        <Text variant="liveMedium" numeric tone={gConf === 'low' || gConf === null ? 'text3' : braking ? 'danger' : 'text'}>
+          {gText}
         </Text>
         <Text variant="label" tone="text2">
-          {braking ? 'braking' : `1 g = ${G0.toFixed(1)} m/s²`}
+          {braking ? 'braking' : gConf === 'low' ? 'rough estimate' : `1 g = ${G0.toFixed(1)} m/s²`}
         </Text>
       </View>
     </View>
@@ -460,18 +461,24 @@ function HealthBlock({ units, large, stacked }: { units: Units; large: boolean; 
   const d = formatDistance(dist, units);
   return (
     <View style={{ flexDirection: stacked ? 'column' : 'row', gap: stacked ? space.xs : space.xl, justifyContent: 'center' }}>
-      <View accessible accessibilityLabel={`Distance ${d.value} ${d.unit}`}>
+      <View accessible accessibilityLabel={dist === null ? 'Distance not available' : `Distance ${d.value} ${d.unit}, ${confidenceShort(distConf)}`}>
         <Text variant="tag" tone="text2">
           Distance
         </Text>
         <Text variant={large ? 'liveLarge' : 'liveMedium'} numeric tone={distConf === 'low' ? 'text3' : 'text'} testID="live-distance" numberOfLines={1} adjustsFontSizeToFit>
-          {distConf === 'medium' ? '≈' : ''}
-          {d.value}
-          <Text variant="headline" tone="text2">
-            {' '}
-            {d.unit}
-          </Text>
+          {dist === null ? '—' : `${distConf === 'medium' ? '≈' : ''}${d.value}`}
+          {dist === null ? null : (
+            <Text variant="headline" tone="text2">
+              {' '}
+              {d.unit}
+            </Text>
+          )}
         </Text>
+        {distConf === 'low' ? (
+          <Text variant="label" tone="text3">
+            rough estimate
+          </Text>
+        ) : null}
       </View>
       <View accessible accessibilityLabel={`Moving time ${formatClock(moving)}`}>
         <Text variant="tag" tone="text2">
