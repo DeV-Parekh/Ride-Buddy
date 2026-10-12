@@ -81,6 +81,7 @@ export default function HomeScreen() {
         {/* Huge faded distance behind the bike: texture, not information (the real value is below). */}
         <Text
           numberOfLines={1}
+          ellipsizeMode="clip"
           accessibilityElementsHidden
           importantForAccessibility="no"
           style={{ position: 'absolute', top: 64, left: 0, right: 0, textAlign: 'center', fontFamily: fonts.body, fontWeight: '700', fontSize: 120, lineHeight: 124, color: colors.text, opacity: 0.05 }}
