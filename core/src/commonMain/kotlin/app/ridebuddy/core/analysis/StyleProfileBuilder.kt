@@ -47,6 +47,8 @@ object StyleProfileBuilder {
         val mockLocation: Boolean = false,
         /** Dominant placement of the ride; null when not known (no placement cap). */
         val dominantPlacement: Placement? = null,
+        /** Both ride lean maxima are at least MEDIUM; lean-balance insights need it (audit H6). */
+        val leanMaximaReliable: Boolean = true,
     )
 
     fun build(input: Input): RidingStyleProfile {
@@ -84,7 +86,13 @@ object StyleProfileBuilder {
             vsBaseline = vsBaseline,
             insights = emptyList(),
         )
-        return profile.copy(insights = InsightGenerator.forRide(profile, input.hardBrakingCount))
+        return profile.copy(
+            insights = InsightGenerator.forRide(
+                profile, input.hardBrakingCount,
+                cornerInsightsAllowed = input.dominantPlacement != Placement.BAG,
+                leanBalanceAllowed = input.dominantPlacement != Placement.BAG && input.leanMaximaReliable,
+            ),
+        )
     }
 
     fun traits(input: Input): StyleTraits {

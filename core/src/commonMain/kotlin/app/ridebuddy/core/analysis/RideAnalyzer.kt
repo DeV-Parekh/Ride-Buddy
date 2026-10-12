@@ -178,6 +178,7 @@ internal class RideAnalyzer(
                 baseline = config.baseline,
                 mockLocation = p.mockSeen,
                 dominantPlacement = dominantPlacement(),
+                leanMaximaReliable = leanSummary.maxLeftRad.confidence.atLeastMedium() && leanSummary.maxRightRad.confidence.atLeastMedium(),
             ),
         )
 
@@ -402,6 +403,8 @@ internal class RideAnalyzer(
         if (v[i] < LeanModel.LOW_CONFIDENCE_SPEED_MPS) c = c.cap(Confidence.LOW)
         if (bodyYawSpan[i] && leanMethod == LeanMethod.KINEMATIC) c = c.cap(Confidence.LOW)
         if (leanMethod == LeanMethod.ATTITUDE && config.mountIsHandlebar && v[i] < 8.0) c = c.cap(Confidence.MEDIUM)
+        // A bag swings and twists on the rider's back: its yaw is not the bike's (audit H6, CONTRACTS §3.4).
+        if (placementPost(i) == Placement.BAG || dominantIsBag) c = c.cap(Confidence.LOW)
         return MeasuredValue.of(round4(lean[i]), c, round4(leanSd[i]))
     }
 
@@ -436,6 +439,25 @@ internal class RideAnalyzer(
     // ------------------------------------------------------------------ distance and speed
 
     private var distanceValue = 0.0
+    /**
+     * The first placement the detector settled on. Ticks before it were UNKNOWN only because detection takes time;
+     * when no placement change happened before it, the phone was already there (a bag ride must not get MEDIUM lean
+     * from its first, undetected minutes, audit H6).
+     */
+    private val firstKnownPlacement: Pair<Int, Placement>? by lazy {
+        (0 until n).firstOrNull { tr.placementAt(it) != Placement.UNKNOWN }?.let { it to tr.placementAt(it) }
+    }
+
+    private fun placementPost(i: Int): Placement {
+        val p = tr.placementAt(i)
+        val first = firstKnownPlacement ?: return p
+        return if (p == Placement.UNKNOWN && i < first.first) first.second else p
+    }
+
+    private val dominantIsBag: Boolean by lazy {
+        val d = dominantPlacement()
+        d == Placement.BAG || (d == Placement.UNKNOWN && firstKnownPlacement?.second == Placement.BAG)
+    }
 
     /**
      * MOVING for the saved ride (audit H5). The live tracker can only react to the causal speed, so in stop-and-go it
@@ -1074,3 +1096,5 @@ internal class RideAnalyzer(
         fun round7(x: Double) = kotlin.math.round(x * 1e7) / 1e7
     }
 }
+
+private fun Confidence?.atLeastMedium(): Boolean = this != null && this >= Confidence.MEDIUM

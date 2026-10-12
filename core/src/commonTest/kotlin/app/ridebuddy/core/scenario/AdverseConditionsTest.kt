@@ -2,6 +2,7 @@ package app.ridebuddy.core.scenario
 
 import app.ridebuddy.core.estimation.MotionTracker
 import app.ridebuddy.core.model.Confidence
+import app.ridebuddy.core.model.InsightKey
 import app.ridebuddy.core.model.MotionState
 import app.ridebuddy.core.sensor.AccelSample
 import app.ridebuddy.core.sensor.BaroSample
@@ -13,6 +14,7 @@ import app.ridebuddy.core.sim.SimEval
 import app.ridebuddy.core.sim.SimHarness
 import app.ridebuddy.core.sim.SimOptions
 import app.ridebuddy.core.sim.SimPlacement
+import app.ridebuddy.core.sim.SimRuns
 import kotlin.math.abs
 import kotlin.test.Test
 import kotlin.test.assertNotNull
@@ -157,6 +159,33 @@ class AdverseConditionsTest {
             val sd = assertNotNull(g.sd, tag)
             assertTrue(gain <= maxOf(10.0, 2 * sd), "$tag: flat ride gain $gain m (${g.confidence}, sd $sd)")
             if (gain < 3 * sd) assertTrue(g.confidence == Confidence.LOW, "$tag: gain $gain m with sd $sd is ${g.confidence}, must be LOW")
+        }
+    }
+
+    /**
+     * Audit H6: a bag swings on the rider's back, so its yaw is not the bike's. Lean maxima must be LOW, live and
+     * post-ride, and no insight may rest on bag lean or bag-detected corners.
+     */
+    @Test
+    fun bagNeverProducesLeanInsightsOrConfidentMaxima() {
+        val cornerInsights = setOf(
+            InsightKey.BRAKING_DONE_BEFORE_TURN_IN, InsightKey.TRAIL_BRAKING_USED, InsightKey.MID_CORNER_BRAKING_FREQUENT,
+            InsightKey.LEAN_BALANCE_LEFT_LESS, InsightKey.LEAN_BALANCE_RIGHT_LESS,
+        )
+        for (seed in listOf(1L, 2L, 3L)) {
+            val run = SimRuns.twisty(SimPlacement.BAG, seed)
+            val tag = "BAG/$seed"
+            val lean = run.result.summary.lean
+            for (m in listOf(lean.maxLeftRad, lean.maxRightRad)) {
+                assertTrue(m.confidence == null || m.confidence == Confidence.LOW, "$tag: post-ride max lean ${m.confidence}")
+            }
+            val last = run.live.last()
+            for (m in listOf(last.maxLeanLeftRad, last.maxLeanRightRad)) {
+                assertTrue(m.confidence == null || m.confidence == Confidence.LOW, "$tag: live max lean ${m.confidence}")
+            }
+            val bad = run.result.style.insights.filter { it.key in cornerInsights }
+            assertTrue(bad.isEmpty(), "$tag: corner/lean insights from a bag: ${bad.map { it.key }}")
+            assertTrue(run.result.corners.all { it.confidence == Confidence.LOW }, "$tag: a bag-detected corner is above LOW")
         }
     }
 }

@@ -15,7 +15,11 @@ import kotlin.math.round
  *  - an insight needs its underlying trait at ≥ medium confidence (EARLY_ESTIMATE covers the rest).
  */
 object InsightGenerator {
-    fun forRide(p: RidingStyleProfile, hardBrakingCount: Int): List<Insight> {
+    /**
+     * [cornerInsightsAllowed]: braking-timing insights rest on corner detection, which a bag's swinging corrupts.
+     * [leanBalanceAllowed]: lean-balance insights need both lean maxima at ≥ medium confidence (audit H6).
+     */
+    fun forRide(p: RidingStyleProfile, hardBrakingCount: Int, cornerInsightsAllowed: Boolean = true, leanBalanceAllowed: Boolean = true): List<Insight> {
         val out = ArrayList<Insight>()
         val t = p.traits
         val lowBasis = t.byKey().values.all { it.confidence == null || it.confidence == Confidence.LOW }
@@ -38,7 +42,7 @@ object InsightGenerator {
             if (ok(it.confidence) && it.band == TraitBand.DEVELOPING) out.add(Insight(InsightKey.VARIABLE_CORNERS, emptyMap(), it.confidence!!))
         }
         val cornerCount = p.basis.cornerCount
-        if (cornerCount >= 8) {
+        if (cornerCount >= 8 && cornerInsightsAllowed) {
             val c = if (cornerCount >= 20) Confidence.HIGH else Confidence.MEDIUM
             val bt = p.brakingTiming
             val braked = bt.beforeTurnInShare + bt.trailBrakingShare + bt.midCornerShare
@@ -48,8 +52,8 @@ object InsightGenerator {
             if (bt.trailBrakingShare >= 0.15) out.add(Insight(InsightKey.TRAIL_BRAKING_USED, mapOf("share" to bt.trailBrakingShare), c))
             if (bt.midCornerShare >= 0.2) out.add(Insight(InsightKey.MID_CORNER_BRAKING_FREQUENT, mapOf("share" to bt.midCornerShare), c))
             val balance = p.leanUsage.leftRightBalance
-            if (balance != null && balance >= 0.25) out.add(Insight(InsightKey.LEAN_BALANCE_LEFT_LESS, mapOf("balance" to balance), c))
-            if (balance != null && balance <= -0.25) out.add(Insight(InsightKey.LEAN_BALANCE_RIGHT_LESS, mapOf("balance" to balance), c))
+            if (leanBalanceAllowed && balance != null && balance >= 0.25) out.add(Insight(InsightKey.LEAN_BALANCE_LEFT_LESS, mapOf("balance" to balance), c))
+            if (leanBalanceAllowed && balance != null && balance <= -0.25) out.add(Insight(InsightKey.LEAN_BALANCE_RIGHT_LESS, mapOf("balance" to balance), c))
         }
         val f = p.fatigue
         if (f.evaluated && f.detected && f.confidence != null) {

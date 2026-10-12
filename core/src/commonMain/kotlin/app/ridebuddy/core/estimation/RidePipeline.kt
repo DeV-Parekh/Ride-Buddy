@@ -683,7 +683,13 @@ internal class RidePipeline(private val config: RideConfig) {
         val leanForMax = if (attitudeLean) leanAtt else leanKin
         val leanSdForMax = if (attitudeLean) leanAttSd else leanKinSd
         val imuCap = TickFlags.cap(flags)
-        val leanCap = if (attitudeLean && config.mountIsHandlebar && !v.isNaN() && v < 8.0) imuCap.cap(Confidence.MEDIUM) else imuCap
+        var leanCap = if (attitudeLean && config.mountIsHandlebar && !v.isNaN() && v < 8.0) imuCap.cap(Confidence.MEDIUM) else imuCap
+        if (placementDetector.placement == Placement.BAG) {
+            // audit H6: also the maxima set before the bag was detected (the phone was already in it)
+            leanCap = leanCap.cap(Confidence.LOW)
+            extremes.leanLeft.capConfidence(Confidence.LOW)
+            extremes.leanRight.capConfidence(Confidence.LOW)
+        }
         extremes.onTick(
             speed = v, speedSd = vSd, speedEligible = gnssFresh && vSd <= 1.0 && !mockSeen,
             lean = leanForMax, leanSd = leanSdForMax,

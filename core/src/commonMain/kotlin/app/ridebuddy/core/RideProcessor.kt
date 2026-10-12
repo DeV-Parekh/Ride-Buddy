@@ -282,6 +282,7 @@ class RideProcessor(val config: RideConfig) {
         if (s.speedMps.isFinite() && s.speedMps < LeanModel.LOW_CONFIDENCE_SPEED_MPS) leanCap = leanCap.cap(Confidence.LOW)
         if (s.flags and TickFlags.BODY_YAW != 0 && !useAttitude) leanCap = leanCap.cap(Confidence.LOW)
         if (useAttitude && config.mountIsHandlebar && s.speedMps < 8.0) leanCap = leanCap.cap(Confidence.MEDIUM)
+        if (placement == Placement.BAG) leanCap = leanCap.cap(Confidence.LOW) // audit H6
         val lean = mv(leanValue, leanSd, ConfidenceRules.lean(leanSd).cap(leanCap), mock)
 
         val ex = pipeline.extremes

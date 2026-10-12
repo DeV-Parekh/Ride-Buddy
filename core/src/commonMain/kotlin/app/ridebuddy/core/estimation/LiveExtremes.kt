@@ -23,6 +23,11 @@ class SustainedMax(private val windowTicks: Int) {
     var capAtMax = Confidence.HIGH
         private set
 
+    /** Lower the confidence cap of the current maximum (e.g. the phone turned out to be in a bag all along). */
+    fun capConfidence(c: Confidence) {
+        capAtMax = capAtMax.cap(c)
+    }
+
     /** Forget the maximum (the values it came from were wrong, e.g. a speed filter that restarted). */
     fun reset() {
         values.clear()
