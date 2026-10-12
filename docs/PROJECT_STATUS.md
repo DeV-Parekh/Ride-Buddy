@@ -177,6 +177,7 @@ Gradle 8.14 is at `/opt/gradle`.
 | 2026-10-05 | Core audit fixes finished. Integration review: cross-module fixture (core → DB RPCs), Worker raw-upload consent gate, contracts v1.6, ARCHITECTURE budget/testing refreshed. Phase 1 done. |
 | 2026-10-05 | Phase 2 started: plan + research done, engine ~80 % and app ~60 % built, CI not started. **Paused** (credits). Core tests re-verified green at pause. See §5b. |
 | 2026-10-12 | First APK: all six workflows green; fixed a pause crash on Android < 15 (JDK 21 API in core) and runner disk exhaustion. `internal-latest` 0.2.3 published (111 MB, ≈ 39 min build ≈ 40 of the 2,000 free minutes/month). |
+| 2026-10-12 | APK 0.2.7: the idle lean dial now says why (lean is speed × turn rate, shown from 15 km/h with GPS; phone tilt is never used). Founder asked for real bike lean: proposal (bike lean as hero, ≈ in pocket via tyre-width correction, core + CONTRACTS change, feature-flagged, patent FTO before public launch) awaits the founder's go-ahead. |
 | 2026-10-12 | APK 0.2.6 published with the round-5 redesign and rider-selectable themes (all workflows green). |
 | 2026-10-12 | Screens rebuilt to round 5: Garage/Journal/Atlas/Rider, TFT riding dial + phase strip, ride-complete reveal, odometer drums, Atlas fog of war, theme pick in onboarding and on Rider; reduce-motion respected. 150 Jest tests green. |
 | 2026-10-12 | Round 5 approved. Rider-selectable app themes (Ignition, Redline, Nitro, Monsoon, Ladakh Day) with a Settings → Theme picker, contrast-tested; fonts switched to Titillium Web + Michroma. |
