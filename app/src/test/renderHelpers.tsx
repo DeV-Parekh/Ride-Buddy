@@ -38,7 +38,7 @@ export async function createTestApp(opts: { onboarded?: boolean } = {}): Promise
   function Wrapper({ children }: { children: ReactNode }) {
     return (
       <SafeAreaProvider initialMetrics={METRICS}>
-        <ThemeProvider scheme="dark">
+        <ThemeProvider scheme="ignition">
           <ServicesProvider services={services}>
             <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
           </ServicesProvider>

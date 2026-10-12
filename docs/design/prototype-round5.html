@@ -269,6 +269,19 @@ h1 { margin: 0; font-weight: 700; font-size: clamp(30px, 5vw, 50px); line-height
 .medals i.s { background: #b8bcc2; border-color: #e1e3e6; }
 .medals i.g { background: #e0b03e; border-color: #f6d67a; box-shadow: 0 0 10px rgba(224,176,62,.5); }
 
+.mytheme { display: grid; gap: 8px; }
+.tswatches { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
+.tsw { height: 46px; border: 1.5px solid var(--line2); background: none; padding: 0; cursor: pointer; position: relative; display: grid; grid-template-rows: 1fr 9px; overflow: hidden; transform: skewX(-10deg); transition: transform .2s cubic-bezier(.2,1.4,.4,1), border-color .2s; }
+.tsw i { display: block; }
+.tsw[aria-pressed="true"] { border-color: var(--fg); transform: skewX(-10deg) translateY(-3px); }
+.tsw[aria-pressed="true"]::after { content: ""; position: absolute; left: 50%; top: 9px; width: 9px; height: 9px; margin-left: -4.5px; background: var(--fg); clip-path: polygon(0 50%, 38% 88%, 100% 12%, 86% 0, 38% 62%, 12% 36%); }
+.tsw:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
+.tname { display: flex; justify-content: space-between; align-items: baseline; font-size: 13px; }
+.tname b { font-weight: 700; }
+.tname span { color: var(--fg2); font-size: 12px; }
+.flash { position: absolute; inset: 0; z-index: 29; pointer-events: none; background: radial-gradient(circle at var(--fx, 50%) var(--fy, 80%), var(--acc), transparent 60%); opacity: 0; }
+.flash.go { animation: flash .6s ease-out; }
+@keyframes flash { 0% { opacity: .55; } 100% { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) {
   .view, .tabind, .tabbar { transition: none; }
   .view.on [data-in], .view.on .bike g.lines path, .view.on .bike g.lines circle, .view.on .row svg path, .view.on .stamp, .view.on .medals i, .view.on .sweep, .chev i { animation: none; opacity: 1; transform: none; stroke-dashoffset: 0; }
@@ -280,7 +293,7 @@ h1 { margin: 0; font-weight: 700; font-size: clamp(30px, 5vw, 50px); line-height
   <header class="top">
     <div class="kicker">Ride Buddy · round 5 · working prototype</div>
     <h1>Minimal, fast, a little bit game</h1>
-    <p class="lede">Tap through the phone: it boots like a game, the Start button is a hold-to-ignite, the riding screen moves with a simulated ride, finishing a ride plays the results reveal, and the map lights up. Switch themes on the left; the whole app recolours live.</p>
+    <p class="lede">Tap through the phone: it boots like a game, the Start button is a hold-to-ignite, the riding screen moves with a simulated ride, finishing a ride plays the results reveal, and the map lights up. Every rider picks their own theme: open the Rider tab and tap a colour, or use the chips on the left.</p>
   </header>
 
   <div class="studio">
@@ -427,6 +440,11 @@ h1 { margin: 0; font-weight: 700; font-size: clamp(30px, 5vw, 50px); line-height
           <div class="test" data-in style="--d:3"><div><b>Steady Arc</b><span>Hold one lean through the corner</span></div><div class="medals"><i class="b" style="--d:3"></i><i class="s" style="--d:4"></i><i style="--d:5"></i></div></div>
           <div class="test" data-in style="--d:4"><div><b>Trail Release</b><span>Ease off the brake as you turn in</span></div><div class="medals"><i class="b" style="--d:6"></i><i style="--d:7"></i><i style="--d:8"></i></div></div>
         </div>
+        <div class="mytheme" data-in style="--d:5">
+          <div class="lab">Your theme · tap to switch</div>
+          <div class="tswatches" id="tsw"></div>
+          <div class="tname"><b id="tName">Ignition</b><span id="tTag">Graphite, burnt orange</span></div>
+        </div>
       </section>
 
       <nav class="tabbar" id="tabbar" aria-label="Main">
@@ -437,6 +455,7 @@ h1 { margin: 0; font-weight: 700; font-size: clamp(30px, 5vw, 50px); line-height
         <button type="button" data-v="rider"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4" y="5" width="16" height="14" rx="2"/><circle cx="10" cy="11" r="2.5"/><path d="M14 10 H18 M14 14 H18 M6.5 16 C7.5 14 12.5 14 13.5 16"/></svg><span class="lab">Rider</span></button>
       </nav>
       <div class="wipe" id="wipe"></div>
+      <div class="flash" id="flash"></div>
     </div></div>
 
     <aside class="side notes">
@@ -449,6 +468,7 @@ h1 { margin: 0; font-weight: 700; font-size: clamp(30px, 5vw, 50px); line-height
       <div><b>Rolling numbers</b>Odometer and scores roll on drums, so numbers feel mechanical and never jump the layout.</div>
       <div><b>Atlas</b>Your roads draw themselves and burn through the fog; stamps thump down.</div>
       <div><b>Licence card</b>Tilt it with your finger (or move the mouse over it): a holographic sheen follows.</div>
+      <div><b>Your theme</b>Every rider picks their own colours on the Rider tab (and in Settings → Theme). The app recolours instantly with a soft flash from your finger.</div>
     </aside>
   </div>
 </div>
@@ -524,14 +544,38 @@ h1 { margin: 0; font-weight: 700; font-size: clamp(30px, 5vw, 50px); line-height
   }
   $('dBoot').addEventListener('click', boot);
 
-  // ---------- themes ----------
-  document.querySelectorAll('.tchip').forEach(function (b) {
-    b.addEventListener('click', function () {
-      app.dataset.theme = b.dataset.t;
-      document.querySelectorAll('.tchip').forEach(function (x) { x.setAttribute('aria-pressed', x === b ? 'true' : 'false'); });
-      if (current && current.id === 'v-atlas') atlasPlay(true);
-    });
+  // ---------- themes (sidebar chips and the in-app picker on the Rider tab drive the same state) ----------
+  var THEMES = [
+    ['ignition', 'Ignition', 'Graphite, burnt orange', '#0f0f11', '#ff7a1a'],
+    ['redline', 'Redline', 'Black, racing red', '#0c0b0c', '#ff2e44'],
+    ['nitro', 'Nitro', 'Midnight, electric blue', '#070b16', '#2f8bff'],
+    ['monsoon', 'Monsoon', 'Deep green, jade', '#0a100f', '#19d3a2'],
+    ['ladakh', 'Ladakh Day', 'Light, high contrast', '#f1efe9', '#1f5fd6'],
+  ];
+  var tsw = $('tsw');
+  THEMES.forEach(function (t) {
+    var b = document.createElement('button'); b.type = 'button'; b.className = 'tsw'; b.dataset.t = t[0];
+    b.setAttribute('aria-label', t[1] + ' theme'); b.setAttribute('aria-pressed', t[0] === 'ignition' ? 'true' : 'false');
+    b.innerHTML = '<i style="background:' + t[3] + '"></i><i style="background:' + t[4] + '"></i>';
+    b.addEventListener('click', function (e) { setTheme(t[0], e); });
+    tsw.appendChild(b);
   });
+  function setTheme(id, e) {
+    if (app.dataset.theme === id) return;
+    app.dataset.theme = id;
+    var t = THEMES.filter(function (x) { return x[0] === id; })[0];
+    $('tName').textContent = t[1]; $('tTag').textContent = t[2];
+    document.querySelectorAll('.tchip, .tsw').forEach(function (x) { x.setAttribute('aria-pressed', x.dataset.t === id ? 'true' : 'false'); });
+    if (e && e.currentTarget && e.currentTarget.classList.contains('tsw') && !reduce) {
+      var a = app.getBoundingClientRect(), b = e.currentTarget.getBoundingClientRect();
+      app.style.setProperty('--fx', ((b.left + b.width / 2 - a.left) / a.width * 100) + '%');
+      app.style.setProperty('--fy', ((b.top + b.height / 2 - a.top) / a.height * 100) + '%');
+      var f = $('flash'); f.classList.remove('go'); void f.offsetWidth; f.classList.add('go');
+      if (navigator.vibrate) { try { navigator.vibrate(12); } catch (err) {} }
+    }
+    if (current && current.id === 'v-atlas') atlasPlay(true);
+  }
+  document.querySelectorAll('.tchip').forEach(function (b) { b.addEventListener('click', function () { setTheme(b.dataset.t); }); });
 
   // ---------- hold to ignite ----------
   var ig = $('ignite'), fill = $('igFill'), holdStart = 0, holdRaf = 0;

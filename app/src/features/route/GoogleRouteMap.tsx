@@ -1,7 +1,7 @@
 import MapView, { Marker, Polyline, PROVIDER_GOOGLE } from 'react-native-maps';
 
 import { cornerMarkers } from '@/analysis/route';
-import { palettes } from '@/design/tokens';
+import { useTheme } from '@/design/theme';
 import type { Corner, LatLon } from '@/engine/types';
 
 import { DARK_MAP_STYLE } from './mapStyle';
@@ -11,6 +11,7 @@ import { DARK_MAP_STYLE } from './mapStyle';
  * without the manifest key crashes the Maps SDK (plan D13).
  */
 export default function GoogleRouteMap({ points, corners, height, interactive }: { points: readonly LatLon[]; corners?: readonly Corner[] | undefined; height: number; interactive: boolean }) {
+  const { colors } = useTheme();
   const coords = points.map((p) => ({ latitude: p.lat, longitude: p.lon }));
   let minLat = Infinity;
   let maxLat = -Infinity;
@@ -44,7 +45,7 @@ export default function GoogleRouteMap({ points, corners, height, interactive }:
       liteMode={!interactive}
       accessibilityLabel="Route map"
     >
-      <Polyline coordinates={coords} strokeColor={palettes.dark.accent} strokeWidth={4} />
+      <Polyline coordinates={coords} strokeColor={colors.accent} strokeWidth={4} />
       {first ? <Marker coordinate={first} title="Start" pinColor="green" /> : null}
       {last ? <Marker coordinate={last} title="Finish" pinColor="red" /> : null}
       {interactive && corners
@@ -54,7 +55,7 @@ export default function GoogleRouteMap({ points, corners, height, interactive }:
               coordinate={{ latitude: m.lat, longitude: m.lon }}
               title={`Corner ${m.index + 1} · ${m.direction === 'LEFT' ? 'left' : 'right'}`}
               description={m.leanDeg != null ? `Max lean ${Math.round(m.leanDeg)}°` : 'Lean not measured'}
-              pinColor={m.direction === 'LEFT' ? palettes.dark.leanLeft : palettes.dark.leanRight}
+              pinColor={m.direction === 'LEFT' ? colors.leanLeft : colors.leanRight}
             />
           ))
         : null}

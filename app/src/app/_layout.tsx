@@ -1,6 +1,5 @@
 import { QueryClientProvider } from '@tanstack/react-query';
 import * as SplashScreen from 'expo-splash-screen';
-import { StatusBar } from 'expo-status-bar';
 import { useEffect, useState } from 'react';
 import { View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
@@ -9,7 +8,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { createQueryClient } from '@/data/queryClient';
 import { Button } from '@/design/components/Button';
 import { Text } from '@/design/components/Text';
-import { palettes, space } from '@/design/tokens';
+import { DEFAULT_THEME, palettes, space } from '@/design/tokens';
 import { ThemeProvider } from '@/design/theme';
 import { boot } from '@/features/boot/boot';
 import { RootNavigator } from '@/features/boot/RootNavigator';
@@ -43,10 +42,9 @@ export default function RootLayout() {
   }, [attempt]);
 
   return (
-    <GestureHandlerRootView style={{ flex: 1, backgroundColor: palettes.dark.bg }}>
+    <GestureHandlerRootView style={{ flex: 1, backgroundColor: palettes[DEFAULT_THEME].bg }}>
       <SafeAreaProvider>
-        <ThemeProvider scheme="dark">
-          <StatusBar style="light" />
+        <ThemeProvider scheme={DEFAULT_THEME}>
           {services ? (
             <ServicesProvider services={services}>
               <QueryClientProvider client={queryClient}>
@@ -70,7 +68,7 @@ export default function RootLayout() {
 
 function BootError({ message, onRetry }: { message: string; onRetry: () => void }) {
   return (
-    <View style={{ flex: 1, backgroundColor: palettes.dark.bg, padding: space.lg, justifyContent: 'center', gap: space.md }}>
+    <View style={{ flex: 1, backgroundColor: palettes[DEFAULT_THEME].bg, padding: space.lg, justifyContent: 'center', gap: space.md }}>
       <Text variant="title">Ride Buddy could not start</Text>
       <Text tone="text2">{message}</Text>
       <Text tone="text2">Your rides are still on this phone. If this keeps happening, install the latest build.</Text>

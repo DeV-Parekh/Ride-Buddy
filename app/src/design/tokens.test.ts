@@ -1,5 +1,5 @@
 import { contrastRatio } from './contrast';
-import { palettes, type Palette } from './tokens';
+import { isThemeId, palettes, THEME_IDS, THEME_INFO, type Palette } from './tokens';
 
 const FOREGROUNDS: (keyof Palette)[] = ['text', 'text2', 'text3', 'accent', 'leanLeft', 'leanRight', 'ok', 'warn', 'danger'];
 const BACKGROUNDS: (keyof Palette)[] = ['bg', 'surface1', 'surface2'];
@@ -17,9 +17,23 @@ describe('design tokens', () => {
     expect(contrastRatio(p.onDanger, p.danger)).toBeGreaterThanOrEqual(4.5);
   });
 
-  it('body text in the default dark scheme reaches AAA (7:1)', () => {
-    expect(contrastRatio(palettes.dark.text, palettes.dark.surface2)).toBeGreaterThanOrEqual(7);
-    expect(contrastRatio(palettes.dark.text2, palettes.dark.surface2)).toBeGreaterThanOrEqual(7);
+  it.each(THEME_IDS)('body text in the %s theme reaches AAA (7:1)', (id) => {
+    const p = palettes[id];
+    expect(contrastRatio(p.text, p.surface2)).toBeGreaterThanOrEqual(7);
+    expect(contrastRatio(p.text2, p.surface2)).toBeGreaterThanOrEqual(7);
+  });
+
+  it.each(THEME_IDS)('in the %s theme danger stays distinguishable from the accent', (id) => {
+    const p = palettes[id];
+    expect(p.danger.toLowerCase()).not.toBe(p.accent.toLowerCase());
+    expect(contrastRatio(p.onAccent, p.accent2)).toBeGreaterThanOrEqual(3);
+  });
+
+  it('theme ids are validated', () => {
+    expect(isThemeId('nitro')).toBe(true);
+    expect(isThemeId('dark')).toBe(false);
+    expect(isThemeId(3)).toBe(false);
+    for (const id of THEME_IDS) expect(THEME_INFO[id].name.length).toBeGreaterThan(0);
   });
 
   it('the sunlight schemes keep hero colours at ≥ 7:1 against the background', () => {

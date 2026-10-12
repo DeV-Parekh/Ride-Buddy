@@ -82,6 +82,7 @@ export default function LiveRideScreen() {
     };
   }, [focused, keepAwake]);
 
+  const { appTheme } = useTheme();
   const sunMode = settings?.sunlightMode ?? 'off';
   useEffect(() => {
     if (!focused || sunMode !== 'auto') return;
@@ -91,7 +92,7 @@ export default function LiveRideScreen() {
     return () => clearInterval(t);
   }, [focused, sunMode]);
   const sunny = sunlightActive(sunMode, brightness, sunToggle);
-  const scheme = sunny ? (settings?.sunlightVariant === 'light' ? 'sunLight' : 'sunDark') : 'dark';
+  const scheme = sunny ? (settings?.sunlightVariant === 'light' ? 'sunLight' : 'sunDark') : appTheme;
 
   const paused = engineState === 'PAUSED';
 
@@ -119,9 +120,9 @@ export default function LiveRideScreen() {
   };
 
   if (!activeRide && !stopping) {
-    if (!checked) return <ThemeProvider scheme="dark">{null}</ThemeProvider>;
+    if (!checked) return <ThemeProvider scheme={appTheme}>{null}</ThemeProvider>;
     return (
-      <ThemeProvider scheme="dark">
+      <ThemeProvider scheme={appTheme}>
         <NoRide onHome={() => router.replace('/')} />
       </ThemeProvider>
     );

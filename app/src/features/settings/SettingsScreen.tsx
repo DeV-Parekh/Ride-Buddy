@@ -8,6 +8,8 @@ import { ListRow } from '@/design/components/Layout';
 import { Screen } from '@/design/components/Screen';
 import { Text } from '@/design/components/Text';
 import { PLACEMENT_LABELS } from '@/analysis/dataQuality';
+import { resolveTheme } from '@/design/theme';
+import { THEME_INFO } from '@/design/tokens';
 
 /** Settings hub (PHASE2_PLAN §2.1, research §7.11). */
 export default function SettingsScreen() {
@@ -17,6 +19,7 @@ export default function SettingsScreen() {
   const def = bikes.find((b) => b.isDefault);
   const rows: { title: string; subtitle?: string | undefined; icon: IconName; href: Href; testID: string }[][] = [
     [
+      { title: 'Theme', subtitle: THEME_INFO[resolveTheme(s?.appTheme)].name, icon: 'palette-outline', href: '/settings/theme', testID: 'settings-theme' },
       { title: 'Units', subtitle: s?.units === 'imperial' ? 'Miles, mph, feet' : 'Kilometres, km/h, metres', icon: 'ruler', href: '/settings/units', testID: 'settings-units' },
       { title: 'Phone placement', subtitle: s ? (s.defaultPlacement === 'AUTO' ? 'Detect automatically' : PLACEMENT_LABELS[s.defaultPlacement]) : undefined, icon: 'cellphone-arrow-down', href: '/settings/placement', testID: 'settings-placement' },
       { title: 'Bikes', subtitle: def ? bikeLabel(def) : 'No bike yet', icon: 'motorbike', href: '/settings/bikes', testID: 'settings-bikes' },

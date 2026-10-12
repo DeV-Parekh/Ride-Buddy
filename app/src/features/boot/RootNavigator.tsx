@@ -4,11 +4,13 @@ import { useEffect } from 'react';
 
 import { useSettings } from '@/data/hooks';
 import { ONBOARDING_VERSION } from '@/data/settings';
-import { palettes } from '@/design/tokens';
+import { resolveTheme } from '@/design/theme';
+import { fonts, palettes } from '@/design/tokens';
 
+import { AppThemeProvider } from './AppThemeProvider';
 import { EngineBridgeHost } from './EngineBridgeHost';
 
-const SETTINGS_SCREENS = ['units', 'display', 'placement', 'bikes', 'bike/[id]', 'battery', 'reliability', 'privacy', 'debug', 'flags', 'about'] as const;
+const SETTINGS_SCREENS = ['units', 'theme', 'display', 'placement', 'bikes', 'bike/[id]', 'battery', 'reliability', 'privacy', 'debug', 'flags', 'about'] as const;
 
 /**
  * The root stack with the onboarding gate (`Stack.Protected`): until onboarding is finished only the onboarding
@@ -24,14 +26,15 @@ export function RootNavigator() {
   }, [ready]);
 
   if (!ready) return null;
-  const c = palettes.dark;
+  const theme = resolveTheme(settings.data.appTheme);
+  const c = palettes[theme];
   return (
-    <>
+    <AppThemeProvider>
       <Stack
         screenOptions={{
           headerStyle: { backgroundColor: c.bg },
           headerTintColor: c.text,
-          headerTitleStyle: { fontFamily: 'Inter', fontWeight: '600' },
+          headerTitleStyle: { fontFamily: fonts.body, fontWeight: '700' },
           contentStyle: { backgroundColor: c.bg },
           headerShadowVisible: false,
           animation: 'fade_from_bottom',
@@ -57,6 +60,6 @@ export function RootNavigator() {
         </Stack.Protected>
       </Stack>
       <EngineBridgeHost enabled={onboarded} />
-    </>
+    </AppThemeProvider>
   );
 }

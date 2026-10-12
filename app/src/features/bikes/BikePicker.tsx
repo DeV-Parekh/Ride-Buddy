@@ -7,7 +7,7 @@ import { Button } from '@/design/components/Button';
 import { Icon } from '@/design/components/Icon';
 import { Text } from '@/design/components/Text';
 import { useTheme } from '@/design/theme';
-import { radius, space, touch } from '@/design/tokens';
+import { fonts, radius, space, touch } from '@/design/tokens';
 
 function Field({ label, value, onChangeText, placeholder, keyboardType, testID, maxLength }: { label: string; value: string; onChangeText: (t: string) => void; placeholder?: string; keyboardType?: 'default' | 'number-pad'; testID?: string; maxLength?: number }) {
   const { colors } = useTheme();
@@ -25,7 +25,7 @@ function Field({ label, value, onChangeText, placeholder, keyboardType, testID, 
         accessibilityLabel={label}
         testID={testID}
         maxLength={maxLength}
-        style={{ minHeight: touch.min, borderRadius: radius.sm, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1, color: colors.text, paddingHorizontal: space.sm, fontSize: 16, fontFamily: 'Inter' }}
+        style={{ minHeight: touch.min, borderRadius: radius.sm, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1, color: colors.text, paddingHorizontal: space.sm, fontSize: 16, fontFamily: fonts.body }}
       />
     </View>
   );

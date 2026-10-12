@@ -1,3 +1,5 @@
+import type { ThemeId } from '@/design/tokens';
+
 import type { Db } from './db';
 import { nowIso } from './db';
 
@@ -6,6 +8,8 @@ export type DefaultPlacement = 'BODY' | 'MOUNTED' | 'BAG' | 'AUTO';
 
 export interface Settings {
   units: 'metric' | 'imperial';
+  /** App colour theme the rider picked (Settings → Theme). Unknown values fall back to the default theme. */
+  appTheme: ThemeId;
   defaultPlacement: DefaultPlacement;
   mountIsHandlebar: boolean;
   /**
@@ -41,6 +45,7 @@ export const ONBOARDING_VERSION = 1;
 
 export const SETTING_DEFAULTS: Settings = {
   units: 'metric',
+  appTheme: 'ignition',
   defaultPlacement: 'BODY',
   mountIsHandlebar: true,
   keepScreenOnDuringRide: 'byPlacement',

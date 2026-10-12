@@ -49,7 +49,7 @@ current packages and docs, gives concrete versions and configs, and proposes a f
 | `@tanstack/react-query` | `5.104.1` | Repository reads and invalidation. **`networkMode: 'always'`** (P6) |
 | `zod` | `4.6.5` | Validates engine JSON in dev/tests, and the `docs/fixtures/core-payloads.v1.json` contract tests |
 | `@sentry/react-native` | `~7.11.0` (SDK pin; npm latest 8.29.0) | Optional crash reporting. 8.x belongs to SDK 58 → do not jump |
-| Fonts | Inter static TTFs (400/600/700) embedded with the `expo-font` config plugin | Needs tabular numerals (`fontVariant: ['tabular-nums']`). Skia charts need a TTF via `useFont` |
+| Fonts | Titillium Web static TTFs (400/600/700) + Michroma 400, embedded with the `expo-font` config plugin (design round 2, replaced Inter 2026-10-12) | Titillium Web digits share one advance width (checked with fontTools: 560 units for 0–9), so numbers never shift the layout; Michroma digits do not, so Michroma is for labels only. Skia charts use the Titillium SemiBold TTF via `useFont` |
 | `typescript` | `~6.0.3` | The SDK 57 template uses it. **Not TS 7** (published today as 7.0.2): `typescript-eslint` 8.71 supports `>=4.8.4 <6.1.0` |
 | `eslint` / `eslint-config-expo` / `typescript-eslint` | `9.39.5` / `~57.0.2` / `8.71.0` | eslint-config-expo's `eslint-plugin-import` and `eslint-plugin-react` peer ranges stop at ESLint 9, and ESLint 10 crashed in the spike. npm marks 9.39.5 "no longer supported", which is accepted until the expo config supports 10 |
 | `jest` / `@types/jest` / `jest-expo` / `@react-native/jest-preset` | `~29.7.0` / `29.5.14` / `~57.0.5` / `0.86.3` | jest-expo 57 depends on jest 29 and has a peer dependency on `@react-native/jest-preset ^0.86.3` |
@@ -66,7 +66,7 @@ Not used: `expo-location`, `expo-notifications`, `expo-task-manager`, `expo-sens
 ```
 app/
   app.config.ts  eslint.config.js  jest.config.js  jest.setup.ts  tsconfig.json  package.json  package-lock.json
-  assets/fonts/Inter-{Regular,SemiBold,Bold}.ttf   assets/images/...
+  assets/fonts/TitilliumWeb-{Regular,SemiBold,Bold}.ttf, Michroma-Regular.ttf   assets/images/...
   src/app/            expo-router routes only (thin; screens compose features)
   src/features/       live/, summary/, analysis/, history/, progress/, onboarding/, battery/, settings/, bikes/
   src/engine/         EngineBridge.tsx, liveStore.ts, engineEvents.ts (consumes modules/ride-engine)

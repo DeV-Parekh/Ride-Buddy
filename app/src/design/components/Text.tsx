@@ -1,7 +1,7 @@
 import { Text as RNText, type TextProps as RNTextProps, type TextStyle } from 'react-native';
 
 import { useTheme } from '../theme';
-import { fontFamily, typeScale, type TypeVariant } from '../tokens';
+import { fonts, typeScale, type TypeVariant } from '../tokens';
 
 export type Tone = 'text' | 'text2' | 'text3' | 'accent' | 'ok' | 'warn' | 'danger' | 'leanLeft' | 'leanRight' | 'onAccent' | 'onDanger';
 
@@ -20,12 +20,14 @@ export function Text({ variant = 'body', tone = 'text', weight, numeric, center,
   const { colors } = useTheme();
   const size = typeScale[variant];
   const isLive = LIVE_VARIANTS.includes(variant);
-  const resolvedWeight = weight ?? (isLive || variant === 'display' ? '700' : variant === 'title' || variant === 'headline' || variant === 'label' ? '600' : '400');
+  const resolvedWeight = weight ?? (isLive || variant === 'display' || variant === 'title' ? '700' : variant === 'headline' || variant === 'label' ? '600' : '400');
+  const isTag = variant === 'tag';
   const base: TextStyle = {
-    fontFamily,
+    fontFamily: isTag ? fonts.label : fonts.body,
     fontSize: size,
-    lineHeight: Math.round(size * (isLive ? 1.05 : 1.35)),
-    fontWeight: resolvedWeight,
+    lineHeight: Math.round(size * (isLive ? 1.05 : isTag ? 1.6 : 1.35)),
+    fontWeight: isTag ? '400' : resolvedWeight,
+    ...(isTag ? { letterSpacing: 1.4, textTransform: 'uppercase' } : null),
     color: colors[tone],
     ...(numeric ? { fontVariant: ['tabular-nums'] } : null),
     ...(center ? { textAlign: 'center' } : null),

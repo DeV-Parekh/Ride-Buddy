@@ -49,12 +49,16 @@ export default ({ config }: ConfigContext): ExpoConfig => {
         android: {
           fonts: [
             {
-              fontFamily: 'Inter',
+              fontFamily: 'TitilliumWeb',
               fontDefinitions: [
-                { path: './assets/fonts/Inter-Regular.ttf', weight: 400 },
-                { path: './assets/fonts/Inter-SemiBold.ttf', weight: 600 },
-                { path: './assets/fonts/Inter-Bold.ttf', weight: 700 },
+                { path: './assets/fonts/TitilliumWeb-Regular.ttf', weight: 400 },
+                { path: './assets/fonts/TitilliumWeb-SemiBold.ttf', weight: 600 },
+                { path: './assets/fonts/TitilliumWeb-Bold.ttf', weight: 700 },
               ],
+            },
+            {
+              fontFamily: 'Michroma',
+              fontDefinitions: [{ path: './assets/fonts/Michroma-Regular.ttf', weight: 400 }],
             },
           ],
         },
