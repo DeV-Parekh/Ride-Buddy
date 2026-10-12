@@ -633,3 +633,23 @@ What was built from this note, what changed during the build, and what was and w
 | TS API, schemas, wrapper | the app's Jest (`data` project), `tsc`, ESLint `strictTypeChecked` | pass |
 | Gradle Android build (`:ride-engine` with AGP 8.12 / Gradle 9.3.1), manifest merge, D8, APK | CI only | **not verified here** (no Android SDK) |
 | Anything on a phone (FGS start, background survival, sensors at 200 Hz, HyperOS kills, BLE) | POCO X5 Pro field protocol (PHASE2_PLAN §5.2) | **not verified** |
+
+### 12.4 Rebuild after the lost sources (2026-10-12)
+
+The engine's Kotlin sources (`app/modules/ride-engine/android/`) from 2026-10-05 were never committed: `app/.gitignore` had an
+unanchored `android/` rule (meant for the generated prebuild folder) that also matched the module's own `android/` folder, and the
+session's container was reclaimed. The rule is now anchored (`/android/`, `/ios/`) and the module was rebuilt from this note, PHASE2_PLAN
+§1 and the surviving `verify/` tests, TS wrapper, schemas and config plugin (the Kotlin class names and signatures those files use were
+kept). What changed compared with §12.1–§12.3:
+
+- **Verified again here**: `gradle -p app/modules/ride-engine/verify check` → 31 JUnit tests, 0 failures (the original `EngineFixtureTest`
+  and both `SimulatedRideTest` cases — 35-min rollover ride and kill + recovery, each equal to its replay — plus new logic, session and OBD
+  transcript tests); the Android code typechecks against `android-all` API 35 and the Expo module against the stubs with no warnings;
+  `apiFloorReport` (API 29) lists only `SDK_INT`-guarded calls and newer-API overrides (reviewed by hand).
+- **IPC split** (R5 made concrete): reads (`getRideResult`, `listPendingResults`, `listRawRides`, `getStorageUsage`, `getDiagnostics`,
+  `exportDebugBundle`, `aggregateStyleProfiles`, `acknowledgeRideResult` of FINALIZED rides) run in the UI process on the files; everything that
+  changes a ride or touches the session goes through the service. The engine process is started only when a ride is, or may be, active
+  (an open journal or a STOPPED one without a result), so the app's start-up drains do not spawn it.
+- `SegmentRecorder.close` returns the END record exactly as written (decoded from the bytes) so the device ends a ride where a replay does.
+- Still **not verified here**: the Gradle Android build of `:ride-engine` (AGP 8.12 / Gradle 9.3), the merged manifest, and everything on a
+  phone. These are CI and field-test items (PHASE2_PLAN §5).

@@ -1,0 +1,36 @@
+// The ride-engine Expo module (PHASE2_PLAN §1.1). Framework APIs only, no AndroidX (docs/research/engine.md R6).
+// Core comes as a prebuilt JVM 17 jar (D5): run `cd core && ./gradlew publishAllPublicationsToEngineLocalRepository`
+// before the Android build. The config plugin also adds that repository to the root build (research R3).
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'app.ridebuddy.engine'
+version = '0.2.0'
+
+// Keep in sync with core/build.gradle.kts `version` and app.ridebuddy.core.CORE_VERSION.
+def coreVersion = '0.1.0'
+
+android {
+  namespace 'app.ridebuddy.engine'
+  defaultConfig {
+    versionCode 1
+    versionName '0.2.0'
+    consumerProguardFiles 'consumer-rules.pro'
+  }
+}
+
+repositories {
+  maven {
+    url = rootProject.file('../../core/build/engine-repo').toURI()
+    content { includeGroup 'app.ridebuddy' }
+  }
+}
+
+dependencies {
+  implementation "app.ridebuddy:ridebuddy-core-jvm:${coreVersion}"
+  implementation 'org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0'
+  implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2'
+  testImplementation 'junit:junit:4.13.2'
+}

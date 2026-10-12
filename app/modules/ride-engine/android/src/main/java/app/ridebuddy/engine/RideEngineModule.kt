@@ -1,0 +1,377 @@
+package app.ridebuddy.engine
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.Bundle
+import android.os.StatFs
+import app.ridebuddy.core.WireJson
+import app.ridebuddy.core.analysis.StyleAggregator
+import app.ridebuddy.core.math.IsoTime
+import app.ridebuddy.engine.export.DebugBundleExporter
+import app.ridebuddy.engine.ipc.EngineClient
+import app.ridebuddy.engine.ipc.Ipc
+import app.ridebuddy.engine.logic.EngineException
+import app.ridebuddy.engine.logic.ErrorCode
+import app.ridebuddy.engine.logic.FeatureFlags
+import app.ridebuddy.engine.logic.J
+import app.ridebuddy.engine.logic.Severity
+import app.ridebuddy.engine.logic.StartRideOptions
+import app.ridebuddy.engine.logic.StorageBudget
+import app.ridebuddy.engine.logic.Uuid7
+import app.ridebuddy.engine.logic.WarningCode
+import app.ridebuddy.engine.logic.WarningEvent
+import app.ridebuddy.engine.logic.long
+import app.ridebuddy.engine.logic.str
+import app.ridebuddy.engine.power.DeviceProbe
+import app.ridebuddy.engine.power.OemSettingsIntents
+import app.ridebuddy.engine.record.AtomicFile
+import app.ridebuddy.engine.record.EngineFiles
+import app.ridebuddy.engine.record.JournalState
+import app.ridebuddy.engine.record.RideStore
+import expo.modules.interfaces.permissions.PermissionsResponse
+import expo.modules.interfaces.permissions.PermissionsStatus
+import expo.modules.kotlin.exception.CodedException
+import expo.modules.kotlin.functions.Coroutine
+import expo.modules.kotlin.modules.Module
+import expo.modules.kotlin.modules.ModuleDefinition
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.serialization.json.JsonObject
+import java.io.File
+
+/**
+ * The Expo module `RideEngine` (UI process): a thin client of the `:engine` service (PHASE2_PLAN §1.1–§1.4). Payloads
+ * are JSON strings (D6). Reads of results, lists and diagnostics come straight from the ride folders (research R5);
+ * everything that changes a ride goes through the service, so one process owns the journals. The engine process is only
+ * started when a ride is, or may be, active.
+ */
+class RideEngineModule : Module() {
+    private var client: EngineClient? = null
+
+    private val context: Context
+        get() = appContext.reactContext ?: throw CodedException(ErrorCode.ENGINE_UNAVAILABLE.name, "React context not available", null)
+
+    private val root: File get() = File(context.filesDir, "ridebuddy")
+    private val store: RideStore get() = RideStore(root)
+    private val files: EngineFiles get() = EngineFiles(root)
+
+    private fun client(): EngineClient = client ?: EngineClient(
+        context,
+        onEvent = { event, json -> sendEvent(event, mapOf("json" to json)) },
+        onDisconnected = {
+            val w = WarningEvent(WarningCode.ENGINE_DISCONNECTED, Severity.CRITICAL, null, System.currentTimeMillis())
+            sendEvent(Ipc.EVENT_WARNING, mapOf("json" to w.toJson().toString()))
+        },
+    ).also { client = it }
+
+    /** Converts engine failures into the coded rejections the TS wrapper maps (`error.code`, details after `@details`). */
+    private suspend fun <T> guard(block: suspend () -> T): T = try {
+        block()
+    } catch (e: EngineException) {
+        throw CodedException(e.code.name, e.wireMessage(), e)
+    } catch (e: CodedException) {
+        throw e
+    } catch (e: Exception) {
+        throw CodedException(ErrorCode.INTERNAL.name, e.message ?: e.javaClass.simpleName, e)
+    }
+
+    private fun rideId(id: String): String {
+        if (!Uuid7.isValid(id)) throw EngineException(ErrorCode.INVALID_ARGUMENT, "invalid ride id")
+        return id
+    }
+
+    /** True when a ride may be owned by the service right now (an open journal, or one stopped without a result). */
+    private fun mayBeActive(): Boolean = client?.isConnected == true ||
+        store.journals().any { it.isOpen || (it.state == JournalState.STOPPED && store.readResult(it.rideId) == null) }
+
+    private fun requireVisible() {
+        if (appContext.currentActivity == null) throw EngineException(ErrorCode.FGS_START_NOT_ALLOWED, "the ride can only start while Ride Buddy is open")
+    }
+
+    private fun readResultOrThrow(rideId: String): String =
+        store.readResult(rideId) ?: throw EngineException(ErrorCode.NOT_FOUND, "no result for ride $rideId")
+
+    private fun obdEnabledOrThrow() {
+        if (!files.obdEnabled()) throw EngineException(ErrorCode.FEATURE_DISABLED, "Bike Health is not enabled")
+    }
+
+    // ------------------------------------------------------------------------------------------------ permissions
+
+    private fun permissionsFor(kind: String): Array<String> = when (kind) {
+        "location" -> arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+        "backgroundLocation" -> arrayOf(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+        "notifications" -> if (Build.VERSION.SDK_INT >= 33) arrayOf("android.permission.POST_NOTIFICATIONS") else emptyArray()
+        "bluetooth" -> if (Build.VERSION.SDK_INT >= 31) arrayOf("android.permission.BLUETOOTH_SCAN", "android.permission.BLUETOOTH_CONNECT") else emptyArray()
+        else -> throw EngineException(ErrorCode.INVALID_ARGUMENT, "unknown permission kind $kind")
+    }
+
+    /** One status for a kind: granted only when all its permissions are; for location, FINE decides (approximate only = denied). */
+    private fun statusOf(kind: String, result: Map<String, PermissionsResponse>): String {
+        val relevant = if (kind == "location") listOf(Manifest.permission.ACCESS_FINE_LOCATION) else permissionsFor(kind).toList()
+        val responses = relevant.mapNotNull { result[it] }
+        if (responses.isEmpty()) return "granted"
+        return when {
+            responses.all { it.status == PermissionsStatus.GRANTED } -> "granted"
+            responses.any { it.status == PermissionsStatus.DENIED && !it.canAskAgain } -> "blocked"
+            responses.any { it.status == PermissionsStatus.DENIED } -> "denied"
+            else -> "undetermined"
+        }
+    }
+
+    private suspend fun permissionStatus(kind: String, ask: Boolean): String {
+        val perms = permissionsFor(kind)
+        if (perms.isEmpty()) return "granted"
+        val p = appContext.permissions
+        if (p == null) {
+            val granted = perms.all { context.checkSelfPermission(it) == android.content.pm.PackageManager.PERMISSION_GRANTED }
+            return if (granted) "granted" else "undetermined"
+        }
+        val done = CompletableDeferred<Map<String, PermissionsResponse>>()
+        if (ask) p.askForPermissions({ done.complete(it) }, *perms) else p.getPermissions({ done.complete(it) }, *perms)
+        return statusOf(kind, done.await())
+    }
+
+    private suspend fun permissionsState(): String {
+        val lm = context.getSystemService(android.location.LocationManager::class.java)
+        return J.obj(
+            "location" to permissionStatus("location", false),
+            "backgroundLocation" to permissionStatus("backgroundLocation", false),
+            "notifications" to permissionStatus("notifications", false),
+            "bluetooth" to permissionStatus("bluetooth", false),
+            "locationServicesEnabled" to (lm?.isLocationEnabled ?: false),
+            "gpsProviderEnabled" to (lm?.isProviderEnabled(android.location.LocationManager.GPS_PROVIDER) ?: false),
+        ).toString()
+    }
+
+    // ------------------------------------------------------------------------------------------------ definition
+
+    override fun definition() = ModuleDefinition {
+        Name("RideEngine")
+
+        Events(Ipc.EVENT_LIVE, Ipc.EVENT_STATE, Ipc.EVENT_WARNING, Ipc.EVENT_FINISHED, Ipc.EVENT_OBD)
+
+        // Live metrics flow only while JS listens (PHASE2_PLAN §1.3); the other events need the binding anyway.
+        OnStartObserving(Ipc.EVENT_LIVE) { client().setLive(true) }
+        OnStopObserving(Ipc.EVENT_LIVE) { client?.setLive(false) }
+
+        OnDestroy {
+            client?.close() // unbind only: a recording keeps running
+            client = null
+        }
+
+        // Back in the foreground during a ride: restart the FGS from the visible app (restores while-in-use location
+        // after a sticky restart from the background, PHASE2_PLAN §1.9).
+        OnActivityEntersForeground {
+            if (client?.isConnected == true) client?.startIntent(Ipc.ACTION_REFRESH)
+        }
+
+        AsyncFunction("getCapabilities") Coroutine { -> guard { DeviceProbe.capabilities(context).toString() } }
+
+        AsyncFunction("checkPermissions") Coroutine { -> guard { permissionsState() } }
+
+        AsyncFunction("requestPermission") Coroutine { kind: String -> guard { permissionStatus(kind, true) } }
+
+        AsyncFunction("getPowerStatus") Coroutine { -> guard { DeviceProbe.powerStatus(context).toString() } }
+
+        AsyncFunction("openPowerSettings") Coroutine { target: String ->
+            guard {
+                val t = OemSettingsIntents.Target.entries.firstOrNull { it.name == target }
+                    ?: throw EngineException(ErrorCode.INVALID_ARGUMENT, "unknown settings target $target")
+                val (opened, used) = OemSettingsIntents.open(context, t, DeviceProbe.rom().family, appContext.currentActivity ?: context)
+                J.obj("opened" to opened, "intentUsed" to used).toString()
+            }
+        }
+
+        AsyncFunction("openAppSettings") Coroutine { ->
+            guard {
+                val i = OemSettingsIntents.appDetails(context)
+                val launcher = appContext.currentActivity
+                if (launcher == null) i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                (launcher ?: context).startActivity(i)
+            }
+        }
+
+        AsyncFunction("startRide") Coroutine { optionsJson: String ->
+            guard {
+                StartRideOptions.fromJson(optionsJson) // fail fast on bad input
+                requireVisible()
+                client().startAndAwait(Ipc.ACTION_START, Bundle().apply { putString(Ipc.EXTRA_OPTIONS, optionsJson) })
+                    ?: throw EngineException(ErrorCode.INTERNAL, "the engine did not return a ride id")
+            }
+        }
+
+        AsyncFunction("pauseRide") Coroutine { -> guard { client().request(Ipc.OP_PAUSE) } }
+
+        AsyncFunction("resumeRide") Coroutine { -> guard { client().request(Ipc.OP_RESUME) } }
+
+        AsyncFunction("stopRide") Coroutine { ->
+            guard {
+                val reply = client().request(Ipc.OP_STOP, timeoutMs = Ipc.LONG_TIMEOUT_MS)
+                    ?: throw EngineException(ErrorCode.INTERNAL, "the engine did not return the ride")
+                readResultOrThrow(J.parseObject(reply).str("rideId") ?: throw EngineException(ErrorCode.INTERNAL, "bad stop reply"))
+            }
+        }
+
+        AsyncFunction("getActiveRide") Coroutine { -> guard { if (mayBeActive()) client().request(Ipc.OP_ACTIVE) else null } }
+
+        AsyncFunction("getEngineState") Coroutine { -> guard { if (mayBeActive()) client().request(Ipc.OP_STATE) ?: "IDLE" else "IDLE" } }
+
+        AsyncFunction("setLiveRate") Coroutine { hz: Int ->
+            guard {
+                if (hz !in StartRideOptions.LIVE_RATES) throw EngineException(ErrorCode.INVALID_ARGUMENT, "live rate must be 1, 2 or 5")
+                if (client?.isConnected == true) client?.request(Ipc.OP_LIVE_RATE, hz.toString())
+                Unit
+            }
+        }
+
+        AsyncFunction("setFeatureFlags") Coroutine { flagsJson: String ->
+            guard {
+                val flags = FeatureFlags.fromJson(J.parseObject(flagsJson))
+                files.writeSettings(files.readSettings().copy(flags = flags))
+                if (client?.isConnected == true) client?.request(Ipc.OP_FLAGS, flags.toJson().toString())
+                Unit
+            }
+        }
+
+        AsyncFunction("listPendingResults") Coroutine { -> guard { J.arr(store.pendingResults()).toString() } }
+
+        AsyncFunction("getRideResult") Coroutine { id: String -> guard { readResultOrThrow(rideId(id)) } }
+
+        AsyncFunction("acknowledgeRideResult") Coroutine { id: String ->
+            guard {
+                try {
+                    store.acknowledge(rideId(id)) // FINALIZED rides are not touched by the engine any more
+                } catch (e: NoSuchElementException) {
+                    throw EngineException(ErrorCode.NOT_FOUND, "no result for ride $id")
+                }
+            }
+        }
+
+        AsyncFunction("listUnfinishedRides") Coroutine { -> guard { if (mayBeActive()) client().request(Ipc.OP_UNFINISHED) ?: "[]" else "[]" } }
+
+        AsyncFunction("resumeUnfinishedRide") Coroutine { id: String ->
+            guard {
+                requireVisible()
+                client().startAndAwait(Ipc.ACTION_RESUME_UNFINISHED, Bundle().apply { putString(Ipc.EXTRA_RIDE_ID, rideId(id)) }, Ipc.LONG_TIMEOUT_MS)
+                Unit
+            }
+        }
+
+        AsyncFunction("finalizeUnfinishedRide") Coroutine { id: String ->
+            guard {
+                client().request(Ipc.OP_FINALIZE, rideId(id), timeoutMs = Ipc.LONG_TIMEOUT_MS)
+                readResultOrThrow(id)
+            }
+        }
+
+        AsyncFunction("discardUnfinishedRide") Coroutine { id: String -> guard { client().request(Ipc.OP_DISCARD, rideId(id)) } }
+
+        AsyncFunction("reanalyzeRide") Coroutine { id: String, baselineProfileJson: String? ->
+            guard {
+                client().request(Ipc.OP_REANALYZE, rideId(id), baselineProfileJson, Ipc.LONG_TIMEOUT_MS)
+                AtomicFile.readText(store.reanalysisFile(id)) ?: throw EngineException(ErrorCode.INTERNAL, "re-analysis produced no result")
+            }
+        }
+
+        AsyncFunction("aggregateStyleProfiles") Coroutine { entriesJson: String, nowUtcMs: Double ->
+            guard { aggregate(entriesJson, nowUtcMs.toLong()) }
+        }
+
+        AsyncFunction("listRawRides") Coroutine { -> guard { J.arr(store.rawRideInfos()).toString() } }
+
+        AsyncFunction("exportDebugBundle") Coroutine { id: String, notes: String, includeRaw: Boolean ->
+            guard {
+                val zip = DebugBundleExporter.build(context, store, files, rideId(id), notes, includeRaw)
+                DebugBundleExporter.share(context, appContext.currentActivity ?: context, zip)
+                J.obj("sizeBytes" to zip.length()).toString()
+            }
+        }
+
+        AsyncFunction("deleteRawRide") Coroutine { id: String -> guard { client().request(Ipc.OP_DELETE_RAW, rideId(id)) } }
+
+        AsyncFunction("getStorageUsage") Coroutine { ->
+            guard {
+                val free = try {
+                    StatFs(context.filesDir.path).availableBytes
+                } catch (e: IllegalArgumentException) {
+                    0L
+                }
+                J.obj("rawBytes" to store.totalRawBytes(), "freeBytes" to free, "maxRawBytes" to files.readSettings().maxRawBytes).toString()
+            }
+        }
+
+        AsyncFunction("setRawRetention") Coroutine { maxRawBytes: Double ->
+            guard {
+                val max = maxRawBytes.toLong()
+                if (max < StorageBudget.MIN_MAX_RAW_BYTES) throw EngineException(ErrorCode.INVALID_ARGUMENT, "maxRawBytes below 64 MB")
+                files.writeSettings(files.readSettings().copy(maxRawBytes = max))
+                client().request(Ipc.OP_RETENTION, max.toString())
+                Unit
+            }
+        }
+
+        AsyncFunction("getDiagnostics") Coroutine { -> guard { J.obj("lines" to files.lastDiagnostics(500)).toString() } }
+
+        AsyncFunction("obdScan") Coroutine { timeoutMs: Double ->
+            guard {
+                obdEnabledOrThrow()
+                client().request(Ipc.OP_OBD_SCAN, timeoutMs.toLong().toString(), timeoutMs = timeoutMs.toLong() + Ipc.TIMEOUT_MS) ?: "[]"
+            }
+        }
+
+        AsyncFunction("obdConnect") Coroutine { address: String ->
+            guard {
+                obdEnabledOrThrow()
+                client().request(Ipc.OP_OBD_CONNECT, address, timeoutMs = Ipc.LONG_TIMEOUT_MS)
+            }
+        }
+
+        AsyncFunction("obdDisconnect") Coroutine { ->
+            guard {
+                obdEnabledOrThrow()
+                client().request(Ipc.OP_OBD_DISCONNECT)
+            }
+        }
+
+        AsyncFunction("obdGetStatus") Coroutine { ->
+            guard {
+                if (!files.obdEnabled()) {
+                    J.obj("state" to "DISABLED", "adapter" to null, "protocol" to null, "supportedSignals" to emptyList<Int>(), "lastError" to null).toString()
+                } else {
+                    client().request(Ipc.OP_OBD_STATUS) ?: throw EngineException(ErrorCode.INTERNAL, "no OBD status")
+                }
+            }
+        }
+
+        AsyncFunction("obdReadDtcs") Coroutine { ->
+            guard {
+                obdEnabledOrThrow()
+                client().request(Ipc.OP_OBD_DTCS, timeoutMs = Ipc.LONG_TIMEOUT_MS) ?: throw EngineException(ErrorCode.INTERNAL, "no DTC reply")
+            }
+        }
+    }
+
+    /** core `StyleAggregator` over the app's RIDE profiles (pure; runs in this process). */
+    private fun aggregate(entriesJson: String, nowUtcMs: Long): String {
+        val entries = J.parseArray(entriesJson).map { el ->
+            val o = el as? JsonObject ?: throw EngineException(ErrorCode.INVALID_ARGUMENT, "entries must be objects")
+            val ended = o.long("endedAtUtcMs") ?: throw EngineException(ErrorCode.INVALID_ARGUMENT, "endedAtUtcMs missing")
+            val profile = try {
+                WireJson.decodeProfile(o.str("profileJson") ?: throw EngineException(ErrorCode.INVALID_ARGUMENT, "profileJson missing"))
+            } catch (e: EngineException) {
+                throw e
+            } catch (e: Exception) {
+                throw EngineException(ErrorCode.INVALID_ARGUMENT, "profileJson is not a riding style profile", cause = e)
+            }
+            StyleAggregator.RideEntry(ended, profile)
+        }
+        val at = IsoTime.formatUtcMs(nowUtcMs)
+        val rolling = StyleAggregator.rolling30d(entries, nowUtcMs, at)
+        val all = StyleAggregator.allTime(entries, nowUtcMs, at)
+        return J.obj(
+            "rolling30d" to rolling?.let { J.parseObject(WireJson.encodeProfile(it)) },
+            "allTime" to all?.let { J.parseObject(WireJson.encodeProfile(it)) },
+        ).toString()
+    }
+}
