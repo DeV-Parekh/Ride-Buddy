@@ -1,0 +1,410 @@
+<title>Ride Buddy Mechanical UI</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Michroma&family=Titillium+Web:wght@300;400;600;700&display=swap">
+<style>
+/* Layout: an engineering board. Each screen is built on a fixed cell grid: every live value has a reserved slot
+   (digit cells, fixed side markers, segmented phases), so nothing moves when values change. Single dark world. */
+:root {
+  --wall: #08090b; --wall-line: #1f2228; --ink: #e9ecf0; --ink-2: #9aa3ae; --ink-3: #69717c;
+  /* app tokens */
+  --bg: #050607; --cell: #0b0d10; --cell-2: #11141a; --rule: #1c2027; --rule-2: #2a2f38;
+  --fg: #f2f4f7; --fg-2: #9ba4b0; --fg-3: #5f6874;
+  --left: #4fb3ff; --right: #ff8a3d; --live: #ff3b4e; --ok: #46d08a; --warn: #ffcf3f; --focus: #f2f4f7;
+  --f-num: "Titillium Web", "Segoe UI", sans-serif;
+  --f-lab: "Michroma", "Segoe UI", sans-serif;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html, body { background: var(--wall); color: var(--ink); }
+body { margin: 0; font-family: var(--f-num); font-size: 15px; line-height: 1.55; padding-inline: 20px; padding-block: 28px 64px; }
+.wrap { max-width: 1320px; margin: 0 auto; display: grid; gap: 36px; }
+header.top { display: grid; gap: 12px; max-width: 780px; }
+.kicker { font-family: var(--f-lab); font-size: 10px; letter-spacing: .2em; text-transform: uppercase; color: var(--ink-3); }
+h1 { margin: 0; font-weight: 700; font-size: clamp(32px, 5.5vw, 52px); line-height: 1.02; letter-spacing: -.01em; text-wrap: balance; }
+.lede { margin: 0; color: var(--ink-2); max-width: 70ch; }
+.rules { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; }
+.rules li { border-top: 1px solid var(--wall-line); padding-top: 10px; font-size: 14px; color: var(--ink-2); }
+.rules b { display: block; color: var(--ink); font-weight: 600; }
+.board { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 30px 24px; justify-items: center; }
+.cap { margin-top: 10px; font-family: var(--f-lab); font-size: 9px; letter-spacing: .2em; text-transform: uppercase; color: var(--ink-3); text-align: center; }
+
+/* ---------- Phone + shared atoms ---------- */
+.phone { width: 300px; max-width: 100%; }
+.screen { aspect-ratio: 300 / 640; border-radius: 34px; border: 8px solid #17191d; box-shadow: 0 0 0 1px #2a2d33, 0 34px 70px -34px #000; background: var(--bg); color: var(--fg); overflow: hidden; display: flex; flex-direction: column; }
+.sb { display: grid; grid-template-columns: 1fr auto; padding: 8px 18px 4px; font-size: 11px; color: var(--fg-3); }
+.lab { font-family: var(--f-lab); font-size: 7.5px; letter-spacing: .2em; text-transform: uppercase; color: var(--fg-3); line-height: 1.4; white-space: nowrap; }
+.lab.hi { color: var(--fg-2); }
+/* Fixed digit cells: every character gets the same width, so values never change the layout. */
+.digits { display: inline-flex; font-family: var(--f-num); font-weight: 700; line-height: 1; }
+.digits > span { display: inline-block; width: .56em; text-align: center; }
+.digits > span.sep { width: .26em; }
+.digits > span.dim { color: var(--fg-3); opacity: .35; }
+.cellgrid { display: grid; border-top: 1px solid var(--rule); border-left: 1px solid var(--rule); }
+.cellgrid > * { border-right: 1px solid var(--rule); border-bottom: 1px solid var(--rule); padding: 7px 9px; min-width: 0; }
+.unit { font-family: var(--f-lab); font-size: 7px; letter-spacing: .16em; color: var(--fg-3); margin-left: 3px; }
+
+/* ---------- LIVE ---------- */
+.live { flex: 1; display: grid; grid-template-rows: auto auto auto auto auto 1fr auto; gap: 0; padding: 4px 12px 12px; }
+.status { grid-template-columns: 1.3fr 1fr 1fr 1fr; }
+.status > * { display: grid; gap: 2px; padding: 6px 8px; }
+.status .v { font-size: 13px; font-weight: 600; line-height: 1; }
+.dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--live); margin-right: 6px; vertical-align: 1px; animation: blink 1.6s ease-in-out infinite; }
+@keyframes blink { 50% { opacity: .2; } }
+.bars { display: inline-flex; gap: 2px; align-items: end; height: 11px; }
+.bars i { width: 3px; background: var(--ok); }
+.bars i.off { background: var(--rule-2); }
+.speedblk { display: grid; grid-template-columns: 1fr 64px; align-items: end; padding: 10px 2px 6px; border-bottom: 1px solid var(--rule); }
+.speedblk .digits { font-size: 118px; letter-spacing: 0; justify-content: flex-end; }
+.speedblk .side { display: grid; gap: 10px; padding: 0 0 10px 8px; border-left: 1px solid var(--rule); }
+.speedblk .side .digits { font-size: 22px; justify-content: flex-start; }
+.lean { position: relative; border-bottom: 1px solid var(--rule); padding: 6px 0 0; }
+.lean svg { display: block; width: 100%; height: auto; }
+.leanread { grid-template-columns: 1fr 1.2fr 1fr; border-top: 0; }
+.leanread > * { display: grid; gap: 2px; justify-items: center; padding: 6px 4px; }
+.leanread .digits { font-size: 26px; }
+.leanread .mid .digits { font-size: 34px; }
+.sidechip { display: inline-grid; grid-template-columns: 1fr 1fr; width: 46px; height: 16px; border: 1px solid var(--rule-2); font-family: var(--f-lab); font-size: 7px; letter-spacing: .1em; }
+.sidechip span { display: grid; place-items: center; color: var(--fg-3); }
+.sidechip span.on.l { background: var(--left); color: #04121d; }
+.sidechip span.on.r { background: var(--right); color: #1d0b00; }
+.phase { display: grid; grid-template-columns: repeat(4, 1fr); border-left: 1px solid var(--rule); border-bottom: 1px solid var(--rule); }
+.phase span { border-right: 1px solid var(--rule); height: 26px; display: grid; place-items: center; font-family: var(--f-lab); font-size: 7px; letter-spacing: .18em; color: var(--fg-3); }
+.phase span.on { background: var(--cell-2); color: var(--fg); box-shadow: inset 0 -2px 0 var(--focus); }
+.data { grid-template-columns: 1fr 1fr; border-top: 0; }
+.data > * { display: grid; gap: 3px; padding: 8px 9px; }
+.data .digits { font-size: 24px; }
+.controls { display: grid; grid-template-columns: 52px 1fr; gap: 8px; align-self: end; padding-top: 10px; }
+.pausebtn { height: 48px; border: 1px solid var(--rule-2); display: grid; place-items: center; }
+.pausebtn i { width: 12px; height: 14px; border-left: 4px solid var(--fg); border-right: 4px solid var(--fg); }
+.stopbtn { height: 48px; border: 1px solid var(--rule-2); position: relative; display: grid; place-items: center; overflow: hidden; }
+.stopbtn::before { content: ""; position: absolute; inset: 0 auto 0 0; width: var(--hold, 0%); background: rgba(255,59,78,.28); transition: width .2s linear; }
+.stopbtn .lab { position: relative; color: var(--fg); font-size: 8px; }
+
+/* ---------- HOME ---------- */
+.home { flex: 1; display: grid; grid-template-rows: auto auto auto auto 1fr auto; padding: 6px 12px 0; gap: 10px; }
+.brand { display: grid; grid-template-columns: 1fr auto; align-items: end; border-bottom: 1px solid var(--rule); padding-bottom: 8px; }
+.brand b { font-family: var(--f-lab); font-size: 12px; letter-spacing: .24em; font-weight: 400; }
+.brand span { font-size: 12px; color: var(--fg-2); }
+.startpanel { border: 1px solid var(--rule-2); background: linear-gradient(180deg, var(--cell-2), var(--cell)); display: grid; }
+.startpanel .go { display: grid; grid-template-columns: 1fr auto; align-items: center; padding: 16px 14px; border-bottom: 1px solid var(--rule); }
+.startpanel .go b { font-size: 30px; font-weight: 700; line-height: 1; letter-spacing: -.01em; }
+.startpanel .go .ring { width: 44px; height: 44px; border-radius: 50%; border: 2px solid var(--fg); display: grid; place-items: center; }
+.startpanel .go .ring i { width: 0; height: 0; border-left: 13px solid var(--fg); border-top: 8px solid transparent; border-bottom: 8px solid transparent; margin-left: 4px; }
+.checks { grid-template-columns: repeat(3, 1fr); border-top: 0; border-left: 0; }
+.checks > * { display: grid; gap: 3px; padding: 8px 10px; }
+.checks > *:last-child { border-right: 0; }
+.checks > * { border-bottom: 0; }
+.light { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; }
+.light i { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 6px var(--ok); }
+.panel { border: 1px solid var(--rule); background: var(--cell); display: grid; }
+.panel-h { display: grid; grid-template-columns: 1fr auto; padding: 8px 10px; border-bottom: 1px solid var(--rule); }
+.panel-h b { font-size: 13px; font-weight: 600; }
+.panel-h span { font-size: 12px; color: var(--fg-3); }
+.route { height: 92px; border-bottom: 1px solid var(--rule); background:
+  linear-gradient(var(--rule) 1px, transparent 1px) 0 0 / 100% 23px,
+  linear-gradient(90deg, var(--rule) 1px, transparent 1px) 0 0 / 26px 100%; opacity: 1; }
+.route svg { width: 100%; height: 100%; display: block; }
+.stat3 { grid-template-columns: repeat(3, 1fr); border: 0; }
+.stat3 > * { display: grid; gap: 2px; padding: 8px 10px; border-bottom: 0; }
+.stat3 > *:last-child { border-right: 0; }
+.stat3 .digits { font-size: 21px; }
+.week { display: grid; grid-template-columns: repeat(7, 1fr); align-items: end; gap: 6px; height: 64px; padding: 8px 10px 0; }
+.week i { display: block; background: var(--rule-2); }
+.week i.on { background: var(--fg); }
+.weekdays { display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; padding: 4px 10px 8px; }
+.weekdays span { text-align: center; }
+.tabbar { display: grid; grid-template-columns: repeat(4, 1fr); border-top: 1px solid var(--rule); margin: 0 -12px; }
+.tabbar span { display: grid; place-items: center; padding: 10px 0 14px; position: relative; }
+.tabbar span.on .lab { color: var(--fg); }
+.tabbar span.on::before { content: ""; position: absolute; top: -1px; left: 30%; right: 30%; height: 2px; background: var(--fg); }
+
+/* ---------- SUMMARY ---------- */
+.summary { flex: 1; display: grid; grid-template-rows: auto auto auto auto auto 1fr; gap: 10px; padding: 6px 12px 12px; }
+.titlebar { display: grid; gap: 2px; border-bottom: 1px solid var(--rule); padding-bottom: 8px; }
+.titlebar b { font-size: 22px; font-weight: 700; line-height: 1.1; }
+.titlebar span { font-size: 12px; color: var(--fg-2); }
+.map { height: 128px; border: 1px solid var(--rule); background:
+  linear-gradient(var(--rule) 1px, transparent 1px) 0 0 / 100% 26px,
+  linear-gradient(90deg, var(--rule) 1px, transparent 1px) 0 0 / 26px 100%, var(--cell); position: relative; }
+.map svg { width: 100%; height: 100%; display: block; }
+.map .tag { position: absolute; left: 8px; bottom: 6px; }
+.sgrid { grid-template-columns: repeat(3, 1fr); }
+.sgrid > * { display: grid; gap: 3px; padding: 8px 9px; }
+.sgrid .digits { font-size: 21px; }
+.conf { display: inline-grid; grid-template-columns: repeat(3, 8px); gap: 2px; }
+.conf i { height: 4px; background: var(--rule-2); }
+.conf i.on { background: var(--fg-2); }
+.quality { border: 1px solid var(--rule); background: var(--cell); padding: 9px 10px; display: grid; gap: 7px; }
+.qrow { display: grid; grid-template-columns: 92px 1fr 34px; align-items: center; gap: 8px; font-size: 12px; color: var(--fg-2); }
+.qbar { height: 4px; background: var(--rule-2); position: relative; }
+.qbar i { position: absolute; inset: 0 auto 0 0; background: var(--ok); }
+.qrow .digits { font-size: 13px; justify-content: flex-end; color: var(--fg); }
+.btnrow { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; align-self: end; }
+.btn { height: 44px; border: 1px solid var(--rule-2); display: grid; place-items: center; }
+.btn.primary { background: var(--fg); }
+.btn.primary .lab { color: var(--bg); }
+.btn .lab { color: var(--fg); font-size: 7.5px; }
+
+/* ---------- ANALYSIS ---------- */
+.analysis { flex: 1; display: grid; grid-template-rows: auto auto auto auto 1fr; gap: 10px; padding: 6px 12px 12px; }
+.styleh { display: grid; grid-template-columns: 1fr auto; align-items: end; border-bottom: 1px solid var(--rule); padding-bottom: 8px; }
+.styleh b { font-size: 22px; font-weight: 700; line-height: 1.05; }
+.traits { border: 1px solid var(--rule); background: var(--cell); }
+.trait { display: grid; grid-template-columns: 96px 1fr 40px; align-items: center; gap: 10px; padding: 8px 10px; border-bottom: 1px solid var(--rule); }
+.trait:last-child { border-bottom: 0; }
+.trait > span:first-child { font-size: 12.5px; color: var(--fg-2); }
+.scale { height: 8px; display: grid; grid-template-columns: repeat(20, 1fr); gap: 2px; }
+.scale i { background: var(--rule-2); }
+.scale i.on { background: var(--fg); }
+.trait .digits { font-size: 16px; justify-content: flex-end; }
+.timing { display: grid; grid-template-columns: 52fr 24fr 9fr 15fr; height: 10px; gap: 2px; }
+.timing i:nth-child(1) { background: var(--fg); } .timing i:nth-child(2) { background: var(--left); } .timing i:nth-child(3) { background: var(--right); } .timing i:nth-child(4) { background: var(--rule-2); }
+.tlegend { grid-template-columns: repeat(3, 1fr); border: 0; }
+.tlegend > * { display: grid; gap: 2px; padding: 6px 0 0; border: 0; }
+.tlegend .digits { font-size: 16px; }
+.cchart svg { width: 100%; height: 86px; display: block; }
+
+footer { border-top: 1px solid var(--wall-line); padding-top: 18px; color: var(--ink-2); max-width: 780px; font-size: 14px; display: grid; gap: 6px; }
+footer b { color: var(--ink); }
+@media (prefers-reduced-motion: reduce) { .dot { animation: none; } }
+</style>
+
+<div class="wrap">
+  <header class="top">
+    <div class="kicker">Ride Buddy · Mechanical · round 3</div>
+    <h1>Built like an instrument, not a web page</h1>
+    <p class="lede">The full redesign in the Mechanical typeface, laid out like a Gran Turismo telemetry screen: a fixed cell grid, hairline rules, one neutral white for focus and colour only for meaning (blue left lean, orange right lean, red recording, green OK). Watch the live screen: values change constantly, the layout never moves.</p>
+    <ul class="rules">
+      <li><b>Fixed slots</b>Every digit has its own cell; unused leading digits stay as faint placeholders.</li>
+      <li><b>Indicators, not words</b>Lean side and corner phase light up fixed segments instead of changing text.</li>
+      <li><b>One grid everywhere</b>The same cells, rules and labels on every screen, so the app reads as one instrument.</li>
+      <li><b>Colour means something</b>No decorative colour. If it is coloured, it is telling you something.</li>
+    </ul>
+  </header>
+
+  <div class="board">
+    <!-- LIVE -->
+    <div class="phone"><div class="screen">
+      <div class="sb"><span>10:42</span><span>62%</span></div>
+      <div class="live">
+        <div class="cellgrid status">
+          <div><span class="lab">Rec</span><span class="v"><span class="dot"></span><span class="digits" data-fmt="time" data-v="4323"></span></span></div>
+          <div><span class="lab">GPS</span><span class="v"><span class="bars"><i style="height:4px"></i><i style="height:7px"></i><i style="height:9px"></i><i style="height:11px" class="off"></i></span></span></div>
+          <div><span class="lab">Batt</span><span class="v"><span class="digits" data-fmt="int2" data-v="62"></span>%</span></div>
+          <div><span class="lab">Phone</span><span class="v">Pocket</span></div>
+        </div>
+        <div class="speedblk">
+          <span class="digits" id="speed" data-fmt="int3" data-v="64"></span>
+          <div class="side">
+            <div><div class="lab">km/h</div></div>
+            <div><div class="lab">G</div><span class="digits" id="g" data-fmt="g" data-v="0.42"></span></div>
+          </div>
+        </div>
+        <div class="lean">
+          <svg viewBox="0 0 276 132" aria-label="Lean angle instrument" id="leanSvg"></svg>
+        </div>
+        <div class="cellgrid leanread">
+          <div><span class="lab" style="color:var(--left)">Max L</span><span class="digits" id="maxL" data-fmt="deg" data-v="23" style="color:var(--left)"></span></div>
+          <div class="mid"><span class="lab hi">Lean</span><span class="digits" id="lean" data-fmt="deg" data-v="18"></span><span class="sidechip"><span class="l" id="chipL">L</span><span class="r on" id="chipR">R</span></span></div>
+          <div><span class="lab" style="color:var(--right)">Max R</span><span class="digits" id="maxR" data-fmt="deg" data-v="31" style="color:var(--right)"></span></div>
+        </div>
+        <div class="phase" id="phase"><span>Straight</span><span>Entry</span><span class="on">Apex</span><span>Exit</span></div>
+        <div class="cellgrid data">
+          <div><span class="lab">Distance <span class="unit">km</span></span><span class="digits" id="dist" data-fmt="dist" data-v="64.2"></span></div>
+          <div><span class="lab">Moving</span><span class="digits" data-fmt="hm" data-v="4323"></span></div>
+          <div><span class="lab">Corners</span><span class="digits" id="corn" data-fmt="int3" data-v="112"></span></div>
+          <div><span class="lab">Altitude <span class="unit">m</span></span><span class="digits" id="alt" data-fmt="int4" data-v="918"></span></div>
+        </div>
+        <div class="controls">
+          <div class="pausebtn" aria-label="Hold to pause"><i></i></div>
+          <div class="stopbtn" id="stop"><span class="lab">Hold to stop</span></div>
+        </div>
+      </div>
+    </div><div class="cap">Live ride</div></div>
+
+    <!-- HOME -->
+    <div class="phone"><div class="screen">
+      <div class="sb"><span>08:15</span><span>88%</span></div>
+      <div class="home">
+        <div class="brand"><b>RIDE BUDDY</b><span>Guerrilla 450</span></div>
+        <div class="startpanel">
+          <div class="go"><div><div class="lab">Ready</div><b>Start ride</b></div><div class="ring"><i></i></div></div>
+          <div class="cellgrid checks">
+            <div><span class="lab">GPS</span><span class="light"><i></i>Fix</span></div>
+            <div><span class="lab">Battery</span><span class="light"><i></i>OK</span></div>
+            <div><span class="lab">Background</span><span class="light"><i></i>Allowed</span></div>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-h"><b>Last ride · Nandi Hills</b><span>Sun</span></div>
+          <div class="route"><svg viewBox="0 0 276 92"><path d="M14 74 C44 30 76 84 108 50 S160 16 182 44 S232 76 262 22" fill="none" stroke="#f2f4f7" stroke-width="2"/><circle cx="14" cy="74" r="3.5" fill="#46d08a"/><rect x="258" y="18" width="8" height="8" fill="#f2f4f7"/></svg></div>
+          <div class="cellgrid stat3">
+            <div><span class="lab">Km</span><span class="digits" data-fmt="dist" data-v="82.4"></span></div>
+            <div><span class="lab">Moving</span><span class="digits" data-fmt="hm" data-v="7500"></span></div>
+            <div><span class="lab">Corners</span><span class="digits" data-fmt="int3" data-v="146"></span></div>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-h"><b>This week</b><span><span class="digits" data-fmt="int3" data-v="184"></span> km</span></div>
+          <div class="week"><i style="height:30%"></i><i class="on" style="height:70%"></i><i style="height:12%"></i><i style="height:2%"></i><i class="on" style="height:45%"></i><i style="height:8%"></i><i class="on" style="height:100%"></i></div>
+          <div class="weekdays"><span class="lab">M</span><span class="lab">T</span><span class="lab">W</span><span class="lab">T</span><span class="lab">F</span><span class="lab">S</span><span class="lab">S</span></div>
+        </div>
+        <div></div>
+        <div class="tabbar"><span class="on"><span class="lab">Ride</span></span><span><span class="lab">History</span></span><span><span class="lab">Progress</span></span><span><span class="lab">Setup</span></span></div>
+      </div>
+    </div><div class="cap">Home</div></div>
+
+    <!-- SUMMARY -->
+    <div class="phone"><div class="screen">
+      <div class="sb"><span>18:02</span><span>71%</span></div>
+      <div class="summary">
+        <div class="titlebar"><span class="lab">Ride summary</span><b>Nandi Hills loop</b><span>Sun 12 Oct · Guerrilla 450 · Pocket</span></div>
+        <div class="map"><svg viewBox="0 0 276 128"><path d="M16 104 C40 60 70 112 104 74 S156 26 180 58 S236 104 262 30" fill="none" stroke="#f2f4f7" stroke-width="2.2"/><circle cx="16" cy="104" r="4" fill="#46d08a"/><rect x="258" y="26" width="8" height="8" fill="#f2f4f7"/><circle cx="104" cy="74" r="3" fill="#ff3b4e"/><circle cx="180" cy="58" r="3" fill="#ff3b4e"/></svg><span class="lab tag">Route · braking points</span></div>
+        <div class="cellgrid sgrid">
+          <div><span class="lab">Distance</span><span class="digits" data-fmt="dist" data-v="82.4"></span><span class="conf"><i class="on"></i><i class="on"></i><i class="on"></i></span></div>
+          <div><span class="lab">Moving</span><span class="digits" data-fmt="hm" data-v="7500"></span><span class="conf"><i class="on"></i><i class="on"></i><i class="on"></i></span></div>
+          <div><span class="lab">Climb <span class="unit">m</span></span><span class="digits" data-fmt="int4" data-v="642"></span><span class="conf"><i class="on"></i><i class="on"></i><i></i></span></div>
+          <div><span class="lab">Max L</span><span class="digits" data-fmt="deg" data-v="38" style="color:var(--left)"></span><span class="conf"><i class="on"></i><i class="on"></i><i></i></span></div>
+          <div><span class="lab">Max R</span><span class="digits" data-fmt="deg" data-v="41" style="color:var(--right)"></span><span class="conf"><i class="on"></i><i class="on"></i><i></i></span></div>
+          <div><span class="lab">Corners</span><span class="digits" data-fmt="int3" data-v="146"></span><span class="conf"><i class="on"></i><i class="on"></i><i class="on"></i></span></div>
+        </div>
+        <div class="quality">
+          <div class="lab hi">Data quality</div>
+          <div class="qrow"><span>GPS coverage</span><span class="qbar"><i style="width:97%"></i></span><span class="digits" data-fmt="int3" data-v="97"></span></div>
+          <div class="qrow"><span>Sensor rate</span><span class="qbar"><i style="width:99%"></i></span><span class="digits" data-fmt="int3" data-v="99"></span></div>
+          <div class="qrow"><span>Recording gaps</span><span class="qbar"><i style="width:100%"></i></span><span class="digits" data-fmt="int3" data-v="0"></span></div>
+        </div>
+        <div class="btnrow"><div class="btn primary"><span class="lab">Riding analysis</span></div><div class="btn"><span class="lab">Corners</span></div></div>
+      </div>
+    </div><div class="cap">Ride summary</div></div>
+
+    <!-- ANALYSIS -->
+    <div class="phone"><div class="screen">
+      <div class="sb"><span>18:03</span><span>71%</span></div>
+      <div class="analysis">
+        <div class="styleh"><div><div class="lab">Bike riding analysis</div><b>Trail-braking<br>technician</b></div><span class="conf"><i class="on"></i><i class="on"></i><i></i></span></div>
+        <div class="traits" id="traits"></div>
+        <div class="panel"><div class="panel-h"><b>When you brake</b><span>146 corners</span></div>
+          <div style="padding:10px">
+            <div class="timing"><i></i><i></i><i></i><i></i></div>
+            <div class="cellgrid tlegend">
+              <div><span class="lab">Before turn-in</span><span class="digits" data-fmt="pct" data-v="52"></span></div>
+              <div><span class="lab" style="color:var(--left)">Trail</span><span class="digits" data-fmt="pct" data-v="24"></span></div>
+              <div><span class="lab" style="color:var(--right)">Mid-corner</span><span class="digits" data-fmt="pct" data-v="9"></span></div>
+            </div>
+          </div>
+        </div>
+        <div class="panel cchart"><div class="panel-h"><b>Lean per corner</b><span>L below · R above</span></div><svg viewBox="0 0 276 86" id="cchart"></svg></div>
+        <div></div>
+      </div>
+    </div><div class="cap">Riding analysis</div></div>
+  </div>
+
+  <footer>
+    <b>Next step</b>
+    <span>If this direction is right, I rebuild every screen of the app on this grid: live ride, home, history, summary, analysis, corners, progress, onboarding and settings. Tell me anything to change first: colours, what sits on the live screen, sizes. Values in the mockups are an example ride.</span>
+  </footer>
+</div>
+
+<script>
+(function () {
+  // ---- Fixed-slot number rendering: every format has a fixed number of cells. ----
+  function cells(str, lead) {
+    // lead: count of leading characters that are placeholder zeros (shown dimmed)
+    return str.split('').map(function (ch, i) {
+      var cls = ch === '.' || ch === ':' ? 'sep' : (i < lead ? 'dim' : '');
+      return '<span' + (cls ? ' class="' + cls + '"' : '') + '>' + ch + '</span>';
+    }).join('');
+  }
+  function pad(n, w) { var s = String(n); var lead = Math.max(0, w - s.length); return { s: '0'.repeat(lead) + s, lead: lead }; }
+  var FMT = {
+    int2: function (v) { var p = pad(Math.round(v), 2); return cells(p.s, p.lead); },
+    int3: function (v) { var p = pad(Math.round(v), 3); return cells(p.s, Math.min(p.lead, 2)); },
+    int4: function (v) { var p = pad(Math.round(v), 4); return cells(p.s, Math.min(p.lead, 3)); },
+    pct: function (v) { var p = pad(Math.round(v), 3); return cells(p.s, Math.min(p.lead, 2)) + '<span class="sep">%</span>'; },
+    deg: function (v) { var p = pad(Math.round(Math.abs(v)), 2); return cells(p.s, Math.min(p.lead, 1)) + '<span class="sep">°</span>'; },
+    g: function (v) { return cells(Math.min(9.99, Math.abs(v)).toFixed(2), 0); },
+    dist: function (v) { var w = Math.floor(v), p = pad(w, 3); return cells(p.s + '.' + Math.floor((v - w) * 10), Math.min(p.lead, 2)); },
+    time: function (v) { var h = Math.floor(v / 3600), m = Math.floor(v / 60) % 60, s = Math.floor(v % 60);
+      return cells(h + ':' + String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0'), 0); },
+    hm: function (v) { var h = Math.floor(v / 3600), m = Math.floor(v / 60) % 60; return cells(h + ':' + String(m).padStart(2, '0'), 0); },
+  };
+  function set(el, v) { el.dataset.v = v; el.innerHTML = FMT[el.dataset.fmt](v); }
+  document.querySelectorAll('.digits[data-fmt]').forEach(function (el) { set(el, parseFloat(el.dataset.v)); });
+
+  // ---- Lean instrument: semicircle 60° each side, ticks every 5°, numbers every 15°, peak markers. ----
+  var ns = 'http://www.w3.org/2000/svg', svg = document.getElementById('leanSvg');
+  var cx = 138, cy = 122, R = 108;
+  function el(n, a) { var e = document.createElementNS(ns, n); for (var k in a) e.setAttribute(k, a[k]); svg.appendChild(e); return e; }
+  function pt(deg, r) { var a = (deg - 90) * Math.PI / 180; return [cx + r * Math.cos(a), cy + r * Math.sin(a)]; }
+  for (var d = -60; d <= 60; d += 5) {
+    var big = d % 15 === 0, p1 = pt(d, R), p2 = pt(d, R - (big ? 11 : 6));
+    el('line', { x1: p1[0], y1: p1[1], x2: p2[0], y2: p2[1], stroke: d === 0 ? '#9ba4b0' : '#2a2f38', 'stroke-width': big ? 1.6 : 1 });
+    if (big && d !== 0) { var t = pt(d, R - 22); var tx = el('text', { x: t[0], y: t[1] + 3, fill: '#5f6874', 'font-size': 8.5, 'text-anchor': 'middle', 'font-family': 'Titillium Web', 'font-weight': 600 }); tx.textContent = Math.abs(d); }
+  }
+  var arcL = el('path', { fill: 'none', stroke: '#4fb3ff', 'stroke-width': 4 });
+  var arcR = el('path', { fill: 'none', stroke: '#ff8a3d', 'stroke-width': 4 });
+  var peakL = el('path', { fill: '#4fb3ff' });
+  var peakR = el('path', { fill: '#ff8a3d' });
+  var needle = el('g', {});
+  var ln = document.createElementNS(ns, 'line'); ln.setAttribute('x1', cx); ln.setAttribute('y1', cy); ln.setAttribute('x2', cx); ln.setAttribute('y2', cy - R + 4); ln.setAttribute('stroke', '#f2f4f7'); ln.setAttribute('stroke-width', 2); needle.appendChild(ln);
+  var hz = document.createElementNS(ns, 'line'); hz.setAttribute('x1', cx - 70); hz.setAttribute('y1', cy); hz.setAttribute('x2', cx + 70); hz.setAttribute('y2', cy); hz.setAttribute('stroke', '#f2f4f7'); hz.setAttribute('stroke-width', 1); hz.setAttribute('opacity', .5); needle.appendChild(hz);
+  el('circle', { cx: cx, cy: cy, r: 5, fill: '#050607', stroke: '#f2f4f7', 'stroke-width': 2 });
+  function arc(from, to, r) { var a = pt(from, r), b = pt(to, r); var large = Math.abs(to - from) > 180 ? 1 : 0; var sweep = to > from ? 1 : 0; return 'M' + a[0] + ' ' + a[1] + ' A' + r + ' ' + r + ' 0 ' + large + ' ' + sweep + ' ' + b[0] + ' ' + b[1]; }
+  function tri(deg) { var a = pt(deg, R + 2), b = pt(deg - 2.4, R + 10), c = pt(deg + 2.4, R + 10); return 'M' + a + 'L' + b + 'L' + c + 'Z'; }
+
+  // ---- Traits (fixed 20-step scales) ----
+  var traits = [['Braking', 78], ['Cornering', 71], ['Consistency', 64], ['Throttle', 69], ['Smoothness', 82]];
+  var tbox = document.getElementById('traits');
+  traits.forEach(function (t) {
+    var on = Math.round(t[1] / 5), segs = '';
+    for (var i = 0; i < 20; i++) segs += '<i' + (i < on ? ' class="on"' : '') + '></i>';
+    tbox.insertAdjacentHTML('beforeend', '<div class="trait"><span>' + t[0] + '</span><span class="scale">' + segs + '</span><span class="digits" data-fmt="int3" data-v="' + t[1] + '">' + FMT.int3(t[1]) + '</span></div>');
+  });
+
+  // ---- Corner chart ----
+  var cc = document.getElementById('cchart'), seed = 11;
+  function rnd() { seed = (seed * 9301 + 49297) % 233280; return seed / 233280; }
+  var ax = document.createElementNS(ns, 'line'); ax.setAttribute('x1', 8); ax.setAttribute('x2', 268); ax.setAttribute('y1', 43); ax.setAttribute('y2', 43); ax.setAttribute('stroke', '#2a2f38'); cc.appendChild(ax);
+  for (var c = 0; c < 46; c++) {
+    var v = (rnd() < .48 ? -1 : 1) * (10 + rnd() * 30), h = Math.abs(v) / 42 * 38;
+    var r = document.createElementNS(ns, 'rect');
+    r.setAttribute('x', 10 + c * 5.6); r.setAttribute('width', 3); r.setAttribute('y', v > 0 ? 43 - h : 43); r.setAttribute('height', h);
+    r.setAttribute('fill', v > 0 ? '#ff8a3d' : '#4fb3ff'); cc.appendChild(r);
+  }
+
+  // ---- Simulated ride ----
+  var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  var E = function (id) { return document.getElementById(id); };
+  var maxL = 23, maxR = 31, dist = 64.2, sec = 4323, corners = 112, alt = 918, wasApex = false, hold = 0;
+  var phaseEls = E('phase').children;
+  function frame(t) {
+    var s = t / 1000;
+    var lean = 34 * Math.sin(s * 0.5) * (0.55 + 0.45 * Math.sin(s * 0.13));   // + = right
+    var speed = Math.max(0, 78 - Math.abs(lean) * 0.7 + 6 * Math.sin(s * 0.8) - (Math.sin(s * 0.05) > 0.96 ? 70 : 0));
+    var g = Math.abs(Math.tan(lean * Math.PI / 180)) + 0.05 * Math.abs(Math.sin(s * 1.9));
+    if (lean < 0) maxL = Math.max(maxL, Math.round(-lean)); else maxR = Math.max(maxR, Math.round(lean));
+    set(E('speed'), speed); set(E('g'), g); set(E('lean'), Math.abs(lean) < 1.5 ? 0 : lean);
+    set(E('maxL'), maxL); set(E('maxR'), maxR);
+    E('chipL').className = 'l' + (lean < -1.5 ? ' on' : ''); E('chipR').className = 'r' + (lean > 1.5 ? ' on' : '');
+    var a = Math.abs(lean), rising = Math.cos(s * 0.5) * Math.sign(lean) > 0;
+    var ph = a < 5 ? 0 : (a > 22 ? 2 : (rising ? 1 : 3));
+    for (var i = 0; i < 4; i++) phaseEls[i].className = i === ph ? 'on' : '';
+    if (ph === 2 && !wasApex) { corners++; set(E('corn'), corners); }
+    wasApex = ph === 2;
+    needle.setAttribute('transform', 'rotate(' + lean + ' ' + cx + ' ' + cy + ')');
+    arcL.setAttribute('d', lean < -0.5 ? arc(lean, 0, R + 5) : '');
+    arcR.setAttribute('d', lean > 0.5 ? arc(0, lean, R + 5) : '');
+    peakL.setAttribute('d', tri(-maxL)); peakR.setAttribute('d', tri(maxR));
+    if (!reduce) requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+  setInterval(function () {
+    sec += 1; dist += 0.02; alt += Math.round(Math.sin(sec / 9) * 2);
+    document.querySelectorAll('[data-fmt="time"]').forEach(function (e) { set(e, sec); });
+    set(E('dist'), dist); set(E('alt'), alt);
+    hold = (hold + 9) % 140; E('stop').style.setProperty('--hold', Math.min(100, hold) + '%');
+  }, 1000);
+})();
+</script>
