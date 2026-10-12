@@ -1,5 +1,6 @@
 package app.ridebuddy.core.estimation
 
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.sqrt
 
@@ -31,6 +32,20 @@ class SpeedFilter {
     private var p11 = 1.0
     private var consecutiveRejections = 0
     var initialised = false
+        private set
+
+    /** A first GNSS speed waiting for a second, agreeing one before the filter starts from it (audit H2). */
+    private var candidate = Double.NaN
+    private var candidateVar = 0.0
+
+    /** Accepted GNSS updates since the filter was (re)started from GNSS; ZUPT-started filters count as settled. */
+    private var updatesSinceInit = SETTLED_UPDATES
+
+    /**
+     * Times the filter was restarted because its start turned out wrong (forced acceptance within the first
+     * [SETTLED_UPDATES] updates). The pipeline marks the tick and drops maxima set before it.
+     */
+    var resetCount = 0
         private set
 
     val speedSd get() = sqrt(p00.coerceAtLeast(0.0))
@@ -105,7 +120,17 @@ class SpeedFilter {
      */
     fun gnssUpdate(measured: Double, variance: Double, delayS: Double, imuDeltaV: Double): Boolean {
         if (!initialised) {
+            // Never start from one unconfirmed fix: recording often starts while already riding, and the first fix
+            // after a cold start is the least reliable (audit H2). Two consecutive fixes must agree.
+            val agree = !candidate.isNaN() && abs(measured - candidate) <= MAX_INIT_DISAGREEMENT + 3 * sqrt(variance + candidateVar)
+            if (!agree) {
+                candidate = measured
+                candidateVar = variance
+                return false
+            }
             initialise(measured, variance)
+            candidate = Double.NaN
+            updatesSinceInit = 1
             return true
         }
         val (z, h1) = when (mode) {
@@ -120,6 +145,14 @@ class SpeedFilter {
         if (nis > NIS_GATE) {
             consecutiveRejections++
             if (consecutiveRejections < FORCE_AFTER) return false
+            if (updatesSinceInit < SETTLED_UPDATES) {
+                // Still settling and every new fix disagrees: the start itself was wrong. Restart from the new fix.
+                initialise(measured, variance)
+                consecutiveRejections = 0
+                updatesSinceInit = 1
+                resetCount++
+                return true
+            }
             r *= 4.0
             if (mode == Mode.IMU_AIDED) {
                 p01 = 0.0
@@ -128,6 +161,7 @@ class SpeedFilter {
         }
         consecutiveRejections = 0
         scalarUpdate(innovation, h1, r)
+        if (updatesSinceInit < SETTLED_UPDATES) updatesSinceInit++
         return true
     }
 
@@ -135,6 +169,8 @@ class SpeedFilter {
     fun zeroVelocityUpdate(sigma: Double) {
         if (!initialised) {
             initialise(0.0, sigma * sigma)
+            candidate = Double.NaN
+            updatesSinceInit = SETTLED_UPDATES
             return
         }
         scalarUpdate(-v, 0.0, sigma * sigma)
@@ -170,11 +206,19 @@ class SpeedFilter {
         it.p00 = p00; it.p01 = p01; it.p11 = p11
         it.initialised = initialised
         it.consecutiveRejections = consecutiveRejections
+        it.candidate = candidate
+        it.candidateVar = candidateVar
+        it.updatesSinceInit = updatesSinceInit
+        it.resetCount = resetCount
     }
 
     companion object {
         const val NIS_GATE = 9.0
         const val FORCE_AFTER = 3
+        /** Two first fixes may differ by this much plus 3σ (≈ 1.2 s of hard acceleration) and still confirm each other. */
+        const val MAX_INIT_DISAGREEMENT = 6.0
+        /** A GNSS-started filter counts as settled after this many accepted updates. */
+        const val SETTLED_UPDATES = 10
         const val BIAS_RW = 0.005 // σ_b, m/s²/√s (estimate)
         const val JERK_PSD = 1.0 // m/s³/√Hz
         const val SINGER_TAU_S = 2.0

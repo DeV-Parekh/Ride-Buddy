@@ -23,6 +23,16 @@ class SustainedMax(private val windowTicks: Int) {
     var capAtMax = Confidence.HIGH
         private set
 
+    /** Forget the maximum (the values it came from were wrong, e.g. a speed filter that restarted). */
+    fun reset() {
+        values.clear()
+        sds.clear()
+        caps.clear()
+        max = Double.NaN
+        sdAtMax = Double.NaN
+        capAtMax = Confidence.HIGH
+    }
+
     fun add(value: Double, sd: Double, eligible: Boolean, cap: Confidence = Confidence.HIGH) {
         if (!eligible || value.isNaN()) {
             values.clear()

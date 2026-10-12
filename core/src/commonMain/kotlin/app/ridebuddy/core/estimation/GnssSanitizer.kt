@@ -16,6 +16,9 @@ internal object GnssSanitizer {
     const val MIN_ALT_M = -1_000.0
     const val MAX_ALT_M = 10_000.0
 
+    /** Doppler speeds above this (m/s) are dropped as receiver errors (audit H2). */
+    const val MAX_PLAUSIBLE_SPEED_MPS = 70.0
+
     /** Returns the fix with implausible optional fields cleared, or null when its position is unusable. */
     fun sanitize(f: GnssFix): GnssFix? {
         if (!f.lat.isFinite() || !f.lon.isFinite() || abs(f.lat) > 90.0 || abs(f.lon) > 180.0) return null
@@ -24,7 +27,8 @@ internal object GnssSanitizer {
             altMslM = altitude(f.altMslM),
             hAccM = nonNegative(f.hAccM),
             vAccM = nonNegative(f.vAccM),
-            speedMps = nonNegative(f.speedMps),
+            // No motorcycle on a public road reaches 70 m/s (252 km/h); such a Doppler speed is a receiver error.
+            speedMps = nonNegative(f.speedMps)?.takeIf { it <= MAX_PLAUSIBLE_SPEED_MPS },
             speedAccMps = nonNegative(f.speedAccMps),
             courseRad = f.courseRad?.takeIf { it.isFinite() },
             courseAccRad = nonNegative(f.courseAccRad),

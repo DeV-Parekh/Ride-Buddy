@@ -118,6 +118,7 @@ internal class RidePipeline(private val config: RideConfig) {
     var lastSpeedAcceptNs = Long.MIN_VALUE
         private set
     private var lastGnssFastNs = Long.MIN_VALUE
+    private var seenSpeedResets = 0
     private var gnssAccel = Double.NaN
     private var gnssAccelStampNs = Long.MIN_VALUE
     private var courseRateYaw = Double.NaN
@@ -443,6 +444,11 @@ internal class RidePipeline(private val config: RideConfig) {
         lastAImu = aImu
         if (speed.mode == SpeedFilter.Mode.IMU_AIDED) flags = flags or TickFlags.MODE_IMU
         if (speed.initialised) flags = flags or TickFlags.SPEED_VALID
+        if (speed.resetCount != seenSpeedResets) {
+            // The speed filter restarted (its start was wrong): a maximum set since then is not real (audit H2).
+            seenSpeedResets = speed.resetCount
+            extremes.speed.reset()
+        }
 
         // 5. Tick history (needed by the GNSS updates below).
         val vNow = max(0.0, speed.v)

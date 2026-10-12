@@ -76,6 +76,8 @@ object SpeedSmoother {
         }
         var fi = 0
         val sorted = fixes.filter { it.speedMps != null }.sortedBy { it.tNs }
+        var initTick = -1
+        var resets = 0
         for (k in 0 until n) {
             // Record the filtered state of the previous tick before predicting this one.
             if (k > 0) storeFiltered(r, k - 1, kf)
@@ -114,8 +116,18 @@ object SpeedSmoother {
                 val delayS = (tk - validNs) / 1e9
                 val dv = integral(trace, cum, bad, validNs, tk) ?: ((if (aImu[k].isNaN()) 0.0 else aImu[k]) * delayS)
                 val sigma = fix.speedAccMps?.takeIf { it.isFinite() && it > 0 }?.coerceAtLeast(0.1) ?: 0.5
+                val before = kf.initialised
                 kf.gnssUpdate(z, sigma * sigma, delayS, dv)
                 if (!r.valid[k] && kf.initialised) r.chainBreak[k] = true
+                if (!before && kf.initialised) initTick = k
+                if (kf.resetCount != resets) {
+                    // The filter restarted because its start was wrong (audit H2): the speeds since that start are not
+                    // trusted, so they are left out (no max speed, no distance from them) and the chain breaks here.
+                    resets = kf.resetCount
+                    if (initTick >= 0) for (j in initTick until k) r.valid[j] = false
+                    initTick = k
+                    r.chainBreak[k] = true
+                }
             }
             if (trace.has(k, TickFlags.STILL) && k % 10 == 0) kf.zeroVelocityUpdate(0.05)
         }
