@@ -429,3 +429,21 @@ Search snippets only (page not opened):
 - [XDA: GitHub Mobile downloads release assets](https://www.xda-developers.com/github-mobile-app-now-supports-browsing-downloading-releases/)
 - Android developer verification: [Android Authority timeline](https://www.androidauthority.com/android-sideloading-changes-timeline-3679204/), [first-wave rollout](https://androidauthority.com/android-sideloading-developer-verification-first-wave-rollout-3717921)
 - [Expo blog: EAS Workflows + GitHub Actions](https://expo.dev/blog/how-to-integrate-eas-workflows-with-github-actions) (context for the rejected EAS option)
+
+---
+
+## 9. Measured on GitHub (2026-10-12, first runs)
+
+| Workflow | Result | Wall time |
+|---|---|---|
+| db (PG 16 + 17) | green | ≈ 1 min |
+| worker | green | ≈ 2 min |
+| app-js, core, engine | green | ≈ 4–9 min |
+| android (build + release) | green on the 3rd run | build ≈ 39 min (unit tests ≈ 7 min, assembleRelease ≈ 28 min), release ≈ 15 s |
+
+- APK with arm64-v8a + armeabi-v7a: **111 MB** (estimate was 50–90 MB).
+- Run 1 failed in `:ride-engine:testReleaseUnitTest` (NoSuchMethodError, JDK 21 API in core; fixed with `-Xjdk-release=17`).
+  Run 2 died with **"No space left on device"** during `assembleRelease`; the job log was never finalised (404), the cause was in the
+  check-run annotations. Fixed with the free-disk step and `org.gradle.caching=false`.
+- Budget: ≈ 45 min billed per APK-producing push → ≈ 40 such pushes per month on the free 2,000 minutes. Use `[skip ci]` on intermediate
+  pushes; dropping armeabi-v7a would roughly halve the native compile time if minutes get tight.

@@ -4,8 +4,8 @@
 > should read this file first, then `docs/ARCHITECTURE.md` and `docs/CONTRACTS.md`.
 > Keep it updated at the end of every work session (see "How to update this file" at the bottom).
 
-**Last updated:** 2026-10-12 — Phase 1 complete. Phase 2 resumed: engine **rebuilt** (its sources had been lost, see §5b), app checks green,
-CI built and pushed. Next: get the APK job green on GitHub Actions, then audit + field test — see §5b "Resume here"
+**Last updated:** 2026-10-12 — Phase 1 complete. Phase 2: engine **rebuilt** (its sources had been lost, see §5b), all CI green,
+**first installable APK published** (`internal-latest`, 0.2.3). Next: founder installs it and runs the field tests; adversarial audit — see §5b
 **Working branch:** `claude/lucid-pasteur-2ybaz7` (continues `claude/eager-ride-r298wf`; repo `DeV-Parekh/Ride-Buddy`, private).
 Any `claude/**` branch and `main` trigger CI.
 **Founder:** GitHub `DeV-Parekh` — rides a Royal Enfield Guerrilla 450 (2026), phone POCO X5 Pro 5G (Xiaomi HyperOS), Windows 11 laptop
@@ -72,7 +72,7 @@ These technologies are also the right choice at full budget — scaling means up
 |---|---|---|
 | 0 | Market, competitor, monetization & tech research | ✅ Done — `reports/Ride Buddy market and tech analysis.md`, notes in `research_notes/` |
 | **1** | `/core` engine, `/backend/worker`, `/backend/db`, architecture + contracts | ✅ Done (all tests green locally; nothing deployed) — see §5 |
-| 2 | Android ride-engine + Expo app shell + GitHub Actions APK build | 🔄 Engine + app + CI built; first CI runs pending; audit + phone test not done — see §5b |
+| 2 | Android ride-engine + Expo app shell + GitHub Actions APK build | 🔄 Built, all CI green, APK 0.2.3 published; audit + phone test not done — see §5b |
 | 3 | Group ride UI, crash/SOS flow, analysis screens (style card, corners, progress, group style cards) | ⏳ |
 | 4 | OBD Bike Health UI, DTC explanations, trends, garage report; enable flag after real-bike validation | ⏳ |
 | Later | iOS engine (Swift + KMP iOS targets), trip planning, Pro tier, hardware | ⏳ |
@@ -108,15 +108,16 @@ Exit criteria per phase are in ARCHITECTURE §9.
 | Core | ✅ | `cd core && ./gradlew check` → 153 tests, 0 failures |
 | Engine (`app/modules/ride-engine`) | ✅ built, ⏳ not audited | `gradle -p app/modules/ride-engine/verify check` → 31 JUnit tests pass (simulated 35-min ride with rollover and a killed + recovered ride both **equal their replay**; logic, session, OBD transcripts); Android code typechecks against API 35, Expo module against stubs, no warnings; API-29 report reviewed. TS wrapper/schemas/plugin tests pass in Jest |
 | App (`app/`) | ✅ checks green, ⏳ not audited | `npm run typecheck`, `npm run lint`, `npx jest --ci` → 15 suites, 126 tests pass. A real `npx expo prebuild` applies the engine plugin (core repo, `:engine` guard, largeHeap) and the signing plugin; autolinking finds `:ride-engine` |
-| CI | ✅ built, 🔄 first runs on GitHub | `.github/workflows/{core,engine,worker,db,app-js,android}.yml`; actionlint + zizmor clean. Internal test key in `app/credentials/` (TEST-ONLY), `app/plugins/withInternalSigning.js` (+ Jest). Docs: `docs/BUILD.md`, `docs/INSTALL_ANDROID.md` |
-| Gradle Android build, APK | ⏳ **not verified** | Only possible on GitHub Actions (no Android SDK in the session) |
+| CI | ✅ all six workflows green on GitHub | `.github/workflows/{core,engine,worker,db,app-js,android}.yml`; actionlint + zizmor clean. Internal test key in `app/credentials/` (TEST-ONLY), `app/plugins/withInternalSigning.js` (+ Jest). Docs: `docs/BUILD.md`, `docs/INSTALL_ANDROID.md` |
+| Gradle Android build, APK | ✅ green on GitHub Actions (run 38233464088) | `:ride-engine:testReleaseUnitTest` passes in the real AGP build; release APK signed with the internal key (apksigner SHA-256 checked), `com.ridebuddy.app` versionCode 103, **111 MB** (arm64-v8a + armeabi-v7a), build job ≈ 39 min. Published as `internal-latest` → `RideBuddy-internal.apk` |
+| CI findings fixed | ✅ | (1) **Pause crashed below Android 15**: core bound `ArrayList.addLast` to the JDK 21 API → core and engine now compile with `-Xjdk-release=17`. (2) Runner **out of disk** in the native build → free-disk step, no local build cache |
 | Audit + fix (engine, app, CI) | ⏳ Not started | — |
 | On a phone | ⏳ Not started | Field protocol PHASE2_PLAN §5.2 |
 
 ### To resume (any Claude session/account)
 1. Read `CLAUDE.md`, this file, `docs/PHASE2_PLAN.md`, `docs/BUILD.md`.
-2. Check the GitHub Actions runs of the newest commit (GitHub MCP tools: `actions_list` / `get_job_logs`). Fix until `android.yml` is green
-   and `internal-latest` holds `RideBuddy-internal.apk`.
+2. Check the GitHub Actions runs of the newest commit (`gh run list -R DeV-Parekh/Ride-Buddy` works in the session; job logs via the GitHub
+   MCP `get_job_logs`, or `gh api …/check-runs/<job>/annotations` when a runner died). Keep `android.yml` green.
 3. Adversarial audit of engine, app and CI → fix → regression tests (CLAUDE.md working rules).
 4. Founder installs the APK (docs/INSTALL_ANDROID.md) and runs F0 (self-check) and F1 (30-min pocket ride); send debug bundles.
 5. Update this file (§4, §5, §5b, §6, §10) and commit.
@@ -173,6 +174,7 @@ Gradle 8.14 is at `/opt/gradle`.
 | 2026-10-05 | Research report, architecture & contracts, Phase 1 modules built and audited (worker, db done; core finishing). This status file created. |
 | 2026-10-05 | Core audit fixes finished. Integration review: cross-module fixture (core → DB RPCs), Worker raw-upload consent gate, contracts v1.6, ARCHITECTURE budget/testing refreshed. Phase 1 done. |
 | 2026-10-05 | Phase 2 started: plan + research done, engine ~80 % and app ~60 % built, CI not started. **Paused** (credits). Core tests re-verified green at pause. See §5b. |
+| 2026-10-12 | First APK: all six workflows green; fixed a pause crash on Android < 15 (JDK 21 API in core) and runner disk exhaustion. `internal-latest` 0.2.3 published (111 MB, ≈ 39 min build ≈ 40 of the 2,000 free minutes/month). |
 | 2026-10-12 | Resumed on `claude/lucid-pasteur-2ybaz7`. Found the engine Kotlin sources were never committed (gitignore) → rule fixed, engine rebuilt and tested (31 JVM tests, Android/Expo typecheck). App lint fixed (126 Jest tests green). CI workflows, internal signing key + plugin, BUILD/INSTALL docs added and pushed. |
 
 ---
