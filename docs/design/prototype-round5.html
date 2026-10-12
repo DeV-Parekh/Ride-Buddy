@@ -1,0 +1,668 @@
+<title>Ride Buddy Prototype</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Michroma&family=Titillium+Web:wght@400;600;700&display=swap">
+<style>
+/* Layout: a studio with one working phone in the middle (tap through it), theme chips and demo triggers on the left,
+   motion notes on the right. Stacks to one column on phones. The prototype carries its own themes; the page is dark. */
+@property --acc { syntax: "<color>"; inherits: true; initial-value: #ff7a1a; }
+@property --bg { syntax: "<color>"; inherits: true; initial-value: #0f0f11; }
+@property --bg2 { syntax: "<color>"; inherits: true; initial-value: #17171a; }
+@property --fg { syntax: "<color>"; inherits: true; initial-value: #f4f3f0; }
+:root {
+  --wall: #0b0b0c; --wall-line: #232327; --ink: #ecebe8; --ink-2: #a3a19c; --ink-3: #6e6c68;
+  --f-num: "Titillium Web", "Segoe UI", sans-serif;
+  --f-lab: "Michroma", "Segoe UI", sans-serif;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html, body { background: var(--wall); color: var(--ink); }
+body { margin: 0; font-family: var(--f-num); font-size: 15px; line-height: 1.55; padding-inline: 20px; padding-block: 26px 64px; }
+.wrap { max-width: 1240px; margin: 0 auto; display: grid; gap: 28px; }
+header.top { display: grid; gap: 10px; max-width: 820px; }
+.kicker { font-family: var(--f-lab); font-size: 10px; letter-spacing: .2em; text-transform: uppercase; color: var(--ink-3); }
+h1 { margin: 0; font-weight: 700; font-size: clamp(30px, 5vw, 50px); line-height: 1.03; text-wrap: balance; }
+.lede { margin: 0; color: var(--ink-2); max-width: 72ch; }
+.studio { display: grid; grid-template-columns: minmax(0, 260px) auto minmax(0, 300px); gap: 34px; align-items: start; justify-content: center; }
+@media (max-width: 1000px) { .studio { grid-template-columns: minmax(0, 1fr); justify-items: center; } .side { width: 100%; max-width: 380px; } }
+.side { display: grid; gap: 18px; }
+.side h2 { margin: 0; font-family: var(--f-lab); font-size: 9px; letter-spacing: .2em; text-transform: uppercase; color: var(--ink-3); font-weight: 400; }
+.themes { display: grid; gap: 8px; }
+.tchip { display: grid; grid-template-columns: 34px 1fr; gap: 10px; align-items: center; background: transparent; border: 1px solid var(--wall-line); color: var(--ink); padding: 8px 10px; cursor: pointer; text-align: left; font-family: var(--f-num); transition: border-color .2s; }
+.tchip:hover { border-color: #3a3a40; }
+.tchip[aria-pressed="true"] { border-color: var(--ink); }
+.tchip:focus-visible, .demo:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.tchip .sw { height: 26px; display: grid; grid-template-columns: 1fr 1fr; transform: skewX(-12deg); overflow: hidden; }
+.tchip b { font-size: 14px; display: block; line-height: 1.2; }
+.tchip span.d { font-size: 12px; color: var(--ink-2); }
+.demos { display: grid; gap: 8px; }
+.demo { font-family: var(--f-lab); font-size: 8.5px; letter-spacing: .16em; text-transform: uppercase; background: transparent; color: var(--ink); border: 1px solid var(--wall-line); padding: 11px 10px; cursor: pointer; text-align: left; }
+.demo:hover { border-color: #3a3a40; }
+.notes { display: grid; gap: 12px; }
+.notes div { border-top: 1px solid var(--wall-line); padding-top: 8px; font-size: 13.5px; color: var(--ink-2); }
+.notes b { color: var(--ink); display: block; font-size: 14px; }
+
+/* ================= PHONE ================= */
+.phone { width: 330px; max-width: 100%; }
+.screen {
+  --bg: #0f0f11; --bg2: #17171a; --line: #29292e; --line2: #3a3a41; --fg: #f4f3f0; --fg2: #a9a7a2; --fg3: #6f6d69;
+  --acc: #ff7a1a; --acc2: #ffc04d; --accInk: #160a00; --glow: rgba(255,122,26,.35); --safe: #ff3b47; --ok: #4fd18b;
+  position: relative; aspect-ratio: 330 / 700; border-radius: 38px; border: 9px solid #18181b; box-shadow: 0 0 0 1px #2c2c31, 0 40px 80px -40px #000;
+  background: var(--bg); color: var(--fg); overflow: clip; isolation: isolate;
+  transition: --acc .5s, --bg .5s, --bg2 .5s, --fg .5s;
+  user-select: none; -webkit-user-select: none; touch-action: manipulation;
+}
+.screen[data-theme="redline"] { --bg: #0c0b0c; --bg2: #161415; --line: #2a2628; --line2: #3c3638; --fg: #f6f3f2; --fg2: #ada6a4; --fg3: #726b69;
+  --acc: #ff2e44; --acc2: #ff8a5c; --accInk: #170204; --glow: rgba(255,46,68,.38); --safe: #ffd23f; --ok: #4fd18b; }
+.screen[data-theme="nitro"] { --bg: #070b16; --bg2: #0d1426; --line: #1a2440; --line2: #27345a; --fg: #eef3ff; --fg2: #9fb0d4; --fg3: #63739a;
+  --acc: #2f8bff; --acc2: #22e3ff; --accInk: #020a1a; --glow: rgba(47,139,255,.42); --safe: #ff4757; --ok: #3fe0a0; }
+.screen[data-theme="monsoon"] { --bg: #0a100f; --bg2: #111a18; --line: #1f2c29; --line2: #2c3e3a; --fg: #eef5f2; --fg2: #9fb6af; --fg3: #64807a;
+  --acc: #19d3a2; --acc2: #c8f169; --accInk: #01140e; --glow: rgba(25,211,162,.36); --safe: #ff4d5a; --ok: #c8f169; }
+.screen[data-theme="ladakh"] { --bg: #f1efe9; --bg2: #e6e3db; --line: #cfcbc0; --line2: #b3ae9f; --fg: #121316; --fg2: #3f4045; --fg3: #6a6862;
+  --acc: #1f5fd6; --acc2: #0f9bd8; --accInk: #ffffff; --glow: rgba(31,95,214,.25); --safe: #d6262f; --ok: #1f8a52; }
+.sb { position: absolute; top: 0; left: 0; right: 0; display: flex; justify-content: space-between; padding: 9px 20px 0; font-size: 11px; color: var(--fg3); z-index: 20; pointer-events: none; }
+
+.view { position: absolute; inset: 0; overflow: clip; padding: 30px 0 70px; display: flex; flex-direction: column; opacity: 0; pointer-events: none; transform: translateX(18px); transition: opacity .28s ease, transform .28s cubic-bezier(.2,.8,.2,1); }
+.view.full { padding-bottom: 0; }
+.view.on { opacity: 1; pointer-events: auto; transform: none; }
+.view.out { opacity: 0; transform: translateX(-18px); }
+[data-in] { opacity: 0; transform: translateY(10px); }
+.view.on [data-in] { animation: rise .45s cubic-bezier(.2,.8,.2,1) both; animation-delay: calc(var(--d, 0) * 70ms + 80ms); }
+@keyframes rise { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+
+.lab { font-family: var(--f-lab); font-size: 7.5px; letter-spacing: .2em; text-transform: uppercase; color: var(--fg3); white-space: nowrap; }
+.digits { display: inline-flex; font-weight: 700; line-height: 1; }
+.digits > span { display: inline-block; width: .56em; text-align: center; }
+.digits > span.sep { width: .28em; }
+.digits > span.dim { opacity: .22; }
+.drum { display: inline-flex; font-weight: 700; line-height: 1; height: 1em; overflow: hidden; }
+.drum > span { display: inline-block; width: .56em; height: 1em; overflow: hidden; position: relative; text-align: center; }
+.drum > span > i { display: block; font-style: normal; transition: transform 1.2s cubic-bezier(.2,.8,.2,1); }
+.drum > span > i > b { display: block; height: 1em; font-weight: 700; }
+.drum > span.sep { width: .28em; }
+.slant { transform: skewX(-12deg); }
+.slant > * { transform: skewX(12deg); }
+.chev { display: inline-flex; gap: 2px; }
+.chev i { width: 6px; height: 10px; background: currentColor; clip-path: polygon(0 0, 50% 0, 100% 50%, 50% 100%, 0 100%, 50% 50%); opacity: .3; animation: chev 1.2s infinite; }
+.chev i:nth-child(2) { animation-delay: .15s; } .chev i:nth-child(3) { animation-delay: .3s; }
+@keyframes chev { 0%, 100% { opacity: .25; } 40% { opacity: 1; } }
+
+/* tab bar */
+.tabbar { position: absolute; left: 0; right: 0; bottom: 0; height: 66px; display: grid; grid-template-columns: repeat(4, 1fr); background: var(--bg); border-top: 1px solid var(--line); z-index: 15; transition: transform .35s cubic-bezier(.2,.8,.2,1); }
+.tabbar.hide { transform: translateY(100%); }
+.tabbar button { background: none; border: 0; color: var(--fg3); display: grid; justify-items: center; align-content: center; gap: 5px; cursor: pointer; padding: 0; transition: color .2s; }
+.tabbar button svg { width: 19px; height: 19px; }
+.tabbar button .lab { color: inherit; font-size: 6.5px; }
+.tabbar button.on { color: var(--fg); }
+.tabbar button:focus-visible { outline: 2px solid var(--acc); outline-offset: -4px; }
+.tabind { position: absolute; top: -1px; height: 3px; width: calc(25% - 36px); left: 18px; background: var(--acc); transform: skewX(-20deg); transition: left .35s cubic-bezier(.2,.8,.2,1); box-shadow: 0 0 12px var(--glow); }
+
+/* speed-line wipe */
+.wipe { position: absolute; inset: -20%; z-index: 30; pointer-events: none; opacity: 0;
+  background: repeating-linear-gradient(-68deg, transparent 0 18px, var(--acc) 18px 21px, transparent 21px 46px, var(--fg) 46px 47px, transparent 47px 70px); }
+.wipe.go { animation: wipe .55s cubic-bezier(.5,0,.3,1); }
+@keyframes wipe { 0% { opacity: 0; transform: translateX(-60%); } 30% { opacity: .9; } 100% { opacity: 0; transform: translateX(60%); } }
+
+/* ================= BOOT ================= */
+#v-boot { justify-content: center; align-items: center; gap: 18px; background: radial-gradient(60% 40% at 50% 45%, var(--glow), transparent 70%), var(--bg); }
+.bootgauge { width: 200px; height: 200px; position: relative; }
+.bootgauge svg { width: 100%; height: 100%; }
+.bootgauge .needle { transform-origin: 100px 100px; transform: rotate(-120deg); }
+.boot-go .bootgauge .needle { animation: rev 1.6s cubic-bezier(.4,0,.2,1) forwards; }
+@keyframes rev { 0% { transform: rotate(-120deg); } 45% { transform: rotate(108deg); } 70% { transform: rotate(-40deg); } 100% { transform: rotate(-78deg); } }
+.bootword { font-family: var(--f-lab); font-size: 15px; letter-spacing: .5em; padding-left: .5em; opacity: 0; }
+.boot-go .bootword { animation: word .9s .5s cubic-bezier(.2,.8,.2,1) forwards; }
+@keyframes word { from { opacity: 0; letter-spacing: 1.2em; } to { opacity: 1; letter-spacing: .5em; } }
+.boottag { font-size: 12px; color: var(--fg2); opacity: 0; }
+.boot-go .boottag { animation: rise .5s 1.1s forwards; }
+.arcfill { stroke-dasharray: 0 400; }
+.boot-go .arcfill { animation: arc 1.6s cubic-bezier(.4,0,.2,1) forwards; }
+@keyframes arc { 0% { stroke-dasharray: 0 400; } 45% { stroke-dasharray: 330 400; } 70% { stroke-dasharray: 110 400; } 100% { stroke-dasharray: 60 400; } }
+
+/* ================= GARAGE ================= */
+.stage { position: relative; height: 320px; margin-top: -30px; padding-top: 30px; overflow: hidden;
+  background: radial-gradient(70% 55% at 28% 22%, rgba(255,255,255,.06), transparent 60%), radial-gradient(65% 45% at 55% 92%, var(--glow), transparent 70%); }
+.screen[data-theme="ladakh"] .stage { background: radial-gradient(70% 55% at 28% 22%, rgba(255,255,255,.7), transparent 60%), radial-gradient(65% 45% at 55% 92%, var(--glow), transparent 70%); }
+.odobg { position: absolute; left: 0; right: 0; top: 78px; text-align: center; font-size: 118px; opacity: .06; }
+.bikehead { position: absolute; top: 40px; left: 20px; right: 20px; display: flex; justify-content: space-between; align-items: start; z-index: 2; }
+.bikehead b { font-size: 30px; font-weight: 700; line-height: 1; letter-spacing: -.01em; }
+.bikehead small { display: block; font-size: 12px; color: var(--fg2); margin-top: 5px; }
+.bike { position: absolute; left: 6px; right: 6px; bottom: 34px; z-index: 1; }
+.bike svg { width: 100%; height: auto; display: block; }
+.bike g.lines { fill: none; stroke: var(--fg); stroke-width: 2.1; stroke-linecap: round; stroke-linejoin: round; }
+.bike g.lines .a { stroke: var(--acc); }
+.bike g.lines path, .bike g.lines circle { stroke-dasharray: 1; stroke-dashoffset: 1; }
+.view.on .bike g.lines path, .view.on .bike g.lines circle { animation: draw 1.3s cubic-bezier(.4,0,.2,1) forwards; animation-delay: calc(var(--k, 0) * 40ms + 150ms); }
+@keyframes draw { to { stroke-dashoffset: 0; } }
+.shadow { position: absolute; left: 14%; right: 14%; bottom: 28px; height: 10px; border-radius: 50%; background: radial-gradient(closest-side, rgba(0,0,0,.55), transparent); }
+.screen[data-theme="ladakh"] .shadow { background: radial-gradient(closest-side, rgba(0,0,0,.18), transparent); }
+.sweep { position: absolute; inset: 0; background: linear-gradient(100deg, transparent 38%, rgba(255,255,255,.08) 50%, transparent 62%); transform: translateX(-100%); z-index: 2; pointer-events: none; }
+.view.on .sweep { animation: sweep 5s 1.4s ease-in-out infinite; }
+@keyframes sweep { 0% { transform: translateX(-100%); } 30%, 100% { transform: translateX(100%); } }
+.odo { position: absolute; left: 20px; bottom: 8px; display: flex; gap: 8px; align-items: baseline; z-index: 2; }
+.odo .drum { font-size: 18px; }
+.gbody { padding: 10px 16px 0; display: grid; gap: 12px; }
+.ignite { position: relative; height: 62px; border: 0; padding: 0; background: var(--acc); color: var(--accInk); cursor: pointer; display: grid; grid-template-columns: 1fr auto; align-items: center; padding-inline: 20px 16px; font-family: var(--f-num);
+  clip-path: polygon(14px 0, 100% 0, calc(100% - 14px) 100%, 0 100%); box-shadow: 0 0 0 0 var(--glow); overflow: hidden; }
+.ignite b { font-size: 22px; font-weight: 700; text-align: left; position: relative; z-index: 1; }
+.ignite .hint { font-family: var(--f-lab); font-size: 7px; letter-spacing: .16em; position: relative; z-index: 1; display: flex; gap: 8px; align-items: center; }
+.ignite .fill { position: absolute; inset: 0; width: 0; background: var(--acc2); z-index: 0; }
+.ignite:focus-visible { outline: 2px solid var(--fg); outline-offset: 3px; }
+.ignite.holding { animation: shake .08s linear infinite; }
+@keyframes shake { 0% { transform: translateX(0); } 50% { transform: translateX(1px); } 100% { transform: translateX(-1px); } }
+.ready { display: flex; gap: 6px; }
+.ready span { font-size: 11.5px; color: var(--fg2); padding: 4px 9px; border: 1px solid var(--line); clip-path: polygon(5px 0, 100% 0, calc(100% - 5px) 100%, 0 100%); }
+.ready span i { display: inline-block; width: 5px; height: 5px; background: var(--ok); margin-right: 6px; vertical-align: 1px; transform: rotate(45deg); }
+.lastride { display: grid; grid-template-columns: 64px 1fr; gap: 12px; align-items: center; border-top: 1px solid var(--line); padding-top: 12px; }
+.lastride svg { width: 64px; height: 46px; }
+.lastride svg path { stroke: var(--acc); }
+.lastride b { font-size: 15px; font-weight: 600; display: block; line-height: 1.2; }
+.lastride span { font-size: 12px; color: var(--fg2); }
+.focus { display: grid; grid-template-columns: 44px 1fr; gap: 12px; align-items: center; border-top: 1px solid var(--line); padding-top: 12px; }
+.focus b { font-size: 14px; font-weight: 600; display: block; }
+.focus span { font-size: 12px; color: var(--fg2); }
+
+/* ================= LIVE ================= */
+#v-live { padding: 30px 18px 16px; }
+.rail { display: flex; justify-content: space-between; align-items: center; height: 30px; border-bottom: 1px solid var(--line); }
+.rail .rec { display: inline-flex; gap: 7px; align-items: center; font-size: 14px; font-weight: 600; }
+.rail .rec i { width: 8px; height: 8px; border-radius: 50%; background: var(--safe); animation: blink 1s steps(2) infinite; }
+@keyframes blink { 50% { opacity: .2; } }
+.dial svg { width: 100%; height: auto; display: block; }
+.leanread { display: flex; justify-content: center; align-items: baseline; gap: 6px; margin-top: -8px; }
+.leanread .side { font-size: 30px; font-weight: 700; width: 22px; text-align: center; color: var(--acc); }
+.leanread .digits { font-size: 70px; }
+.leanread .deg { font-size: 34px; font-weight: 700; }
+.speedband { display: grid; grid-template-columns: 1fr auto; align-items: end; border-top: 1px solid var(--line); padding-top: 8px; margin-top: 4px; }
+.speedband .digits { font-size: 50px; }
+.brk { height: 4px; margin-top: 6px; background: var(--line); position: relative; overflow: hidden; }
+.brk i { position: absolute; inset: 0; background: var(--acc); transform: scaleX(0); transform-origin: left; transition: transform .12s; }
+.phases { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; margin-top: 12px; }
+.phases span { height: 24px; display: grid; place-items: center; font-family: var(--f-lab); font-size: 6.5px; letter-spacing: .14em; color: var(--fg3); border: 1px solid var(--line2); clip-path: polygon(6px 0, 100% 0, calc(100% - 6px) 100%, 0 100%); transition: background .1s, color .1s; }
+.phases span.on { background: var(--acc); color: var(--accInk); border-color: var(--acc); }
+.ldist { display: flex; justify-content: space-between; align-items: end; border-top: 1px solid var(--line); margin-top: 12px; padding-top: 8px; }
+.ldist .digits { font-size: 30px; }
+.finishdemo { margin-top: auto; height: 46px; border: 1px dashed var(--line2); background: transparent; color: var(--fg2); font-family: var(--f-lab); font-size: 7.5px; letter-spacing: .16em; cursor: pointer; }
+
+/* ================= DONE ================= */
+#v-done .map { height: 310px; position: relative; margin-top: -30px; }
+#v-done .map svg { width: 100%; height: 100%; display: block; }
+#v-done .banner { position: absolute; left: 18px; right: 18px; top: 44px; }
+.flag { display: inline-flex; align-items: center; gap: 8px; background: var(--acc); color: var(--accInk); padding: 4px 12px; clip-path: polygon(6px 0, 100% 0, calc(100% - 6px) 100%, 0 100%); font-family: var(--f-lab); font-size: 7.5px; letter-spacing: .18em; transform: translateX(-120%); }
+.flag.in { transform: none; transition: transform .45s cubic-bezier(.2,.8,.2,1); }
+#v-done h3 { margin: 8px 0 0; font-size: 26px; font-weight: 700; line-height: 1.08; height: 2.16em; max-width: 13ch; overflow: hidden; }
+#v-done .sub { margin: 4px 0 0; font-size: 12.5px; color: var(--fg2); opacity: 0; transition: opacity .4s; }
+#v-done .sub.in { opacity: 1; }
+.flip { perspective: 900px; padding: 0 16px; margin-top: -58px; position: relative; z-index: 3; }
+.card3d { height: 124px; position: relative; transform-style: preserve-3d; transform: rotateY(180deg) scale(.92); transition: transform .8s cubic-bezier(.2,.8,.2,1); }
+.card3d.in { transform: rotateY(0) scale(1); }
+.face { position: absolute; inset: 0; backface-visibility: hidden; padding: 13px 15px; display: grid; align-content: space-between; clip-path: polygon(14px 0, 100% 0, 100% calc(100% - 14px), calc(100% - 14px) 100%, 0 100%, 0 14px); }
+.face.front { background: linear-gradient(135deg, color-mix(in srgb, var(--acc) 28%, var(--bg2)), var(--bg2) 70%); }
+.face.front::after { content: ""; position: absolute; inset: 0; background: linear-gradient(115deg, transparent 30%, rgba(255,255,255,.18) 45%, transparent 60%); transform: translateX(-100%); }
+.card3d.in .face.front::after { animation: sheen 1.2s .7s ease-out; }
+@keyframes sheen { to { transform: translateX(100%); } }
+.face.back { transform: rotateY(180deg); background: repeating-linear-gradient(-68deg, var(--bg2) 0 8px, var(--line) 8px 10px); }
+.face.front b { font-size: 22px; font-weight: 700; line-height: 1.05; }
+.face.front .lab { color: var(--fg); opacity: .8; }
+.face.front .meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--fg2); }
+.hl { display: grid; gap: 0; padding: 12px 16px 0; }
+.hl div { display: grid; grid-template-columns: 22px 1fr auto; gap: 8px; align-items: center; padding: 9px 0; border-bottom: 1px solid var(--line); font-size: 13.5px; opacity: 0; transform: translateX(-12px); transition: opacity .35s, transform .35s cubic-bezier(.2,.8,.2,1); }
+.hl div.in { opacity: 1; transform: none; }
+.hl div i { width: 14px; height: 14px; background: var(--acc); clip-path: polygon(0 0, 60% 0, 100% 50%, 60% 100%, 0 100%, 40% 50%); }
+.hl div b { font-weight: 600; }
+.hl div span { color: var(--acc); font-weight: 700; }
+.contbtn { margin: 14px 16px 16px; height: 48px; border: 1px solid var(--line2); background: transparent; color: var(--fg); font-family: var(--f-lab); font-size: 8px; letter-spacing: .18em; cursor: pointer; clip-path: polygon(10px 0, 100% 0, calc(100% - 10px) 100%, 0 100%); }
+
+/* ================= JOURNAL ================= */
+.vhead { padding: 10px 18px 12px; display: grid; gap: 3px; }
+.vhead b { font-size: 28px; font-weight: 700; line-height: 1; }
+.month { padding: 10px 18px 6px; display: flex; justify-content: space-between; align-items: baseline; border-top: 1px solid var(--line); }
+.month b { font-size: 14.5px; font-weight: 600; }
+.month span { font-size: 12px; color: var(--fg3); }
+.row { display: grid; grid-template-columns: 70px 1fr auto; gap: 12px; align-items: center; padding: 9px 18px; position: relative; }
+.row::before { content: ""; position: absolute; left: 0; top: 10px; bottom: 10px; width: 3px; background: var(--acc); transform: scaleY(0); transition: transform .2s; }
+.row:hover::before { transform: scaleY(1); }
+.row svg { width: 70px; height: 48px; }
+.row svg path { fill: none; stroke-width: 2; stroke-dasharray: 1; stroke-dashoffset: 1; }
+.view.on .row svg path { animation: draw 1s cubic-bezier(.4,0,.2,1) forwards; animation-delay: calc(var(--d, 0) * 90ms + 250ms); }
+.row b { font-size: 14.5px; font-weight: 600; display: block; line-height: 1.25; }
+.row span { font-size: 12px; color: var(--fg2); }
+.row .digits { font-size: 18px; }
+.row.new { background: linear-gradient(90deg, color-mix(in srgb, var(--acc) 14%, transparent), transparent); }
+.badge { font-family: var(--f-lab); font-size: 6px; letter-spacing: .16em; color: var(--accInk); background: var(--acc); padding: 2px 6px; margin-left: 6px; vertical-align: 2px; }
+
+/* ================= ATLAS ================= */
+#v-atlas canvas { display: block; width: 100%; height: 400px; margin-top: -30px; }
+.atlas-over { position: absolute; left: 18px; right: 18px; top: 40px; display: flex; justify-content: space-between; }
+.atlas-over b { font-size: 24px; font-weight: 700; display: block; line-height: 1; }
+.sheet { position: relative; margin-top: -16px; background: var(--bg); border-top: 1px solid var(--line2); padding: 12px 18px 0; display: grid; gap: 12px; clip-path: polygon(0 10px, 20px 0, 100% 0, 100% 100%, 0 100%); }
+.counters { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.counters .drum { font-size: 26px; }
+.stamps { display: flex; gap: 12px; }
+.stamp { width: 64px; height: 64px; border-radius: 50%; border: 1.6px dashed var(--acc); color: var(--acc); display: grid; place-items: center; text-align: center; padding: 6px; transform: scale(0) rotate(-40deg); }
+.view.on .stamp { animation: stamp .5s cubic-bezier(.2,1.4,.4,1) forwards; animation-delay: calc(var(--d) * 160ms + 900ms); }
+@keyframes stamp { to { transform: scale(1) rotate(var(--r)); } }
+.stamp.locked { border-color: var(--line2); color: var(--fg3); }
+.stamp b { font-family: var(--f-lab); font-size: 5.6px; letter-spacing: .1em; line-height: 1.3; font-weight: 400; display: block; }
+.stamp span { font-size: 10px; font-weight: 700; display: block; }
+
+/* ================= RIDER ================= */
+#v-rider { padding-inline: 16px; gap: 14px; }
+.cardzone { perspective: 900px; margin-top: 8px; }
+.licence { position: relative; padding: 16px; display: grid; gap: 10px; transform-style: preserve-3d; transition: transform .15s ease-out; background: linear-gradient(150deg, color-mix(in srgb, var(--acc) 26%, var(--bg2)) 0%, var(--bg2) 55%);
+  clip-path: polygon(16px 0, 100% 0, 100% calc(100% - 16px), calc(100% - 16px) 100%, 0 100%, 0 16px); }
+.licence .holo { position: absolute; inset: 0; pointer-events: none; background: radial-gradient(circle at var(--mx, 30%) var(--my, 20%), rgba(255,255,255,.22), transparent 45%), repeating-linear-gradient(115deg, rgba(255,255,255,.035) 0 3px, transparent 3px 9px); mix-blend-mode: soft-light; }
+.licence .top { display: flex; justify-content: space-between; align-items: start; }
+.licence b.style { font-size: 24px; font-weight: 700; line-height: 1.05; }
+.licence .traits { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; border-top: 1px solid color-mix(in srgb, var(--acc) 35%, transparent); padding-top: 8px; }
+.licence .traits .drum { font-size: 21px; }
+.licence .hist { font-size: 12px; color: var(--fg2); }
+.tests { display: grid; }
+.test { display: grid; grid-template-columns: 1fr auto; gap: 10px; align-items: center; padding: 10px 0; border-top: 1px solid var(--line); }
+.test b { font-size: 14.5px; font-weight: 600; display: block; }
+.test span { font-size: 12px; color: var(--fg2); }
+.medals { display: flex; gap: 9px; padding-right: 5px; }
+.medals i { width: 18px; height: 18px; border: 1.5px solid var(--line2); transform: rotate(45deg) scale(.4); opacity: .4; }
+.view.on .medals i { animation: medal .4s cubic-bezier(.2,1.5,.4,1) forwards; animation-delay: calc(var(--d) * 90ms + 500ms); }
+@keyframes medal { to { transform: rotate(45deg) scale(1); opacity: 1; } }
+.medals i.b { background: #b5794a; border-color: #d39a6b; }
+.medals i.s { background: #b8bcc2; border-color: #e1e3e6; }
+.medals i.g { background: #e0b03e; border-color: #f6d67a; box-shadow: 0 0 10px rgba(224,176,62,.5); }
+
+@media (prefers-reduced-motion: reduce) {
+  .view, .tabind, .tabbar { transition: none; }
+  .view.on [data-in], .view.on .bike g.lines path, .view.on .bike g.lines circle, .view.on .row svg path, .view.on .stamp, .view.on .medals i, .view.on .sweep, .chev i { animation: none; opacity: 1; transform: none; stroke-dashoffset: 0; }
+  .stamp { transform: rotate(var(--r)); }
+}
+</style>
+
+<div class="wrap">
+  <header class="top">
+    <div class="kicker">Ride Buddy · round 5 · working prototype</div>
+    <h1>Minimal, fast, a little bit game</h1>
+    <p class="lede">Tap through the phone: it boots like a game, the Start button is a hold-to-ignite, the riding screen moves with a simulated ride, finishing a ride plays the results reveal, and the map lights up. Switch themes on the left; the whole app recolours live.</p>
+  </header>
+
+  <div class="studio">
+    <aside class="side">
+      <div><h2>Theme</h2></div>
+      <div class="themes" id="themes">
+        <button class="tchip" type="button" data-t="ignition" aria-pressed="true"><span class="sw"><i style="background:#0f0f11"></i><i style="background:#ff7a1a"></i></span><span><b>Ignition</b><span class="d">Graphite, burnt orange. Warm and punchy.</span></span></button>
+        <button class="tchip" type="button" data-t="redline" aria-pressed="false"><span class="sw"><i style="background:#0c0b0c"></i><i style="background:#ff2e44"></i></span><span><b>Redline</b><span class="d">Black, racing red. Pure track mode.</span></span></button>
+        <button class="tchip" type="button" data-t="nitro" aria-pressed="false"><span class="sw"><i style="background:#070b16"></i><i style="background:#2f8bff"></i></span><span><b>Nitro</b><span class="d">Midnight blue, electric blue. Night rides.</span></span></button>
+        <button class="tchip" type="button" data-t="monsoon" aria-pressed="false"><span class="sw"><i style="background:#0a100f"></i><i style="background:#19d3a2"></i></span><span><b>Monsoon</b><span class="d">Deep green, jade. Ghats in the rain.</span></span></button>
+        <button class="tchip" type="button" data-t="ladakh" aria-pressed="false"><span class="sw"><i style="background:#f1efe9"></i><i style="background:#1f5fd6"></i></span><span><b>Ladakh Day</b><span class="d">Light, high contrast. Midday sun.</span></span></button>
+      </div>
+      <div><h2>Play a moment</h2></div>
+      <div class="demos">
+        <button class="demo" type="button" id="dBoot">Replay boot</button>
+        <button class="demo" type="button" id="dLive">Jump to riding screen</button>
+        <button class="demo" type="button" id="dDone">Finish a ride (results)</button>
+      </div>
+    </aside>
+
+    <div class="phone"><div class="screen" id="app" data-theme="ignition">
+      <div class="sb"><span>07:42</span><span>91%</span></div>
+
+      <!-- BOOT -->
+      <section class="view full" id="v-boot" aria-label="Boot">
+        <div class="bootgauge"><svg viewBox="0 0 200 200">
+          <path d="M42 152 A80 80 0 1 1 158 152" fill="none" stroke="var(--line2)" stroke-width="6" stroke-linecap="round"/>
+          <path class="arcfill" d="M42 152 A80 80 0 1 1 158 152" fill="none" stroke="var(--acc)" stroke-width="6" stroke-linecap="round"/>
+          <g class="needle"><path d="M97 100 L100 34 L103 100 Z" fill="var(--fg)"/></g>
+          <circle cx="100" cy="100" r="9" fill="var(--bg)" stroke="var(--fg)" stroke-width="2.5"/>
+        </svg></div>
+        <div class="bootword">RIDE BUDDY</div>
+        <div class="boottag">Your rides, read properly.</div>
+      </section>
+
+      <!-- GARAGE -->
+      <section class="view" id="v-garage" aria-label="Garage">
+        <div class="stage">
+          <div class="odobg drum" id="odobg"></div>
+          <div class="bikehead" data-in style="--d:0"><div><b>Shadow</b><small>Royal Enfield Guerrilla 450</small></div><span class="lab">Garage</span></div>
+          <div class="bike"><svg viewBox="0 0 420 230" aria-label="Your bike"><g class="lines">
+            <circle cx="92" cy="168" r="56" pathLength="1" style="--k:0"/><circle cx="92" cy="168" r="40" pathLength="1" style="--k:1" opacity=".55"/><circle cx="92" cy="168" r="7" pathLength="1" class="a" style="--k:2"/>
+            <circle cx="326" cy="168" r="56" pathLength="1" style="--k:0"/><circle cx="326" cy="168" r="40" pathLength="1" style="--k:1" opacity=".55"/><circle cx="326" cy="168" r="7" pathLength="1" class="a" style="--k:2"/>
+            <path d="M92 168 L196 150" pathLength="1" style="--k:3"/><path d="M150 158 L178 102" pathLength="1" class="a" style="--k:4;stroke-width:3"/>
+            <path d="M190 112 L246 112 L256 150 L232 172 L196 168 L182 140 Z" pathLength="1" style="--k:5"/>
+            <path d="M200 124 L238 124 M198 136 L242 136 M200 148 L236 148" pathLength="1" style="--k:6" opacity=".6"/>
+            <path d="M236 168 C210 186 160 190 128 184 L96 176" pathLength="1" style="--k:7;stroke-width:2.6"/>
+            <path d="M178 102 L276 84 L292 112 L256 150" pathLength="1" style="--k:6"/><path d="M196 112 L270 92" pathLength="1" style="--k:7"/>
+            <path d="M200 94 C206 70 236 60 264 64 C282 66 290 76 288 88 L276 94 Z" pathLength="1" class="a" style="--k:8"/>
+            <path d="M200 94 L140 98 C128 99 120 94 112 92 L106 96 L136 106 L180 104" pathLength="1" style="--k:9"/>
+            <path d="M110 92 L92 110 M84 112 L118 104" pathLength="1" style="--k:10"/>
+            <path d="M290 74 L326 168" pathLength="1" style="--k:9;stroke-width:3"/><path d="M300 74 L334 162" pathLength="1" style="--k:10" opacity=".6"/>
+            <circle cx="312" cy="76" r="15" pathLength="1" style="--k:11"/><circle cx="312" cy="76" r="8" pathLength="1" class="a" style="--k:12"/>
+            <path d="M282 60 L296 58 L306 46 M282 60 L270 54" pathLength="1" style="--k:12"/>
+            <path d="M292 132 C302 118 322 112 344 118" pathLength="1" style="--k:13"/><path d="M70 128 C82 116 104 112 124 118" pathLength="1" style="--k:13"/>
+          </g></svg></div>
+          <div class="shadow"></div>
+          <div class="sweep"></div>
+          <div class="odo" data-in style="--d:2"><span class="lab">Odo</span><span class="drum" id="odo"></span><span class="lab">km</span></div>
+        </div>
+        <div class="gbody">
+          <button class="ignite" type="button" id="ignite" data-in style="--d:3" aria-label="Hold to start ride"><span class="fill" id="igFill"></span><b>Start ride</b><span class="hint">Hold <span class="chev"><i></i><i></i><i></i></span></span></button>
+          <div class="ready" data-in style="--d:4"><span><i></i>GPS</span><span><i></i>Battery 91%</span><span><i></i>Background</span></div>
+          <div class="lastride" data-in style="--d:5"><svg viewBox="0 0 64 46"><path d="M4 38 C12 14 20 40 28 22 S44 6 50 18 S56 32 60 8" fill="none" stroke-width="2"/></svg><div><b>Sunday dawn · Nandi Hills</b><span>82 km · braking smoother than your last 3 Sundays</span></div></div>
+          <div class="focus" data-in style="--d:6"><svg viewBox="0 0 44 44" width="44" height="44"><circle cx="22" cy="22" r="18" fill="none" stroke="var(--line2)" stroke-width="4"/><circle cx="22" cy="22" r="18" fill="none" stroke="var(--acc)" stroke-width="4" stroke-dasharray="75 113" transform="rotate(-90 22 22)"/><text x="22" y="26" fill="var(--fg)" font-family="Titillium Web" font-weight="700" font-size="11" text-anchor="middle">2/3</text></svg><div><b>Focus: brake earlier into hairpins</b><span>2 of 3 ghat rides done</span></div></div>
+        </div>
+      </section>
+
+      <!-- LIVE -->
+      <section class="view full" id="v-live" aria-label="Riding">
+        <div class="rail"><span class="rec"><i></i><span class="digits" id="mov"></span></span><span class="lab" style="color:var(--fg2)">Pocket · GPS ✓</span></div>
+        <div class="dial"><svg viewBox="0 0 268 150" id="dial" aria-label="Lean angle"></svg></div>
+        <div class="leanread"><span class="side" id="side">R</span><span class="digits" id="lean"></span><span class="deg">°</span></div>
+        <div class="speedband"><div><span class="digits" id="spd"></span><div class="brk"><i id="brk"></i></div></div><span class="lab">km/h</span></div>
+        <div class="phases" id="phases"><span>Straight</span><span>Entry</span><span>Apex</span><span>Exit</span></div>
+        <div class="ldist"><span class="lab">Distance</span><span><span class="digits" id="ldist"></span> <span class="lab">km</span></span></div>
+        <button class="finishdemo" type="button" id="finish">Demo: stop and hold to finish</button>
+      </section>
+
+      <!-- DONE -->
+      <section class="view full" id="v-done" aria-label="Ride complete">
+        <div class="map"><svg viewBox="0 0 312 310" id="doneMap">
+          <g stroke="var(--line)" stroke-width="1"><path d="M0 70 H312 M0 140 H312 M0 210 H312 M0 280 H312 M70 0 V310 M150 0 V310 M230 0 V310"/></g>
+          <path d="M14 270 C44 240 54 280 86 248 S130 176 164 186 S206 228 228 196 S262 132 252 110 S274 78 298 70" fill="none" stroke="var(--line2)" stroke-width="8" stroke-linecap="round"/>
+          <path id="route" d="M14 270 C44 240 54 280 86 248 S130 176 164 186 S206 228 228 196 S262 132 252 110 S274 78 298 70" fill="none" stroke="var(--acc)" stroke-width="3.2" stroke-linecap="round" pathLength="100" stroke-dasharray="100" stroke-dashoffset="100"/>
+          <circle cx="14" cy="270" r="4.5" fill="var(--fg)"/><circle id="endDot" cx="298" cy="70" r="6" fill="var(--acc)" opacity="0"/>
+          <text x="22" y="292" fill="var(--fg3)" font-family="Michroma" font-size="6" letter-spacing="1">YELAHANKA</text>
+          <text x="196" y="58" fill="var(--fg3)" font-family="Michroma" font-size="6" letter-spacing="1">NANDI HILLS · 1,478 M</text>
+        </svg>
+          <div class="banner"><span class="flag" id="flag">Ride complete</span><h3 id="typed"></h3><p class="sub" id="dsub">82.4 km · 2 h 05 moving · 146 corners</p></div>
+        </div>
+        <div class="flip"><div class="card3d" id="card3d">
+          <div class="face front"><div class="lab">Your style · this ride</div><b>Trail-Braking Technician</b><div class="meta"><span>Medium confidence</span><span>was: Smooth &amp; Steady</span></div></div>
+          <div class="face back"></div>
+        </div></div>
+        <div class="hl" id="hl">
+          <div><i></i><b>Braking done before turn-in</b><span>52%</span></div>
+          <div><i></i><b>Smoother than your last 3 Sundays</b><span>+6</span></div>
+          <div><i></i><b>Corners stayed consistent all ride</b><span>no fade</span></div>
+        </div>
+        <button class="contbtn" type="button" id="cont">Continue to journal</button>
+      </section>
+
+      <!-- JOURNAL -->
+      <section class="view" id="v-journal" aria-label="Journal">
+        <div class="vhead" data-in style="--d:0"><span class="lab">Journal</span><b>Your rides</b></div>
+        <div class="month" data-in style="--d:1"><b>October 2026</b><span>4 rides · 312 km</span></div>
+        <div class="row new" data-in style="--d:2"><svg viewBox="0 0 70 48"><path pathLength="1" d="M4 40 C14 16 24 42 34 24 S52 6 58 20 S64 32 66 8" stroke="var(--acc)"/></svg><div><b>Sunday dawn · Nandi Hills<span class="badge">NEW</span></b><span>Trail-Braking Technician</span></div><span class="digits" data-f="dist" data-v="82.4"></span></div>
+        <div class="row" data-in style="--d:3"><svg viewBox="0 0 70 48"><path pathLength="1" d="M6 10 L24 14 L30 30 L52 34 L66 44" stroke="var(--fg2)"/></svg><div><b>Office run · ORR</b><span>Commute · smooth stops</span></div><span class="digits" data-f="dist" data-v="23.1"></span></div>
+        <div class="row" data-in style="--d:4"><svg viewBox="0 0 70 48"><path pathLength="1" d="M4 30 C12 6 20 46 30 22 C38 4 44 40 52 18 C58 4 64 30 66 12" stroke="var(--acc)"/></svg><div><b>Coorg → Bhagamandala</b><span>Trip · Western Ghats</span></div><span class="digits" data-f="dist" data-v="146.8"></span></div>
+        <div class="month" data-in style="--d:5"><b>September 2026</b><span>6 rides · 488 km</span></div>
+        <div class="row" data-in style="--d:6"><svg viewBox="0 0 70 48"><path pathLength="1" d="M6 40 C20 34 26 12 40 16 S58 38 66 10" stroke="var(--fg2)"/></svg><div><b>Monsoon evening · Hesaraghatta</b><span>Wet roads · early estimate</span></div><span class="digits" data-f="dist" data-v="41.0"></span></div>
+      </section>
+
+      <!-- ATLAS -->
+      <section class="view" id="v-atlas" aria-label="Atlas">
+        <canvas id="atlas" width="624" height="800"></canvas>
+        <div class="atlas-over" data-in style="--d:0"><div><span class="lab">Atlas · Karnataka</span><b>Roads you've ridden</b></div></div>
+        <div class="sheet">
+          <div class="counters">
+            <div><div class="lab">New road · 2026</div><span class="drum" id="cNew"></span> <span class="lab">km</span></div>
+            <div><div class="lab">Ghats ridden</div><span class="drum" id="cGhat"></span> <span class="lab">of 23</span></div>
+          </div>
+          <div class="stamps">
+            <div class="stamp" style="--d:0;--r:-8deg"><div><b>NANDI HILLS</b><span>1,478 m</span></div></div>
+            <div class="stamp" style="--d:1;--r:6deg"><div><b>AGUMBE GHAT</b><span>14 bends</span></div></div>
+            <div class="stamp locked" style="--d:2;--r:-3deg"><div><b>KHARDUNG LA</b><span>5,359 m</span></div></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIDER -->
+      <section class="view" id="v-rider" aria-label="Rider">
+        <div class="cardzone" data-in style="--d:0"><div class="licence" id="lic">
+          <div class="holo"></div>
+          <div class="top"><div><div class="lab" style="color:var(--acc)">Rider licence</div><b class="style">Trail-Braking<br>Technician</b></div>
+            <svg viewBox="0 0 60 40" width="60" height="40"><g fill="none" stroke="var(--acc)" stroke-width="1.5"><circle cx="13" cy="28" r="10"/><circle cx="47" cy="28" r="10"/><path d="M13 28 L28 25 L36 14 L44 14 L47 28 M28 25 L40 24 M36 14 L32 10 L26 11"/></g></svg></div>
+          <div class="traits"><div><div class="lab">Braking</div><span class="drum" id="tB"></span></div><div><div class="lab">Smooth</div><span class="drum" id="tS"></span></div><div><div class="lab">Steady</div><span class="drum" id="tC"></span></div></div>
+          <div class="hist">Since August · was <b style="color:var(--fg)">Late Hard Braker</b> in June</div>
+        </div></div>
+        <div class="tests">
+          <div class="lab" data-in style="--d:1">Licence tests · vs your own baseline</div>
+          <div class="test" data-in style="--d:2"><div><b>Smooth Stops</b><span>Ramp the brake on, don't stab it</span></div><div class="medals"><i class="b" style="--d:0"></i><i class="s" style="--d:1"></i><i class="g" style="--d:2"></i></div></div>
+          <div class="test" data-in style="--d:3"><div><b>Steady Arc</b><span>Hold one lean through the corner</span></div><div class="medals"><i class="b" style="--d:3"></i><i class="s" style="--d:4"></i><i style="--d:5"></i></div></div>
+          <div class="test" data-in style="--d:4"><div><b>Trail Release</b><span>Ease off the brake as you turn in</span></div><div class="medals"><i class="b" style="--d:6"></i><i style="--d:7"></i><i style="--d:8"></i></div></div>
+        </div>
+      </section>
+
+      <nav class="tabbar" id="tabbar" aria-label="Main">
+        <span class="tabind" id="tabind"></span>
+        <button type="button" data-v="garage" class="on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 10 L12 4 L21 10 V20 H3 Z"/><path d="M8 20 V14 H16 V20"/></svg><span class="lab">Garage</span></button>
+        <button type="button" data-v="journal"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M5 4 H17 A2 2 0 0 1 19 6 V20 H7 A2 2 0 0 1 5 18 Z"/><path d="M9 9 H15 M9 13 H15"/></svg><span class="lab">Journal</span></button>
+        <button type="button" data-v="atlas"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 6 L9 4 L15 6 L21 4 V18 L15 20 L9 18 L3 20 Z"/><path d="M9 4 V18 M15 6 V20"/></svg><span class="lab">Atlas</span></button>
+        <button type="button" data-v="rider"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4" y="5" width="16" height="14" rx="2"/><circle cx="10" cy="11" r="2.5"/><path d="M14 10 H18 M14 14 H18 M6.5 16 C7.5 14 12.5 14 13.5 16"/></svg><span class="lab">Rider</span></button>
+      </nav>
+      <div class="wipe" id="wipe"></div>
+    </div></div>
+
+    <aside class="side notes">
+      <div><h2>Motion, and why</h2></div>
+      <div><b>Boot</b>A rev sweep and the name settling in. Plays once at launch, about 2 seconds, never again that session.</div>
+      <div><b>Hold to ignite</b>Start fills like a rev as you hold, with haptic ticks. Can't be started by a pocket tap.</div>
+      <div><b>Speed-line wipe</b>Only on the two big moments: starting and finishing a ride.</div>
+      <div><b>Riding screen</b>Calm on purpose: the dial eases smoothly, nothing flashes. Energy lives around the ride, not during it.</div>
+      <div><b>Results reveal</b>Route draws, the flag slides in, your style card flips with a shine, highlights land one by one.</div>
+      <div><b>Rolling numbers</b>Odometer and scores roll on drums, so numbers feel mechanical and never jump the layout.</div>
+      <div><b>Atlas</b>Your roads draw themselves and burn through the fog; stamps thump down.</div>
+      <div><b>Licence card</b>Tilt it with your finger (or move the mouse over it): a holographic sheen follows.</div>
+    </aside>
+  </div>
+</div>
+
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var app = $('app');
+  var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  // ---------- numbers ----------
+  function cells(str, lead) { return str.split('').map(function (ch, i) { var c = (ch === '.' || ch === ':' || ch === ',') ? 'sep' : (i < lead ? 'dim' : ''); return '<span' + (c ? ' class="' + c + '"' : '') + '>' + ch + '</span>'; }).join(''); }
+  function pad(n, w) { var s = String(n); var l = Math.max(0, w - s.length); return { s: '0'.repeat(l) + s, l: l }; }
+  var F = {
+    int2: function (v) { var p = pad(Math.round(v), 2); return cells(p.s, Math.min(p.l, 1)); },
+    int3: function (v) { var p = pad(Math.round(v), 3); return cells(p.s, Math.min(p.l, 2)); },
+    dist: function (v) { var w = Math.floor(v), p = pad(w, 3); return cells(p.s + '.' + Math.floor((v - w) * 10 + 1e-6), Math.min(p.l, 2)); },
+    hm: function (v) { var h = Math.floor(v / 3600), m = Math.floor(v / 60) % 60; return cells(h + ':' + String(m).padStart(2, '0'), 0); },
+  };
+  document.querySelectorAll('[data-f]').forEach(function (e) { e.innerHTML = F[e.dataset.f](parseFloat(e.dataset.v)); });
+  // Drums: each digit is a column 0–9 that rolls to its value.
+  function drum(el, text) {
+    el.innerHTML = text.split('').map(function (ch) {
+      if (!/[0-9]/.test(ch)) return '<span class="sep">' + ch + '</span>';
+      var col = ''; for (var d = 0; d <= 9; d++) col += '<b>' + d + '</b>';
+      return '<span><i data-to="' + ch + '">' + col + '</i></span>';
+    }).join('');
+  }
+  function roll(el, delay) {
+    el.querySelectorAll('i[data-to]').forEach(function (c, k) {
+      c.style.transition = 'none'; c.style.transform = 'translateY(0)';
+      void c.offsetWidth;
+      c.style.transition = reduce ? 'none' : 'transform ' + (1.0 + k * .08) + 's cubic-bezier(.2,.8,.2,1) ' + (delay || 0) + 's';
+      c.style.transform = 'translateY(-' + c.dataset.to + 'em)';
+    });
+  }
+  drum($('odo'), '12,480'); drum($('odobg'), '12,480');
+  drum($('cNew'), '1,284'); drum($('cGhat'), '07');
+  drum($('tB'), '78'); drum($('tS'), '82'); drum($('tC'), '64');
+
+  // ---------- navigation ----------
+  var current = null, tabsFor = { garage: 0, journal: 1, atlas: 2, rider: 3 };
+  function show(name, opts) {
+    opts = opts || {};
+    var next = $('v-' + name);
+    if (current === next) return;
+    if (current) { var prev = current; prev.classList.remove('on'); prev.classList.add('out'); setTimeout(function () { prev.classList.remove('out'); }, 300); }
+    // restart entry animations
+    next.querySelectorAll('[data-in], .bike g.lines *, .row svg path, .stamp, .medals i, .sweep').forEach(function (e) { e.style.animation = 'none'; void e.offsetWidth; e.style.animation = ''; });
+    next.classList.add('on'); current = next;
+    var tab = tabsFor[name];
+    $('tabbar').classList.toggle('hide', tab === undefined);
+    if (tab !== undefined) {
+      document.querySelectorAll('#tabbar button').forEach(function (b, i) { b.classList.toggle('on', i === tab); });
+      $('tabind').style.left = 'calc(' + (tab * 25) + '% + 18px)';
+    }
+    if (opts.wipe && !reduce) { var w = $('wipe'); w.classList.remove('go'); void w.offsetWidth; w.classList.add('go'); }
+    if (name === 'garage') { roll($('odo'), .5); roll($('odobg'), .3); }
+    if (name === 'atlas') { atlasPlay(); roll($('cNew'), .6); roll($('cGhat'), .8); }
+    if (name === 'rider') { roll($('tB'), .3); roll($('tS'), .4); roll($('tC'), .5); }
+    if (name === 'done') reveal();
+    if (name === 'live') liveOn = true; else liveOn = false;
+  }
+  document.querySelectorAll('#tabbar button').forEach(function (b) { b.addEventListener('click', function () { show(b.dataset.v); }); });
+
+  // ---------- boot ----------
+  var bootTimer;
+  function boot() {
+    clearTimeout(bootTimer);
+    var v = $('v-boot'); v.classList.remove('boot-go'); void v.offsetWidth;
+    show('boot'); v.classList.add('boot-go');
+    bootTimer = setTimeout(function () { show('garage'); }, reduce ? 300 : 2300);
+  }
+  $('dBoot').addEventListener('click', boot);
+
+  // ---------- themes ----------
+  document.querySelectorAll('.tchip').forEach(function (b) {
+    b.addEventListener('click', function () {
+      app.dataset.theme = b.dataset.t;
+      document.querySelectorAll('.tchip').forEach(function (x) { x.setAttribute('aria-pressed', x === b ? 'true' : 'false'); });
+      if (current && current.id === 'v-atlas') atlasPlay(true);
+    });
+  });
+
+  // ---------- hold to ignite ----------
+  var ig = $('ignite'), fill = $('igFill'), holdStart = 0, holdRaf = 0;
+  function holdTick(t) {
+    var p = Math.min(1, (t - holdStart) / 900);
+    fill.style.width = (p * 100) + '%';
+    if (navigator.vibrate && Math.floor(p * 4) !== Math.floor(((t - 16) - holdStart) / 900 * 4)) { try { navigator.vibrate(8); } catch (e) {} }
+    if (p >= 1) { endHold(); show('live', { wipe: true }); return; }
+    holdRaf = requestAnimationFrame(holdTick);
+  }
+  function beginHold(e) { if (e) e.preventDefault(); holdStart = performance.now(); ig.classList.add('holding'); cancelAnimationFrame(holdRaf); holdRaf = requestAnimationFrame(holdTick); }
+  function endHold() { cancelAnimationFrame(holdRaf); ig.classList.remove('holding'); fill.style.transition = 'width .25s'; fill.style.width = '0'; setTimeout(function () { fill.style.transition = ''; }, 260); }
+  ig.addEventListener('pointerdown', beginHold);
+  ['pointerup', 'pointerleave', 'pointercancel'].forEach(function (ev) { ig.addEventListener(ev, function () { if (ig.classList.contains('holding')) endHold(); }); });
+  ig.addEventListener('keydown', function (e) { if ((e.key === ' ' || e.key === 'Enter') && !ig.classList.contains('holding')) beginHold(e); });
+  ig.addEventListener('keyup', function (e) { if (e.key === ' ' || e.key === 'Enter') endHold(); });
+  $('dLive').addEventListener('click', function () { show('live', { wipe: true }); });
+
+  // ---------- live ----------
+  var ns = 'http://www.w3.org/2000/svg', dial = $('dial'), cx = 134, cy = 136, R = 118;
+  function mk(n, a, p) { var e = document.createElementNS(ns, n); for (var k in a) e.setAttribute(k, a[k]); (p || dial).appendChild(e); return e; }
+  function pt(d, r) { var a = (d - 90) * Math.PI / 180; return [cx + r * Math.cos(a), cy + r * Math.sin(a)]; }
+  for (var d = -60; d <= 60; d += 5) {
+    var maj = d % 15 === 0, a1 = pt(d, R), a2 = pt(d, R - (maj ? 14 : 7));
+    mk('line', { x1: a1[0], y1: a1[1], x2: a2[0], y2: a2[1], stroke: 'var(--fg)', 'stroke-width': maj ? 2.4 : 1.4, opacity: maj ? 1 : .5 });
+    if (maj && d !== 0 && Math.abs(d) !== 60) { var tp = pt(d, R - 28); var tx = mk('text', { x: tp[0], y: tp[1] + 4, fill: 'var(--fg2)', 'font-size': 11, 'font-weight': 700, 'text-anchor': 'middle', 'font-family': 'Titillium Web' }); tx.textContent = Math.abs(d); }
+  }
+  var arcL = mk('path', { fill: 'none', stroke: 'var(--acc)', 'stroke-width': 5, 'stroke-linecap': 'round' });
+  var arcR = mk('path', { fill: 'none', stroke: 'var(--acc)', 'stroke-width': 5, 'stroke-linecap': 'round' });
+  var mL = mk('path', { fill: 'var(--acc)' }), mR = mk('path', { fill: 'var(--acc)' });
+  var wg = mk('g', {}); mk('path', { d: 'M' + (cx - 6) + ' ' + cy + ' L' + cx + ' ' + (cy - R + 2) + ' L' + (cx + 6) + ' ' + cy + ' Z', fill: 'var(--fg)' }, wg);
+  mk('circle', { cx: cx, cy: cy, r: 8, fill: 'var(--bg)', stroke: 'var(--fg)', 'stroke-width': 2 });
+  function arc(from, to, r) { var a = pt(from, r), b = pt(to, r); return 'M' + a[0] + ' ' + a[1] + ' A' + r + ' ' + r + ' 0 0 ' + (to > from ? 1 : 0) + ' ' + b[0] + ' ' + b[1]; }
+  function tri(deg) { var a = pt(deg, R + 3), b = pt(deg - 2.6, R + 13), c = pt(deg + 2.6, R + 13); return 'M' + a + 'L' + b + 'L' + c + 'Z'; }
+  var liveOn = false, lean = 0, maxL = 23, maxR = 31, shown = 64, held = 0, mov = 4323, dist = 64.2, last = 0;
+  var phs = $('phases').children;
+  function liveFrame(t) {
+    var dt = Math.min(64, t - last); last = t;
+    if (liveOn) {
+      var s = t / 1000;
+      var target = 36 * Math.sin(s * 0.48) * (0.55 + 0.45 * Math.sin(s * 0.12));
+      lean += (target - lean) * 0.18;
+      var sp = Math.max(0, 74 - Math.abs(lean) * 0.7 + 5 * Math.sin(s * 0.7));
+      if (Math.abs(sp - shown) >= 1) { held += dt; if (held > 400) { shown = Math.round(sp); held = 0; } } else held = 0;
+      if (lean < 0) maxL = Math.max(maxL, Math.round(-lean)); else maxR = Math.max(maxR, Math.round(lean));
+      $('spd').innerHTML = F.int3(shown);
+      $('lean').innerHTML = F.int2(Math.abs(lean) < 1.5 ? 0 : Math.abs(lean));
+      $('side').textContent = Math.abs(lean) < 1.5 ? '·' : (lean < 0 ? 'L' : 'R');
+      wg.setAttribute('transform', 'rotate(' + lean + ' ' + cx + ' ' + cy + ')');
+      arcL.setAttribute('d', lean < -0.5 ? arc(lean, 0, R + 5) : '');
+      arcR.setAttribute('d', lean > 0.5 ? arc(0, lean, R + 5) : '');
+      mL.setAttribute('d', tri(-maxL)); mR.setAttribute('d', tri(maxR));
+      var a = Math.abs(lean), rising = Math.cos(s * 0.48) * Math.sign(lean) > 0;
+      var ph = a < 5 ? 0 : (a > 24 ? 2 : (rising ? 1 : 3));
+      for (var i = 0; i < 4; i++) phs[i].className = i === ph ? 'on' : '';
+      $('brk').style.transform = 'scaleX(' + ((ph === 1 && rising) ? 1 : 0) + ')';
+    }
+    requestAnimationFrame(liveFrame);
+  }
+  requestAnimationFrame(liveFrame);
+  setInterval(function () { mov++; dist += 0.02; $('mov').innerHTML = F.hm(mov); $('ldist').innerHTML = F.dist(dist); }, 1000);
+  $('mov').innerHTML = F.hm(mov); $('ldist').innerHTML = F.dist(dist);
+  $('finish').addEventListener('click', function () { show('done', { wipe: true }); });
+  $('dDone').addEventListener('click', function () { show('done', { wipe: true }); });
+
+  // ---------- results reveal ----------
+  var timers = [], title = 'Sunday dawn · Nandi Hills';
+  function reveal() {
+    timers.forEach(clearTimeout); timers = [];
+    var route = $('route'), card = $('card3d'), hl = $('hl').children;
+    route.style.transition = 'none'; route.style.strokeDashoffset = 100; $('endDot').setAttribute('opacity', 0);
+    $('flag').classList.remove('in'); $('dsub').classList.remove('in'); card.classList.remove('in'); $('typed').textContent = '';
+    for (var i = 0; i < hl.length; i++) hl[i].classList.remove('in');
+    if (reduce) { route.style.strokeDashoffset = 0; $('endDot').setAttribute('opacity', 1); $('flag').classList.add('in'); $('typed').textContent = title; $('dsub').classList.add('in'); card.classList.add('in'); for (var j = 0; j < hl.length; j++) hl[j].classList.add('in'); return; }
+    timers.push(setTimeout(function () { route.style.transition = 'stroke-dashoffset 1.4s cubic-bezier(.4,0,.2,1)'; route.style.strokeDashoffset = 0; }, 350));
+    timers.push(setTimeout(function () { $('endDot').setAttribute('opacity', 1); $('flag').classList.add('in'); }, 1700));
+    for (var k = 1; k <= title.length; k++) (function (n) { timers.push(setTimeout(function () { $('typed').textContent = title.slice(0, n); }, 1850 + n * 30)); })(k);
+    timers.push(setTimeout(function () { $('dsub').classList.add('in'); }, 2650));
+    timers.push(setTimeout(function () { card.classList.add('in'); if (navigator.vibrate) { try { navigator.vibrate(30); } catch (e) {} } }, 2900));
+    for (var m = 0; m < hl.length; m++) (function (n) { timers.push(setTimeout(function () { hl[n].classList.add('in'); }, 3600 + n * 260)); })(m);
+  }
+  $('cont').addEventListener('click', function () { show('journal'); });
+
+  // ---------- atlas ----------
+  var cv = $('atlas'), g = cv.getContext('2d'), W = cv.width, H = cv.height;
+  var seed = 5; function rnd() { seed = (seed * 9301 + 49297) % 233280; return seed / 233280; }
+  var roads = [];
+  for (var r = 0; r < 28; r++) { var x = rnd() * W, y = rnd() * H, an = rnd() * Math.PI * 2, pts = [[x, y]]; for (var q = 0; q < 18; q++) { an += (rnd() - .5) * .9; x += Math.cos(an) * 36; y += Math.sin(an) * 36; pts.push([x, y]); } roads.push(pts); }
+  function line(a, b, n) { var o = []; for (var i = 0; i <= n; i++) o.push([a[0] + (b[0] - a[0]) * i / n, a[1] + (b[1] - a[1]) * i / n]); return o; }
+  var hw1 = [].concat(line([0, 470], [160, 450], 6), line([160, 450], [310, 400], 6), line([310, 400], [460, 330], 6), line([460, 330], [624, 280], 6));
+  var hw2 = [].concat(line([290, 0], [300, 180], 6), line([300, 180], [310, 400], 8));
+  var ridden = [hw1, hw2.slice(4), roads[3], roads[11], roads[17]];
+  function css(v) { return getComputedStyle(app).getPropertyValue(v).trim(); }
+  var atlasRaf = 0, atlasT0 = 0;
+  function poly(p, n, w, c, glow) { if (n < 2) return; g.beginPath(); g.moveTo(p[0][0], p[0][1]); for (var i = 1; i < n; i++) g.lineTo(p[i][0], p[i][1]); g.lineWidth = w; g.strokeStyle = c; g.lineCap = 'round'; g.lineJoin = 'round'; if (glow) { g.shadowColor = glow; g.shadowBlur = 12; } g.stroke(); g.shadowBlur = 0; }
+  function atlasDraw(p) {
+    var bg = css('--bg'), line2 = css('--line'), acc = css('--acc'), glow = css('--glow'), fg = css('--fg'), fg2 = css('--fg2');
+    g.fillStyle = bg; g.fillRect(0, 0, W, H);
+    roads.forEach(function (rd) { poly(rd, rd.length, 1.6, line2); }); poly(hw1, hw1.length, 3, line2); poly(hw2, hw2.length, 3, line2);
+    var lit = [];
+    ridden.forEach(function (rd) { var n = Math.max(0, Math.floor(rd.length * p)); for (var i = 0; i < n; i++) lit.push(rd[i]); });
+    // fog
+    var hexR = 17, hh = Math.sqrt(3) * hexR;
+    for (var row = 0; row * hh * .5 < H + hh; row++) for (var col = 0; col * hexR * 3 < W + hexR * 3; col++) {
+      var hx = col * hexR * 3 + (row % 2 ? hexR * 1.5 : 0), hy = row * hh * .5, best = 1e9;
+      for (var k = 0; k < lit.length; k += 2) { var dx = lit[k][0] - hx, dy = lit[k][1] - hy, dd = dx * dx + dy * dy; if (dd < best) best = dd; }
+      var dist = Math.sqrt(best), al = dist < 44 ? 0 : Math.min(.86, (dist - 44) / 100 * .86);
+      if (al <= 0) continue;
+      g.beginPath(); for (var s = 0; s < 6; s++) { var aa = Math.PI / 3 * s, px = hx + hexR * Math.cos(aa), py = hy + hexR * Math.sin(aa); if (s) g.lineTo(px, py); else g.moveTo(px, py); }
+      g.closePath(); g.globalAlpha = al; g.fillStyle = bg; g.fill(); g.globalAlpha = al * .45; g.strokeStyle = line2; g.lineWidth = 1; g.stroke(); g.globalAlpha = 1;
+    }
+    ridden.forEach(function (rd) { poly(rd, Math.floor(rd.length * p), 3.4, acc, glow); });
+    if (p > .95) [[460, 330, 'NANDI HILLS'], [160, 450, 'BENGALURU']].forEach(function (m) { g.fillStyle = fg; g.beginPath(); g.arc(m[0], m[1], 5.5, 0, 7); g.fill(); g.font = '15px Michroma, sans-serif'; g.fillStyle = fg2; g.fillText(m[2], m[0] + 11, m[1] - 9); });
+  }
+  function atlasPlay(instant) {
+    cancelAnimationFrame(atlasRaf);
+    if (instant || reduce) { atlasDraw(1); return; }
+    atlasT0 = performance.now();
+    (function step(t) { var p = Math.min(1, (t - atlasT0) / 1600); p = 1 - Math.pow(1 - p, 3); atlasDraw(p); if (p < 1) atlasRaf = requestAnimationFrame(step); })(atlasT0);
+  }
+
+  // ---------- licence tilt ----------
+  var lic = $('lic');
+  function tilt(e) {
+    var b = lic.getBoundingClientRect(), x = (e.clientX - b.left) / b.width, y = (e.clientY - b.top) / b.height;
+    lic.style.transform = 'rotateY(' + ((x - .5) * 18) + 'deg) rotateX(' + ((.5 - y) * 14) + 'deg)';
+    lic.style.setProperty('--mx', (x * 100) + '%'); lic.style.setProperty('--my', (y * 100) + '%');
+  }
+  lic.addEventListener('pointermove', tilt);
+  lic.addEventListener('pointerleave', function () { lic.style.transform = ''; });
+
+  boot();
+})();
+</script>
