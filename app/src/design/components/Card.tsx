@@ -2,7 +2,7 @@ import type { ReactNode } from 'react';
 import { Pressable, View, type StyleProp, type ViewStyle } from 'react-native';
 
 import { useTheme } from '../theme';
-import { radius, space } from '../tokens';
+import { radius, slant, space } from '../tokens';
 import { Text } from './Text';
 
 export function Card({
@@ -37,9 +37,12 @@ export function Card({
     title !== undefined || right !== undefined ? (
       <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: space.sm }}>
         {title !== undefined ? (
-          <Text variant="headline" style={{ flexShrink: 1 }} accessibilityRole="header">
-            {title}
-          </Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: space.xs, flexShrink: 1 }}>
+            <View style={{ width: 4, height: 16, backgroundColor: colors.accent, transform: [{ skewX: `${slant}deg` }] }} />
+            <Text variant="headline" style={{ flexShrink: 1 }} accessibilityRole="header">
+              {title}
+            </Text>
+          </View>
         ) : (
           <View />
         )}

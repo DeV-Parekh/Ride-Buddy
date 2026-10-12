@@ -2,7 +2,7 @@ import type { ReactNode } from 'react';
 import { Pressable, Switch, View } from 'react-native';
 
 import { useTheme } from '../theme';
-import { radius, space, touch } from '../tokens';
+import { radius, slant, space, touch } from '../tokens';
 import { Icon, type IconName } from './Icon';
 import { Text } from './Text';
 
@@ -23,9 +23,14 @@ export function Grid({ children }: { children: ReactNode[] }) {
   );
 }
 
-export function SectionHeader({ title, subtitle }: { title: string; subtitle?: string }) {
+export function SectionHeader({ title, subtitle, kicker }: { title: string; subtitle?: string; kicker?: string }) {
   return (
     <View style={{ gap: 2, marginTop: space.xs }}>
+      {kicker ? (
+        <Text variant="tag" tone="text3">
+          {kicker}
+        </Text>
+      ) : null}
       <Text variant="title" accessibilityRole="header">
         {title}
       </Text>
@@ -173,9 +178,9 @@ export function Segmented<T extends string>({
             accessibilityState={{ selected }}
             accessibilityLabel={o.label}
             testID={testID ? `${testID}-${o.value}` : undefined}
-            style={{ flex: 1, minHeight: height - 8, borderRadius: radius.sm, alignItems: 'center', justifyContent: 'center', backgroundColor: selected ? colors.accent : 'transparent', paddingHorizontal: space.xs }}
+            style={{ flex: 1, minHeight: height - 8, alignItems: 'center', justifyContent: 'center', backgroundColor: selected ? colors.accent : 'transparent', paddingHorizontal: space.xs, transform: [{ skewX: `${slant}deg` }] }}
           >
-            <Text variant="label" tone={selected ? 'onAccent' : 'text2'} weight="700" center>
+            <Text variant="label" tone={selected ? 'onAccent' : 'text2'} weight="700" center style={{ transform: [{ skewX: `${-slant}deg` }] }}>
               {o.label}
             </Text>
           </Pressable>
@@ -247,9 +252,9 @@ export function Bar({ ratio, color, height = 10, label }: { ratio: number; color
     <View
       accessible={label !== undefined}
       accessibilityLabel={label}
-      style={{ height, borderRadius: height / 2, backgroundColor: colors.surface2, overflow: 'hidden', borderWidth: colors.cardBorderWidth > 1 ? 1 : 0, borderColor: colors.border }}
+      style={{ height, borderRadius: 1, backgroundColor: colors.surface2, overflow: 'hidden', borderWidth: colors.cardBorderWidth > 1 ? 1 : 0, borderColor: colors.border }}
     >
-      <View style={{ width: `${r * 100}%`, height: '100%', backgroundColor: color ?? colors.accent, borderRadius: height / 2 }} />
+      <View style={{ width: `${r * 100}%`, height: '100%', backgroundColor: color ?? colors.accent, borderRadius: 1 }} />
     </View>
   );
 }

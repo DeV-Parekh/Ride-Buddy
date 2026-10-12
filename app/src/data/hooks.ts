@@ -51,6 +51,25 @@ export function useRidesInfinite(filter: { bikeId?: string | undefined; includeS
   });
 }
 
+/** Every ride's thumbnail route (newest first, at most 1,000 rides) for the Atlas. Self-checks are excluded. */
+export function useAtlasRoutes() {
+  const { rides } = useServices();
+  return useQuery({
+    queryKey: [...qk.rides, 'atlas'],
+    queryFn: async () => {
+      const out: { id: string; polyline: string }[] = [];
+      let before: string | undefined;
+      for (let i = 0; i < 10; i++) {
+        const page = await rides.listRides({ limit: 100, before });
+        for (const r of page.items) if (r.polyline) out.push({ id: r.id, polyline: r.polyline });
+        if (!page.nextCursor) break;
+        before = page.nextCursor;
+      }
+      return out;
+    },
+  });
+}
+
 export function useLastRide() {
   const { rides } = useServices();
   return useQuery({ queryKey: [...qk.rides, 'last'], queryFn: async () => (await rides.listRides({ limit: 1 })).items[0] ?? null });

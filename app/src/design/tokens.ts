@@ -230,7 +230,11 @@ export const fontFamily = fonts.body;
 
 /** 4-pt spacing grid. */
 export const space = { xxs: 4, xs: 8, sm: 12, md: 16, lg: 24, xl: 32, xxl: 48, xxxl: 64 } as const;
-export const radius = { sm: 8, md: 14, lg: 22, pill: 999 } as const;
+/** Tight, machined corners (design round 5); `pill` stays for round markers only. */
+export const radius = { sm: 4, md: 6, lg: 10, pill: 999 } as const;
+
+/** Racing-livery slant for primary actions, chips and indicators (deg). Content is counter-skewed so text stays upright. */
+export const slant = -10;
 
 /** Touch targets (dp): ≥ 48 everywhere, ≥ 64 on the live screen and for Start. */
 export const touch = { min: 48, ride: 64, start: 72 } as const;

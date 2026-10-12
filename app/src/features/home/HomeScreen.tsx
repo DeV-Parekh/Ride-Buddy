@@ -3,23 +3,24 @@ import { View } from 'react-native';
 
 import { shouldResurfaceGuide } from '@/analysis/batteryGuide';
 import { styleTitle } from '@/analysis/style';
-import { useConsents, useLastRide, useRideProfile, useSettings, useStats } from '@/data/hooks';
+import { useBikes, useConsents, useLastRide, useRideProfile, useSettings, useStats } from '@/data/hooks';
 import { Banner, Grid, Row } from '@/design/components/Layout';
 import { Button } from '@/design/components/Button';
 import { Card } from '@/design/components/Card';
 import { Chip } from '@/design/components/Chip';
 import { ConfidenceValue } from '@/design/components/ConfidenceValue';
-import { Icon } from '@/design/components/Icon';
+import { Odometer } from '@/design/components/Odometer';
 import { Screen } from '@/design/components/Screen';
 import { Text } from '@/design/components/Text';
 import { useTheme } from '@/design/theme';
-import { radius, space, touch } from '@/design/tokens';
+import { fonts, space, touch } from '@/design/tokens';
 import { useCapabilities, usePermissions, usePowerStatus, useStorageUsage } from '@/engine/hooks';
 import { isRecordingState, useLiveStore } from '@/engine/liveStore';
 import { displayMeasured } from '@/format/confidence';
 import { formatClock, formatDurationWords } from '@/format/time';
 import { formatDistance } from '@/format/units';
 import { RideCard } from '@/features/history/RideCard';
+import { BikeArt } from '@/features/garage/BikeArt';
 
 function startOfWeekIso(): string {
   const d = new Date();
@@ -29,7 +30,19 @@ function startOfWeekIso(): string {
   return d.toISOString();
 }
 
-/** Home (research §7.2): Start (or the ride-in-progress banner), readiness chips, last ride and this week. */
+/** Small Michroma kicker above a section. */
+function Kicker({ children }: { children: string }) {
+  return (
+    <Text variant="tag" tone="text3">
+      {children}
+    </Text>
+  );
+}
+
+/**
+ * Garage (design round 5, research §7.2): the rider's bike as the hero with the distance ridden on rolling drums,
+ * then Start (or the ride-in-progress banner), readiness chips, last ride and this week.
+ */
 export default function HomeScreen() {
   const router = useRouter();
   const { colors } = useTheme();
@@ -48,6 +61,10 @@ export default function HomeScreen() {
   const lastRide = useLastRide().data;
   const lastProfile = useRideProfile(lastRide?.id).data;
   const week = useStats({ from: startOfWeekIso() }).data;
+  const allTime = useStats({}).data;
+  const bikes = useBikes().data ?? [];
+  const bike = bikes.find((b) => b.isDefault) ?? bikes[0];
+  const ridden = formatDistance(allTime?.distanceM.value ?? 0, units);
   const consentOk = consents?.ride_recording?.granted === true;
 
   const resurface = shouldResurfaceGuide({
@@ -60,9 +77,33 @@ export default function HomeScreen() {
 
   return (
     <Screen testID="home">
-      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-        <Text variant="display">Ride Buddy</Text>
-        <Icon name="motorbike" size={32} tone="accent" />
+      <View style={{ marginHorizontal: -space.md, marginTop: -space.md, paddingTop: space.md, paddingHorizontal: space.md, overflow: 'hidden' }} testID="garage-stage">
+        {/* Huge faded distance behind the bike: texture, not information (the real value is below). */}
+        <Text
+          numberOfLines={1}
+          accessibilityElementsHidden
+          importantForAccessibility="no"
+          style={{ position: 'absolute', top: 64, left: 0, right: 0, textAlign: 'center', fontFamily: fonts.body, fontWeight: '700', fontSize: 120, lineHeight: 124, color: colors.text, opacity: 0.05 }}
+        >
+          {ridden.value}
+        </Text>
+        <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start' }}>
+          <View style={{ flex: 1 }}>
+            <Text variant="display" numberOfLines={1} accessibilityRole="header">
+              {bike ? (bike.nickname ?? bike.model) : 'Your garage'}
+            </Text>
+            <Text variant="label" tone="text2" weight="400" numberOfLines={1}>
+              {bike ? `${bike.make} ${bike.model}${bike.variant ? ` ${bike.variant}` : ''}` : 'Add your bike in Rider → Settings → Bikes'}
+            </Text>
+          </View>
+          <Kicker>Garage</Kicker>
+        </View>
+        <BikeArt height={176} />
+        <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: space.xs, paddingBottom: space.xs }}>
+          <Kicker>Ridden</Kicker>
+          <Odometer value={ridden.value} size={20} testID="garage-odo" />
+          <Kicker>{ridden.unit}</Kicker>
+        </View>
       </View>
 
       {recording ? (
@@ -137,7 +178,7 @@ export default function HomeScreen() {
 
       {lastRide ? (
         <View style={{ gap: space.xs }}>
-          <Text variant="headline">Last ride</Text>
+          <Kicker>Last ride</Kicker>
           <RideCard ride={lastRide} units={units} styleTitle={lastProfile ? styleTitle(lastProfile).title : null} testID="home-last-ride" />
         </View>
       ) : (
@@ -155,9 +196,7 @@ export default function HomeScreen() {
                 <Text variant="label" tone="text2">
                   Rides
                 </Text>
-                <Text variant="title" numeric>
-                  {week.rideCount}
-                </Text>
+                <Odometer value={String(week.rideCount)} size={24} />
               </View>,
               <ConfidenceValue key="dist" label="Distance" display={displayMeasured('Distance this week', week.distanceM, (v) => formatDistance(v, units))} />,
               <View key="time">
@@ -172,9 +211,7 @@ export default function HomeScreen() {
                 <Text variant="label" tone="text2">
                   Corners
                 </Text>
-                <Text variant="title" numeric>
-                  {week.cornerCount}
-                </Text>
+                <Odometer value={String(week.cornerCount)} size={24} />
               </View>,
             ]}
           </Grid>
@@ -185,7 +222,7 @@ export default function HomeScreen() {
           </Text>
         ) : null}
       </Card>
-      <View style={{ height: touch.min, borderRadius: radius.md }} />
+      <View style={{ height: touch.min }} />
     </Screen>
   );
 }

@@ -1,22 +1,25 @@
 import { useRouter } from 'expo-router';
 import { useState } from 'react';
-import { View } from 'react-native';
+import { Pressable, View } from 'react-native';
 
 import { BAND_LABELS, TRAIT_LABELS, styleTitle } from '@/analysis/style';
 import { useRolling, useSettings, useStats, useTraitHistory, useTrends } from '@/data/hooks';
 import type { RideProfileEntry } from '@/data/repositories/styleProfileRepository';
 import { Card } from '@/design/components/Card';
 import { ConfidenceValue } from '@/design/components/ConfidenceValue';
+import { Icon } from '@/design/components/Icon';
 import { Grid, ListRow, Segmented } from '@/design/components/Layout';
 import { Screen } from '@/design/components/Screen';
 import { Text } from '@/design/components/Text';
-import { space } from '@/design/tokens';
+import { space, touch } from '@/design/tokens';
 import { TRAIT_KEYS, type RidingStyleProfile, type TraitKey } from '@/engine/types';
 import { atLeast, displayMeasured } from '@/format/confidence';
 import { formatDurationWords, formatShortDate } from '@/format/time';
 import { formatDistance, formatLeanMagnitude, formatNumber } from '@/format/units';
 import { TraitTrend, type TrendPoint } from '@/features/charts/TraitTrend';
 import { WeeklyBars } from '@/features/charts/WeeklyBars';
+
+import { RiderLicence, ThemeSwatches } from './RiderLicence';
 
 type Range = '4w' | '3m' | 'all';
 type Metric = 'distance' | 'time' | 'corners';
@@ -64,7 +67,10 @@ function ProgressDeltas({ rolling }: { rolling: RidingStyleProfile }) {
   );
 }
 
-/** Progress (research §7.10): own totals, weekly bars, trait trends, rolling profile vs the previous 30 days. No speed. */
+/**
+ * Rider (design round 4/5; research §7.10): the rider licence, theme switcher and settings, then own totals, weekly
+ * bars, trait trends and the rolling profile vs the previous 30 days. Only against your own rides. No speed.
+ */
 export default function ProgressScreen() {
   const router = useRouter();
   const units = useSettings().data?.units ?? 'metric';
@@ -85,9 +91,28 @@ export default function ProgressScreen() {
 
   return (
     <Screen testID="progress">
-      <Text variant="display" accessibilityRole="header">
-        Progress
-      </Text>
+      <View style={{ flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'space-between' }}>
+        <View style={{ gap: 2 }}>
+          <Text variant="tag" tone="text3">
+            Rider
+          </Text>
+          <Text variant="display" accessibilityRole="header">
+            Your riding
+          </Text>
+        </View>
+        <Pressable
+          onPress={() => router.push('/settings')}
+          accessibilityRole="button"
+          accessibilityLabel="Settings"
+          testID="rider-settings"
+          hitSlop={8}
+          style={{ width: touch.min, height: touch.min, alignItems: 'center', justifyContent: 'center' }}
+        >
+          <Icon name="cog-outline" size={28} tone="text2" />
+        </Pressable>
+      </View>
+      <RiderLicence rolling={rolling} />
+      <ThemeSwatches />
       <Text tone="text2">Only against your own rides — never against anyone else.</Text>
       <Segmented
         options={[

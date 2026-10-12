@@ -1,36 +1,25 @@
 import { Tabs } from 'expo-router/js-tabs';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { Icon, type IconName } from '@/design/components/Icon';
+import { GameTabBar, type TabSpec } from '@/design/components/GameTabBar';
 import { useTheme } from '@/design/theme';
-import { fonts, touch } from '@/design/tokens';
 
-function tabIcon(name: IconName) {
-  return function TabIcon({ focused }: { focused: boolean }) {
-    return <Icon name={name} size={26} tone={focused ? 'accent' : 'text2'} />;
-  };
-}
+/** Garage · Journal · Atlas · Rider (design round 4/5). Settings stays a tab route without a button; Rider opens it. */
+const TABS: readonly TabSpec[] = [
+  { name: 'index', label: 'Garage', icon: 'garage-variant' },
+  { name: 'history', label: 'Journal', icon: 'book-open-page-variant-outline' },
+  { name: 'atlas', label: 'Atlas', icon: 'map-outline' },
+  { name: 'progress', label: 'Rider', icon: 'card-account-details-outline', also: ['settings'] },
+];
 
-/** Bottom tabs with 64 dp targets (PHASE2_PLAN §2.1). */
 export default function TabsLayout() {
-  const insets = useSafeAreaInsets();
-  const { colors: c } = useTheme();
+  const { colors } = useTheme();
   return (
-    <Tabs
-      screenOptions={{
-        headerShown: false,
-        tabBarActiveTintColor: c.accent,
-        tabBarInactiveTintColor: c.text2,
-        tabBarStyle: { backgroundColor: c.surface1, borderTopColor: c.border, height: touch.ride + insets.bottom, paddingBottom: insets.bottom },
-        tabBarItemStyle: { minHeight: touch.ride, paddingTop: 6 },
-        tabBarLabelStyle: { fontFamily: fonts.body, fontSize: 13, fontWeight: '600' },
-        sceneStyle: { backgroundColor: c.bg },
-      }}
-    >
-      <Tabs.Screen name="index" options={{ title: 'Home', tabBarIcon: tabIcon('home-variant') }} />
-      <Tabs.Screen name="history" options={{ title: 'History', tabBarIcon: tabIcon('history') }} />
-      <Tabs.Screen name="progress" options={{ title: 'Progress', tabBarIcon: tabIcon('chart-line') }} />
-      <Tabs.Screen name="settings" options={{ title: 'Settings', tabBarIcon: tabIcon('cog') }} />
+    <Tabs backBehavior="history" tabBar={(props) => <GameTabBar {...props} tabs={TABS} />} screenOptions={{ headerShown: false, sceneStyle: { backgroundColor: colors.bg } }}>
+      <Tabs.Screen name="index" options={{ title: 'Garage' }} />
+      <Tabs.Screen name="history" options={{ title: 'Journal' }} />
+      <Tabs.Screen name="atlas" options={{ title: 'Atlas' }} />
+      <Tabs.Screen name="progress" options={{ title: 'Rider' }} />
+      <Tabs.Screen name="settings" options={{ title: 'Settings' }} />
     </Tabs>
   );
 }

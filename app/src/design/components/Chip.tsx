@@ -1,7 +1,7 @@
 import { Pressable, View } from 'react-native';
 
 import { useTheme } from '../theme';
-import { radius, space } from '../tokens';
+import { slant, space } from '../tokens';
 import { Icon, type IconName } from './Icon';
 import { Text } from './Text';
 
@@ -30,17 +30,20 @@ export function Chip({
         gap: space.xxs,
         paddingHorizontal: space.sm,
         paddingVertical: space.xxs + 2,
-        borderRadius: radius.pill,
+        transform: [{ skewX: `${slant}deg` }],
+        marginHorizontal: 3,
         borderWidth: 1,
         borderColor: tone === 'neutral' ? colors.border : colors[tone],
         backgroundColor: colors.surface2,
         alignSelf: 'flex-start',
       }}
     >
-      {icon ? <Icon name={icon} size={16} tone={fg} /> : null}
-      <Text variant="label" tone={fg}>
-        {label}
-      </Text>
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: space.xxs, transform: [{ skewX: `${-slant}deg` }] }}>
+        {icon ? <Icon name={icon} size={16} tone={fg} /> : null}
+        <Text variant="label" tone={fg}>
+          {label}
+        </Text>
+      </View>
     </View>
   );
   if (!onPress) return <View testID={testID}>{body}</View>;

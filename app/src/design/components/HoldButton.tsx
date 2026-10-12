@@ -4,7 +4,7 @@ import Animated, { Easing, useAnimatedStyle, useSharedValue, withTiming } from '
 
 import { haptic } from '../haptics';
 import { useTheme } from '../theme';
-import { radius, space, touch } from '../tokens';
+import { radius, slant, space, touch } from '../tokens';
 import { Icon, type IconName } from './Icon';
 import { Text } from './Text';
 
@@ -78,6 +78,7 @@ export function HoldButton({
   };
 
   const fillStyle = useAnimatedStyle(() => ({ width: `${progress.get() * 100}%` }));
+  const slanted = kind !== 'secondary';
 
   const bg = kind === 'primary' ? colors.accent : kind === 'danger' ? colors.danger : colors.surface2;
   const fg = kind === 'secondary' ? 'text' : kind === 'danger' ? 'onDanger' : 'onAccent';
@@ -100,7 +101,8 @@ export function HoldButton({
       testID={testID}
       style={{
         minHeight: height,
-        borderRadius: radius.md,
+        borderRadius: slanted ? 0 : radius.md,
+        ...(slanted ? { transform: [{ skewX: `${slant}deg` }], marginHorizontal: 8 } : null),
         backgroundColor: bg,
         overflow: 'hidden',
         justifyContent: 'center',
@@ -110,13 +112,27 @@ export function HoldButton({
       }}
     >
       <Animated.View
-        style={[{ position: 'absolute', left: 0, top: 0, bottom: 0, backgroundColor: kind === 'secondary' ? colors.border : 'rgba(0,0,0,0.28)' }, fillStyle]}
+        style={[{ position: 'absolute', left: 0, top: 0, bottom: 0, backgroundColor: kind === 'primary' ? colors.accent2 : kind === 'secondary' ? colors.border : 'rgba(0,0,0,0.28)' }, fillStyle]}
       />
-      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: space.xs, paddingHorizontal: space.md }}>
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'center',
+          gap: space.xs,
+          paddingHorizontal: space.md,
+          ...(slanted ? { transform: [{ skewX: `${-slant}deg` }] } : null),
+        }}
+      >
         {icon ? <Icon name={icon} tone={fg} size={28} /> : null}
         <Text variant="headline" tone={fg} weight="700">
           {isHolding && holdingLabel ? holdingLabel : label}
         </Text>
+        {kind === 'primary' ? (
+          <Text variant="tag" tone={fg} style={{ marginLeft: space.xs, opacity: 0.85 }} accessibilityElementsHidden importantForAccessibility="no">
+            Hold ›››
+          </Text>
+        ) : null}
       </View>
     </Pressable>
   );
