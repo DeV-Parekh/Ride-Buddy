@@ -81,19 +81,23 @@ class LiveThrottle(rateHz: Int = 5) {
             require(value in StartRideOptions.LIVE_RATES) { "live rate must be 1, 2 or 5" }
             field = value
         }
-    private var lastSentNs = Long.MIN_VALUE
+    private var nextSlotNs = Long.MIN_VALUE
 
-    /** True when a snapshot at [nowNs] may be sent (and records it as sent). */
+    /**
+     * True when a snapshot at [nowNs] may be sent (and takes the slot). Slots are a fixed grid of 1/[rateHz], so the
+     * long-run rate never exceeds [rateHz]; 10 % tolerance keeps a jittery 10 Hz producer from missing every other
+     * slot, and a pause in polling does not cause a burst afterwards.
+     */
     fun admit(nowNs: Long): Boolean {
         val period = 1_000_000_000L / rateHz
-        // 10 % slack so a 10 Hz producer is not beaten by jitter into every other slot.
-        if (lastSentNs != Long.MIN_VALUE && nowNs - lastSentNs < period - period / 10) return false
-        lastSentNs = nowNs
+        val tolerance = period / 10
+        if (nextSlotNs != Long.MIN_VALUE && nowNs < nextSlotNs - tolerance) return false
+        nextSlotNs = if (nextSlotNs == Long.MIN_VALUE) nowNs + period else maxOf(nextSlotNs + period, nowNs - tolerance + period)
         return true
     }
 
     fun reset() {
-        lastSentNs = Long.MIN_VALUE
+        nextSlotNs = Long.MIN_VALUE
     }
 }
 
