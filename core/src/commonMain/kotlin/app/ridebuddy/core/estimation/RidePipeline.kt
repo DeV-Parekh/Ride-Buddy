@@ -486,7 +486,14 @@ internal class RidePipeline(private val config: RideConfig) {
             val a = (dt / H_SLOW_TAU_S).coerceAtMost(1.0)
             hSlow = hSlow?.let { it + (h - it) * a } ?: h
         }
-        val stillNow = omega != null && gyroMagLpf.value < 0.05 && hMagLpf.value < 0.3 && !gnssRecentlyMoving
+        // Standing still needs positive evidence (audit H1): the IMU cannot tell a constant speed from rest, so a calm IMU
+        // on a rigid mount (or an EV) inside a GNSS gap is not a stop. Either a fresh fix says slow, or there is no fresh
+        // fix and the speed filter has itself come down near zero (a deceleration it integrated), or was never started.
+        val lastFix = gnss.lastFix
+        val gnssSlowFresh = lastFix != null && (lastFix.speedMps ?: Double.MAX_VALUE) < 0.5 && endNs - lastFix.tNs < 1_500_000_000L
+        val gnssAbsent = lastSpeedAcceptNs == Long.MIN_VALUE || endNs - lastSpeedAcceptNs > 1_500_000_000L
+        val stillEvidence = gnssSlowFresh || (gnssAbsent && (!speed.initialised || speed.v < 1.0))
+        val stillNow = omega != null && gyroMagLpf.value < 0.05 && hMagLpf.value < 0.3 && !gnssRecentlyMoving && stillEvidence
         stillS = if (stillNow) stillS + dt else 0.0
         val still = stillS >= 2.0
         if (still) flags = flags or TickFlags.STILL

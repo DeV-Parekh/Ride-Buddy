@@ -51,10 +51,12 @@ import app.ridebuddy.core.rbr.RbrFormat
 import app.ridebuddy.core.sensor.ObdSignal
 import kotlin.math.abs
 import kotlin.math.atan
+import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 /** Post-ride per-tick series (internal test/diagnostic seam; not part of any contract). */
@@ -462,7 +464,12 @@ internal class RideAnalyzer(
                 j++
             }
             val meanSd = if (dur > 0) sdSum / dur else 0.0
-            if (dur > 60.0 || meanSd > 1.5) {
+            val bridge = if (dur >= MIN_BRIDGE_GAP_S) gapScale(tr.tNs[i], tr.tNs[min(j, n - 1)], recordingStartNs(i)) else null
+            if (bridge != null) {
+                // Dead reckoning scaled to the fixes around the gap (audit H1): removes the drift of the speed scale.
+                gapD *= bridge.scale
+                sdSum = gapD * bridge.relSd
+            } else if (dur > 60.0 || meanSd > 1.5) {
                 val chord = chordAcross(tr.tNs[i], tr.tNs[min(j, n - 1)], recordingStartNs(i))
                 if (chord != null && chord > gapD) gapD = chord
             }
@@ -480,6 +487,43 @@ internal class RideAnalyzer(
         }
         if (p.mockSeen) c = Confidence.LOW
         return MeasuredValue.of(round1(d), c, round1(sd))
+    }
+
+    private class GapScale(val scale: Double, val relSd: Double)
+
+    /**
+     * Speed-scale correction for a GNSS gap (audit H1). Across the gap the gyro still knows the path's shape and the
+     * IMU-bridged speed its relative profile; what drifts is the overall speed scale (a pocket typically reads a few
+     * per cent high). Dead-reckoning from the fix before the gap to the fix after it and comparing the displacement
+     * with the measured chord gives that scale for straight and curved gaps alike. Null when no fix pair brackets the
+     * gap in the same recording stretch, the stretch is short, the path doubles back (displacement < half its length,
+     * where heading drift would dominate) or the scale is implausible (outside 0.8–1.25, which signals a gyro or fix
+     * problem rather than speed drift; the old chord rule then applies).
+     */
+    private fun gapScale(fromNs: Long, toNs: Long, notBeforeNs: Long): GapScale? {
+        val before = positions.lastOrNull { it.tNs <= fromNs }?.takeIf { it.tNs >= notBeforeNs } ?: return null
+        val after = positions.firstOrNull { it.tNs >= toNs } ?: return null
+        var x = 0.0
+        var y = 0.0
+        var psi = 0.0
+        var len = 0.0
+        for (k in 0 until n) {
+            val t = tr.tNs[k]
+            if (t <= before.tNs || t > after.tNs) continue
+            if (!yaw[k].isNaN()) psi += yaw[k] * tr.dtS[k]
+            val ds = (if (v[k].isNaN()) 0.0 else max(0.0, v[k])) * tr.dtS[k]
+            x += ds * cos(psi)
+            y += ds * sin(psi)
+            len += ds
+        }
+        val disp = sqrt(x * x + y * y)
+        if (len < MIN_BRIDGE_LENGTH_M || disp < 0.5 * len) return null
+        val chord = Wgs84.stepDistance(before.lat, before.lon, after.lat, after.lon)
+        val scale = chord / disp
+        if (scale !in 0.8..1.25) return null
+        // 1σ: the two fixes' position error over the chord, plus 1 % for heading drift bending the shape.
+        val chordSd = sqrt(sq(before.hAccM ?: DEFAULT_FIX_ACC_M) + sq(after.hAccM ?: DEFAULT_FIX_ACC_M))
+        return GapScale(scale, sqrt(sq(chordSd / max(chord, 1.0)) + sq(0.01)))
     }
 
     /**
@@ -937,6 +981,11 @@ internal class RideAnalyzer(
         const val MOUNT_MODEL_SD = 0.01
         const val MAX_INTERPOLATED_BODY_YAW_S = 2.5
         const val DISTANCE_SCALE_SD = 0.003 // Doppler scale/latency/grade residual (research §4.3, estimate)
+        /** GNSS gaps from this long are bridged by scaled dead reckoning (audit H1). */
+        const val MIN_BRIDGE_GAP_S = 5.0
+        const val MIN_BRIDGE_LENGTH_M = 100.0
+        /** Position 1σ assumed for a fix without hAcc. */
+        const val DEFAULT_FIX_ACC_M = 5.0
         const val MAX_RADIUS_M = 2000.0
         /** The path radius is not constant over the apex region (κ ≥ 0.8·κ_max): ≈ 2 % model error (simulation). */
         const val RADIUS_MODEL_REL_SD = 0.02
