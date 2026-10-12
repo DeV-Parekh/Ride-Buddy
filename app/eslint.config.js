@@ -40,6 +40,8 @@ module.exports = defineConfig([
       '@typescript-eslint/no-unsafe-member-access': 'off',
       '@typescript-eslint/no-non-null-assertion': 'off',
       '@typescript-eslint/no-unsafe-call': 'off',
+      // act(async () => { jest.advanceTimersByTime(…) }) is the idiom for flushing timers + effects
+      '@typescript-eslint/require-await': 'off',
       'import/first': 'off',
     },
   },

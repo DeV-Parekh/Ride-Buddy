@@ -8,7 +8,9 @@ import type { ConfigContext, ExpoConfig } from 'expo/config';
  * secrets: GOOGLE_MAPS_API_KEY and SENTRY_DSN are optional, and an empty value counts as absent.
  */
 function env(name: string): string | undefined {
-  const v = process.env[name]?.trim();
+  // expo's env typings widen process.env values to `any`; pin them to the Node shape
+  const raw: string | undefined = (process.env as Record<string, string | undefined>)[name];
+  const v = raw?.trim();
   return v === undefined || v === '' ? undefined : v;
 }
 

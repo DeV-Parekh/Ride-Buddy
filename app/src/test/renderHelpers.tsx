@@ -54,7 +54,7 @@ export function collectText(node: unknown): string {
   if (node == null || typeof node === 'boolean') return '';
   if (typeof node === 'string' || typeof node === 'number') return String(node);
   if (Array.isArray(node)) return node.map(collectText).join(' ');
-  if (typeof node === 'object' && 'children' in node) return collectText((node as { children: unknown }).children);
+  if (typeof node === 'object' && 'children' in node) return collectText(node.children);
   return '';
 }
 
