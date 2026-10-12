@@ -36,6 +36,20 @@ jobs:
         with:
           persist-credentials: false
 
+      # The private-repo runner's disk filled up during the native build (first CI runs, 2026-10-12): remove preinstalled
+      # toolchains this build never uses. JDKs (setup-java), Node (setup-node) and the Android SDK parts we need stay.
+      - name: Free disk space
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /usr/share/swift \
+            /usr/local/share/powershell /usr/local/share/chromium /opt/microsoft /opt/google /opt/az \
+            /opt/hostedtoolcache/CodeQL /opt/hostedtoolcache/PyPy /opt/hostedtoolcache/Ruby /opt/hostedtoolcache/go
+          SDK="$ANDROID_HOME"
+          sudo rm -rf "$SDK"/ndk/28.* "$SDK"/ndk/29.* "$SDK"/ndk/27.3.* "$SDK"/emulator "$SDK"/system-images \
+            "$SDK"/platforms/android-34 "$SDK"/platforms/android-35 "$SDK"/platforms/android-37*
+          sudo docker image prune --all --force > /dev/null 2>&1 || true
+          df -h / | tail -1
+
       # 17 is listed last, so it is JAVA_HOME (Gradle 9.3 / AGP 8.12 / RN 0.86); 21 stays at JAVA_HOME_21_X64 for core.
       - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
         with:
@@ -62,7 +76,7 @@ jobs:
           org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=1g -XX:+HeapDumpOnOutOfMemoryError -Dfile.encoding=UTF-8
           kotlin.daemon.jvmargs=-Xmx1536m
           org.gradle.workers.max=2
-          org.gradle.caching=true
+          org.gradle.caching=false
           PROPS
 
       - name: Version
@@ -124,7 +138,7 @@ jobs:
         working-directory: app/android
         env:
           SENTRY_DISABLE_AUTO_UPLOAD: "true"
-        run: ./gradlew :app:assembleRelease -PreactNativeArchitectures=arm64-v8a,armeabi-v7a --no-daemon --build-cache
+        run: ./gradlew :app:assembleRelease -PreactNativeArchitectures=arm64-v8a,armeabi-v7a --no-daemon
 
       - name: Verify signature and package
         run: |
