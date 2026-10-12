@@ -93,6 +93,7 @@ data class RideJournal(
             }
         },
         gnssSpeedLagPriorS = gnssSpeedLagPriorS?.takeIf { it.isFinite() && it in 0.0..1.5 },
+        bike = options.bike,
     )
 
     fun toJson(): JsonObject = J.obj(

@@ -1,6 +1,6 @@
 import { View } from 'react-native';
 
-import { leanMethodLabel } from '@/analysis/dataQuality';
+import { leanMethodLabel, rideLeanView } from '@/analysis/dataQuality';
 
 import { BAND_LABELS, brakingTimingSegments, deltaText, isEarlyEstimate, leanBalanceText, styleTitle, TRAIT_LABELS } from '@/analysis/style';
 import { Card } from '@/design/components/Card';
@@ -99,8 +99,10 @@ export function StyleCard({ profile, lean }: { profile: RidingStyleProfile; lean
   const lu = profile.leanUsage;
   const leanFmt = (v: number) => ({ value: formatLeanMagnitude(v), unit: '' });
   // Max lean comes from the ride summary with its confidence, so it matches the summary screen (audit M12).
-  const maxL = displayMeasured('Max left', lean ? lean.maxLeftRad : { value: lu.maxLeftRad, confidence: null, sd: null }, leanFmt, { nullReason: 'not enough data' });
-  const maxR = displayMeasured('Max right', lean ? lean.maxRightRad : { value: lu.maxRightRad, confidence: null, sd: null }, leanFmt, { nullReason: 'not enough data' });
+  // With v1.8 results the maxima are bike lean (rideLeanView); median/p95 stay effective lean (core leanUsage).
+  const view = lean ? rideLeanView(lean) : null;
+  const maxL = displayMeasured('Max left', view ? view.maxLeftRad : { value: lu.maxLeftRad, confidence: null, sd: null }, leanFmt, { nullReason: 'not enough data' });
+  const maxR = displayMeasured('Max right', view ? view.maxRightRad : { value: lu.maxRightRad, confidence: null, sd: null }, leanFmt, { nullReason: 'not enough data' });
   const balance = leanBalanceText(lu.leftRightBalance);
   return (
     <Card testID="style-card">
@@ -122,6 +124,7 @@ export function StyleCard({ profile, lean }: { profile: RidingStyleProfile; lean
       <Text variant="headline">Lean usage</Text>
       <Text variant="caption" tone="text3">
         {lean ? leanMethodLabel(lean.method) : 'effective lean (bike + rider)'} · while moving, straights included
+        {view?.bike ? ' · max left/right are bike lean' : ''}
       </Text>
       <View style={{ flexDirection: 'row', gap: space.lg, flexWrap: 'wrap' }}>
         <View>

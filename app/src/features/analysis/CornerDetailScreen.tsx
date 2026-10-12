@@ -1,7 +1,7 @@
 import { Stack, useLocalSearchParams } from 'expo-router';
 import { View } from 'react-native';
 
-import { BRAKING_PATTERN_TEXT, leanMethodLabel } from '@/analysis/dataQuality';
+import { BRAKING_PATTERN_TEXT, cornerMaxLean, leanMethodLabel } from '@/analysis/dataQuality';
 import { useCorners, useRide, useSettings } from '@/data/hooks';
 import { Card } from '@/design/components/Card';
 import { ConfidenceBadge, ConfidenceValue } from '@/design/components/ConfidenceValue';
@@ -80,14 +80,20 @@ export default function CornerDetailScreen() {
           <PhaseColumn name="Exit" p={c.exit} units={units} />
         </View>
         <Text variant="caption" tone="text3">
-          Lean is the {leanMethodLabel(ride?.summary.lean.method ?? 'KINEMATIC')}.
+          Lean here is the {leanMethodLabel(ride?.summary.lean.method ?? 'KINEMATIC')}
+          {cornerMaxLean(c).bike ? '; max lean below is the bike lean.' : '.'}
         </Text>
       </Card>
       <Card title="Shape">
         <Grid>
           {[
             <ConfidenceValue key="r" label="Tightest radius" display={displayMeasured('Radius', c.apex.radiusM, (v) => formatRadius(v, units))} />,
-            <ConfidenceValue key="l" label="Max lean" display={displayMeasured('Max lean', c.maxLeanRad, (v) => ({ value: `${Math.round(toDeg(v))}°`, unit: '' }))} />,
+            <ConfidenceValue
+              key="l"
+              label={cornerMaxLean(c).bike ? 'Max bike lean' : 'Max lean'}
+              display={displayMeasured(cornerMaxLean(c).bike ? 'Max bike lean' : 'Max lean', cornerMaxLean(c).mv, (v) => ({ value: `${Math.round(toDeg(v))}°`, unit: '' }))}
+              showSd={cornerMaxLean(c).bike}
+            />,
             <ConfidenceValue key="x" label="Exit drive" display={displayMeasured('Exit acceleration', c.exitAccelMps2, formatG)} />,
             <View key="s">
               <Text variant="label" tone="text2">

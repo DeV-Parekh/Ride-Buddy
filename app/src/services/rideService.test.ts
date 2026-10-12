@@ -27,8 +27,10 @@ describe('RideService', () => {
     await services.profiles.saveRolling(fixtureRolling('ROLLING_30D'));
     const bikeId = await services.bikes.upsert({ make: 'Royal Enfield', model: 'Guerrilla 450', variant: null, year: 2026, nickname: null, catalogId: 're-guerrilla-450' });
     const { rideId } = await services.rideService.startRide({ bikeId, selfTest: false });
-    const opts = engine.calls.find((c) => c.name === 'startRide')?.args[0] as { declaredPlacement: string; baselineProfileJson: string; featureFlags: object };
+    const opts = engine.calls.find((c) => c.name === 'startRide')?.args[0] as { declaredPlacement: string; baselineProfileJson: string; featureFlags: object; bike: unknown };
     expect(opts.declaredPlacement).toBe('MOUNTED');
+    // Catalog bike → its stock tyres go to the engine for bike lean (Guerrilla 450: 120/70-17, 160/60-17).
+    expect(opts.bike).toEqual({ tyreFrontWidthMm: 120, tyreRearWidthMm: 160, leanClass: 'STREET' });
     expect(JSON.parse(opts.baselineProfileJson)).toMatchObject({ scope: 'ROLLING_30D' });
     expect(opts.featureFlags).toEqual({ obd_bike_health: false, crash_detection: false });
 
@@ -80,6 +82,7 @@ describe('RideService', () => {
   it('does not feed self-test rides into the rolling profiles', async () => {
     const { db, engine, services } = await setup();
     const { rideId } = await services.rideService.startRide({ bikeId: null, selfTest: true });
+    expect((engine.calls.find((c) => c.name === 'startRide')?.args[0] as { bike: unknown }).bike).toBeNull();
     engine.nextResult = withIdAndStart(fixtureRideResult('short-no-corners'), rideId, '2026-10-05T01:00:00.000Z');
     await services.rideService.stopRide();
     expect(engine.calls.some((c) => c.name === 'aggregateStyleProfiles')).toBe(false);

@@ -1,5 +1,7 @@
 package app.ridebuddy.engine.logic
 
+import app.ridebuddy.core.model.BikeGeometry
+import app.ridebuddy.core.model.LeanClass
 import app.ridebuddy.core.model.Placement
 import kotlinx.serialization.json.JsonObject
 
@@ -50,6 +52,8 @@ data class StartRideOptions(
     val selfTest: Boolean,
     val featureFlags: FeatureFlags,
     val liveRateHz: Int = 5,
+    /** v1.8: tyre widths and class for bike (chassis) lean (CONTRACTS §2); null when the bike is unknown. */
+    val bike: BikeGeometry? = null,
 ) {
     init {
         require(declaredPlacement != Placement.UNKNOWN) { "declaredPlacement must not be UNKNOWN" }
@@ -64,6 +68,9 @@ data class StartRideOptions(
         "selfTest" to selfTest,
         "featureFlags" to featureFlags.toJson(),
         "liveRateHz" to liveRateHz,
+        "bike" to bike?.let {
+            J.obj("tyreFrontWidthMm" to it.tyreFrontWidthMm, "tyreRearWidthMm" to it.tyreRearWidthMm, "leanClass" to it.leanClass?.name)
+        },
     )
 
     companion object {
@@ -96,7 +103,21 @@ data class StartRideOptions(
                 selfTest = o.bool("selfTest") ?: false,
                 featureFlags = FeatureFlags.fromJson(o.obj("featureFlags")),
                 liveRateHz = rate,
+                bike = bikeFrom(o.obj("bike")),
             )
+        }
+
+        /**
+         * Lenient on purpose: bike geometry only refines lean, so a missing or odd value falls back to core's default k
+         * (it never blocks a ride). Widths outside 40–350 mm are treated as unknown.
+         */
+        private fun bikeFrom(b: JsonObject?): BikeGeometry? {
+            if (b == null) return null
+            val front = b.double("tyreFrontWidthMm")?.takeIf { it.isFinite() && it in 40.0..350.0 }
+            val rear = b.double("tyreRearWidthMm")?.takeIf { it.isFinite() && it in 40.0..350.0 }
+            val cls = b.str("leanClass")?.let { n -> LeanClass.entries.firstOrNull { it.name == n } }
+            if (front == null && rear == null && cls == null) return null
+            return BikeGeometry(front, rear, cls)
         }
     }
 }

@@ -4,7 +4,7 @@ import { useState } from 'react';
 import { View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { BRAKING_PATTERN_TEXT } from '@/analysis/dataQuality';
+import { BRAKING_PATTERN_TEXT, cornerMaxLean } from '@/analysis/dataQuality';
 import { useCorners } from '@/data/hooks';
 import { Card } from '@/design/components/Card';
 import { Segmented } from '@/design/components/Layout';
@@ -60,8 +60,9 @@ export default function CornersScreen() {
 
 function CornerRow({ corner: c, onPress }: { corner: Corner; onPress: () => void }) {
   const side = c.direction === 'LEFT' ? 'Left' : 'Right';
+  const lean = cornerMaxLean(c);
   return (
-    <Card onPress={onPress} accessibilityLabel={`Corner ${c.index + 1}, ${side}, ${Math.round(Math.abs(toDeg(c.headingChangeRad)))} degree turn, max lean ${formatLeanMagnitude(c.maxLeanRad.value)}`} testID={`corner-${c.index}`}>
+    <Card onPress={onPress} accessibilityLabel={`Corner ${c.index + 1}, ${side}, ${Math.round(Math.abs(toDeg(c.headingChangeRad)))} degree turn, max ${lean.bike ? 'bike ' : ''}lean ${formatLeanMagnitude(lean.mv.value)}`} testID={`corner-${c.index}`}>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: space.md }}>
         <Text variant="title" tone={c.direction === 'LEFT' ? 'leanLeft' : 'leanRight'} style={{ width: 28 }}>
           {c.direction === 'LEFT' ? 'L' : 'R'}
@@ -76,12 +77,13 @@ function CornerRow({ corner: c, onPress }: { corner: Corner; onPress: () => void
           </Text>
         </View>
         <View style={{ alignItems: 'flex-end' }}>
-          <Text variant="headline" numeric tone={c.maxLeanRad.confidence === 'low' ? 'text3' : 'text'}>
-            {c.maxLeanRad.confidence === 'medium' ? '≈' : ''}
-            {formatLeanMagnitude(c.maxLeanRad.value)}
+          <Text variant="headline" numeric tone={lean.mv.confidence === 'low' ? 'text3' : 'text'}>
+            {lean.mv.confidence === 'medium' ? '≈' : ''}
+            {formatLeanMagnitude(lean.mv.value)}
           </Text>
           <Text variant="caption" tone="text3">
-            {confidenceGlyph(c.maxLeanRad.confidence)} lean{c.maxLeanRad.confidence === 'low' ? ' · rough' : ''}
+            {confidenceGlyph(lean.mv.confidence)} {lean.bike ? 'bike lean' : 'lean'}
+            {lean.mv.confidence === 'low' ? ' · rough' : ''}
           </Text>
         </View>
       </View>

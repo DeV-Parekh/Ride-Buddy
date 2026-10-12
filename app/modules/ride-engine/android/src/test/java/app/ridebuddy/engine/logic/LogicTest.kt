@@ -142,6 +142,21 @@ class LogicTest {
     }
 
     @Test
+    fun bikeGeometryRoundTripsAndIsLenient() {
+        val g = app.ridebuddy.core.model.BikeGeometry(120.0, 160.0, app.ridebuddy.core.model.LeanClass.STREET)
+        val o = StartRideOptions("bike-1", null, true, null, false, FeatureFlags(), 5, bike = g)
+        assertEquals(o, StartRideOptions.fromJson(o.toJson().toString()))
+        // Odd values only lose precision of bike lean; they never block a ride.
+        val odd = StartRideOptions.fromJson(
+            """{"mountIsHandlebar":true,"featureFlags":{},"bike":{"tyreFrontWidthMm":9000,"tyreRearWidthMm":"x","leanClass":"HYPERBIKE"}}""",
+        )
+        assertEquals(null, odd.bike)
+        val partial = StartRideOptions.fromJson("""{"featureFlags":{},"bike":{"tyreRearWidthMm":140,"leanClass":"RETRO"}}""")
+        assertEquals(app.ridebuddy.core.model.BikeGeometry(null, 140.0, app.ridebuddy.core.model.LeanClass.RETRO), partial.bike)
+        assertEquals(null, StartRideOptions.fromJson("""{"featureFlags":{}}""").bike)
+    }
+
+    @Test
     fun startOptionsRoundTripAndRejectBadInput() {
         val o = StartRideOptions("bike-1", Placement.BODY, false, "{}", true, FeatureFlags(obdBikeHealth = true), 2)
         assertEquals(o, StartRideOptions.fromJson(o.toJson().toString()))

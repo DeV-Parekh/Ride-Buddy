@@ -138,6 +138,8 @@ describe('RideRepository', () => {
     const leftCandidates = [pocket, mounted, nognss].filter((r) => r.summary.lean.maxLeftRad.confidence === 'high' || r.summary.lean.maxLeftRad.confidence === 'medium');
     const best = leftCandidates.sort((a, b) => (b.summary.lean.maxLeftRad.value ?? 0) - (a.summary.lean.maxLeftRad.value ?? 0))[0];
     expect(s.maxLeanLeftRad).toEqual(best ? best.summary.lean.maxLeftRad : { value: null, confidence: null, sd: null });
+    // ...and the record ride's own bike lean rides along with it (v1.8), never another ride's
+    expect(s.recordBikeLean.left).toEqual(best?.summary.lean.bike ? best.summary.lean.bike.maxLeftRad : { value: null, confidence: null, sd: null });
     expect(s).not.toHaveProperty('maxSpeedMps');
     db.close();
   });

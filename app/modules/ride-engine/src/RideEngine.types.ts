@@ -88,6 +88,14 @@ export interface StartRideOptions {
   featureFlags: EngineFeatureFlags;
   /** Default 5 (CONTRACTS §4: ≤ 5 Hz). */
   liveRateHz?: LiveRateHz | undefined;
+  /** v1.8: tyre widths (mm) and class for bike lean (CONTRACTS §2); null/absent = core's default. */
+  bike?: BikeGeometry | null | undefined;
+}
+
+export interface BikeGeometry {
+  tyreFrontWidthMm: number | null;
+  tyreRearWidthMm: number | null;
+  leanClass: 'SCOOTER' | 'COMMUTER' | 'STREET' | 'RETRO' | 'CRUISER' | 'ADV' | null;
 }
 
 export interface ActiveRide {

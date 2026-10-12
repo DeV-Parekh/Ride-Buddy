@@ -18,6 +18,9 @@ export const measuredValueSchema = z
 
 export const placementSchema = z.enum(['MOUNTED', 'BODY', 'BAG', 'UNKNOWN']);
 export const leanMethodSchema = z.enum(['KINEMATIC', 'ATTITUDE', 'FUSED']);
+/** v1.8 (CONTRACTS §3.3): bike (chassis) lean measured on a rigid mount or estimated from effective lean. */
+export const bikeLeanMethodSchema = z.enum(['MEASURED', 'ESTIMATED']);
+export const leanClassSchema = z.enum(['SCOOTER', 'COMMUTER', 'STREET', 'RETRO', 'CRUISER', 'ADV']);
 export const turnDirectionSchema = z.enum(['LEFT', 'RIGHT']);
 export const brakingPatternSchema = z.enum(['NONE', 'BEFORE_TURN_IN', 'TRAIL_BRAKING', 'MID_CORNER']);
 export const styleScopeSchema = z.enum(['RIDE', 'ROLLING_30D', 'ALL_TIME']);
@@ -166,6 +169,11 @@ export const liveMetricsSchema = z.object({
     mockLocation: z.boolean(),
   }),
   obd: obdLiveSchema.nullable(),
+  // v1.8 bike (chassis) lean; absent from older engines
+  bikeLeanRad: measuredValueSchema.nullish(),
+  bikeLeanMethod: bikeLeanMethodSchema.nullish(),
+  maxBikeLeanLeftRad: measuredValueSchema.nullish(),
+  maxBikeLeanRightRad: measuredValueSchema.nullish(),
 });
 
 // ------------------------------------------------------------------------------------------------ RideSummary (§5.1)
@@ -209,6 +217,10 @@ export const rideSummarySchema = z.object({
     maxRightRad: measuredValueSchema,
     p95LeftRad: z.number().nullable(),
     p95RightRad: z.number().nullable(),
+    // v1.8; absent in results from older cores
+    bike: z
+      .object({ method: bikeLeanMethodSchema, maxLeftRad: measuredValueSchema, maxRightRad: measuredValueSchema, tyreK: z.number(), tyreKSd: z.number() })
+      .nullish(),
   }),
   accel: z.object({
     maxBrakingMps2: measuredValueSchema,
@@ -290,6 +302,7 @@ export const cornerSchema = z.object({
     longJerkRmsMps3: z.number().nullable(),
   }),
   confidence: confidenceSchema,
+  maxBikeLeanRad: measuredValueSchema.nullish(), // v1.8
 });
 
 // ------------------------------------------------------------------------------------------------ Style (§5.3)
@@ -412,6 +425,8 @@ export type Confidence = z.infer<typeof confidenceSchema>;
 export type MeasuredValue = z.infer<typeof measuredValueSchema>;
 export type Placement = z.infer<typeof placementSchema>;
 export type LeanMethod = z.infer<typeof leanMethodSchema>;
+export type BikeLeanMethod = z.infer<typeof bikeLeanMethodSchema>;
+export type LeanClass = z.infer<typeof leanClassSchema>;
 export type TurnDirection = z.infer<typeof turnDirectionSchema>;
 export type BrakingPattern = z.infer<typeof brakingPatternSchema>;
 export type StyleScope = z.infer<typeof styleScopeSchema>;

@@ -70,6 +70,11 @@ export interface PersonalStats {
   maxLeanLeftRad: MeasuredValue;
   maxLeanRightRad: MeasuredValue;
   leanRecordRideIds: { left: string | null; right: string | null };
+  /**
+   * The record rides' bike lean (CONTRACTS §3.3 v1.8), null for rides from older cores. Records are ranked by
+   * effective lean, which every ride has and which does not depend on the bike's tyres, so they stay comparable.
+   */
+  recordBikeLean: { left: MeasuredValue; right: MeasuredValue };
   leanRecordBasisRideCount: number;
   /** The ride with the longest moving time. */
   longestRide: { rideId: string; movingTimeS: number; distanceM: MeasuredValue } | null;
@@ -153,6 +158,12 @@ interface StatsRow {
   right_v: number | null;
   right_conf: Confidence | null;
   right_sd: number | null;
+  bleft_v: number | null;
+  bleft_conf: Confidence | null;
+  bleft_sd: number | null;
+  bright_v: number | null;
+  bright_conf: Confidence | null;
+  bright_sd: number | null;
 }
 
 const ZERO: MeasuredValue = { value: 0, confidence: 'high', sd: 0 };
@@ -215,7 +226,9 @@ const STATS_COLUMNS = `id, started_at, timezone, moving_time_s, elapsed_s, corne
   distance_m, json_extract(summary,'$.distanceM.confidence') AS distance_conf, json_extract(summary,'$.distanceM.sd') AS distance_sd,
   elevation_gain_m AS gain_m, json_extract(summary,'$.elevation.gainM.confidence') AS gain_conf, json_extract(summary,'$.elevation.gainM.sd') AS gain_sd,
   max_lean_left_rad AS left_v, json_extract(summary,'$.lean.maxLeftRad.confidence') AS left_conf, json_extract(summary,'$.lean.maxLeftRad.sd') AS left_sd,
-  max_lean_right_rad AS right_v, json_extract(summary,'$.lean.maxRightRad.confidence') AS right_conf, json_extract(summary,'$.lean.maxRightRad.sd') AS right_sd`;
+  max_lean_right_rad AS right_v, json_extract(summary,'$.lean.maxRightRad.confidence') AS right_conf, json_extract(summary,'$.lean.maxRightRad.sd') AS right_sd,
+  json_extract(summary,'$.lean.bike.maxLeftRad.value') AS bleft_v, json_extract(summary,'$.lean.bike.maxLeftRad.confidence') AS bleft_conf, json_extract(summary,'$.lean.bike.maxLeftRad.sd') AS bleft_sd,
+  json_extract(summary,'$.lean.bike.maxRightRad.value') AS bright_v, json_extract(summary,'$.lean.bike.maxRightRad.confidence') AS bright_conf, json_extract(summary,'$.lean.bike.maxRightRad.sd') AS bright_sd`;
 
 const mv = (value: number | null, confidence: Confidence | null, sd: number | null): MeasuredValue =>
   value == null || confidence == null ? { value: null, confidence: null, sd: null } : { value, confidence, sd };
@@ -407,6 +420,10 @@ export function createRideRepository(db: Db): RideRepository {
         maxLeanLeftRad: left ? mv(left.left_v, left.left_conf, left.left_sd) : mv(null, null, null),
         maxLeanRightRad: right ? mv(right.right_v, right.right_conf, right.right_sd) : mv(null, null, null),
         leanRecordRideIds: { left: left?.id ?? null, right: right?.id ?? null },
+        recordBikeLean: {
+          left: left ? mv(left.bleft_v, left.bleft_conf, left.bleft_sd) : mv(null, null, null),
+          right: right ? mv(right.bright_v, right.bright_conf, right.bright_sd) : mv(null, null, null),
+        },
         leanRecordBasisRideCount: leanBasis,
         longestRide: longest
           ? { rideId: longest.id, movingTimeS: longest.moving_time_s, distanceM: mv(longest.distance_m, longest.distance_conf, longest.distance_sd) }

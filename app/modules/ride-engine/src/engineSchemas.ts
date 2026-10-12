@@ -96,6 +96,13 @@ const startOptionsSchema: z.ZodType<StartRideOptions> = z.object({
   selfTest: z.boolean(),
   featureFlags: z.object({ obd_bike_health: z.boolean(), crash_detection: z.boolean() }),
   liveRateHz: z.union([z.literal(1), z.literal(2), z.literal(5)]).optional(),
+  bike: z
+    .object({
+      tyreFrontWidthMm: z.number().nullable(),
+      tyreRearWidthMm: z.number().nullable(),
+      leanClass: z.enum(['SCOOTER', 'COMMUTER', 'STREET', 'RETRO', 'CRUISER', 'ADV']).nullable(),
+    })
+    .nullish(),
 });
 
 export const activeRideSchema: z.ZodType<ActiveRide> = z.object({

@@ -19,6 +19,15 @@ export interface MeasuredValue {
 
 export type Placement = 'MOUNTED' | 'BODY' | 'BAG' | 'UNKNOWN';
 export type LeanMethod = 'KINEMATIC' | 'ATTITUDE' | 'FUSED';
+/** v1.8 (CONTRACTS §3.3): bike (chassis) lean measured on a rigid mount, or estimated from effective lean. */
+export type BikeLeanMethod = 'MEASURED' | 'ESTIMATED';
+export type LeanClass = 'SCOOTER' | 'COMMUTER' | 'STREET' | 'RETRO' | 'CRUISER' | 'ADV';
+
+export interface BikeGeometry {
+  tyreFrontWidthMm: number | null;
+  tyreRearWidthMm: number | null;
+  leanClass: LeanClass | null;
+}
 export type TurnDirection = 'LEFT' | 'RIGHT';
 export type BrakingPattern = 'NONE' | 'BEFORE_TURN_IN' | 'TRAIL_BRAKING' | 'MID_CORNER';
 export type StyleScope = 'RIDE' | 'ROLLING_30D' | 'ALL_TIME';
@@ -66,6 +75,11 @@ export interface LiveMetrics {
   leanMethod: LeanMethod;
   maxLeanLeftRad: MeasuredValue;
   maxLeanRightRad: MeasuredValue;
+  /** v1.8 bike lean; absent from older engines. */
+  bikeLeanRad?: MeasuredValue | null | undefined;
+  bikeLeanMethod?: BikeLeanMethod | null | undefined;
+  maxBikeLeanLeftRad?: MeasuredValue | null | undefined;
+  maxBikeLeanRightRad?: MeasuredValue | null | undefined;
   longAccelMps2: MeasuredValue;
   latAccelMps2: MeasuredValue;
   yawRateRadps: number | null;
@@ -149,6 +163,8 @@ export interface RideSummary {
     maxRightRad: MeasuredValue;
     p95LeftRad: number | null;
     p95RightRad: number | null;
+    /** v1.8 bike lean; absent in results from older cores. */
+    bike?: { method: BikeLeanMethod; maxLeftRad: MeasuredValue; maxRightRad: MeasuredValue; tyreK: number; tyreKSd: number } | null | undefined;
   };
   accel: {
     maxBrakingMps2: MeasuredValue;
@@ -203,6 +219,8 @@ export interface Corner {
   apex: CornerPoint & { radiusM: MeasuredValue };
   exit: CornerPoint;
   maxLeanRad: MeasuredValue;
+  /** v1.8: bike lean at the corner's max lean. */
+  maxBikeLeanRad?: MeasuredValue | null | undefined;
   minSpeedMps: MeasuredValue;
   braking: {
     pattern: BrakingPattern;
@@ -402,6 +420,8 @@ export interface StartRideOptions {
   selfTest: boolean;
   featureFlags: EngineFeatureFlags;
   liveRateHz?: 1 | 2 | 5;
+  /** v1.8: the bike's tyre widths and class for bike lean; null when unknown. */
+  bike?: BikeGeometry | null;
 }
 
 export interface ActiveRide {

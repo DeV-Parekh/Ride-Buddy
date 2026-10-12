@@ -3,7 +3,7 @@ import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
 import { useState } from 'react';
 import { ActivityIndicator, Pressable, View } from 'react-native';
 
-import { dataQualityView, leanMethodLabel, PLACEMENT_LABELS } from '@/analysis/dataQuality';
+import { dataQualityView, rideLeanView, PLACEMENT_LABELS } from '@/analysis/dataQuality';
 import { rideTitle } from '@/analysis/rideTitle';
 import { routePoints } from '@/analysis/route';
 import { styleTitle } from '@/analysis/style';
@@ -118,7 +118,7 @@ function Header({ ride, title, reveal }: { ride: RideRecord; title: string; reve
 function KeyStats({ ride, units }: { ride: RideRecord; units: Units }) {
   const s = ride.summary;
   const noGps = s.dataQuality.notes.includes('NO_GNSS') ? 'no GPS fix' : 'not enough data';
-  const lean = leanMethodLabel(s.lean.method);
+  const lean = rideLeanView(s.lean);
   const leanFmt = (v: number) => ({ value: formatLeanMagnitude(v), unit: '' });
   return (
     <Card title="Key stats">
@@ -148,13 +148,12 @@ function KeyStats({ ride, units }: { ride: RideRecord; units: Units }) {
             </Text>
           </View>,
           <ConfidenceValue key="e" label="Elevation gain" display={displayMeasured('Elevation gain', s.elevation.gainM, (v) => formatElevation(v, units), { nullReason: noGps })} />,
-          <ConfidenceValue key="l" label={`Max lean left`} display={displayMeasured('Max lean left', s.lean.maxLeftRad, leanFmt, { nullReason: 'no corners' })} />,
-          <ConfidenceValue key="r" label={`Max lean right`} display={displayMeasured('Max lean right', s.lean.maxRightRad, leanFmt, { nullReason: 'no corners' })} />,
+          <ConfidenceValue key="l" label="Max lean left" display={displayMeasured(`Max ${lean.noun} left`, lean.maxLeftRad, leanFmt, { nullReason: 'no corners' })} showSd={lean.bike} testID="stat-lean-left" />,
+          <ConfidenceValue key="r" label="Max lean right" display={displayMeasured(`Max ${lean.noun} right`, lean.maxRightRad, leanFmt, { nullReason: 'no corners' })} showSd={lean.bike} testID="stat-lean-right" />,
         ]}
       </Grid>
       <Text variant="caption" tone="text3">
-        Lean is the {lean}
-        {s.lean.method === 'KINEMATIC' ? ' — the tilt of you and the bike together; the bike itself leans a few degrees more.' : '.'}
+        {lean.caption}
       </Text>
       <Divider />
       <View style={{ flexDirection: 'row', gap: space.sm, alignItems: 'center' }}>

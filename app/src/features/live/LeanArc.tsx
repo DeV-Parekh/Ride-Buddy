@@ -3,21 +3,30 @@ import { useMemo } from 'react';
 import { View } from 'react-native';
 import { useDerivedValue } from 'react-native-reanimated';
 
+import { liveLeanView } from '@/analysis/live';
 import { useTheme } from '@/design/theme';
+import type { LiveMetrics } from '@/engine/types';
 
 import { useLiveSharedValue } from './useLiveValue';
 
 const MAX_DEG = 60;
 const TITILLIUM_BOLD = require('../../../assets/fonts/TitilliumWeb-Bold.ttf') as number;
 
-const selectLean = (m: { leanRad: { value: number | null } } | null): number => {
-  const v = m?.leanRad.value;
-  if (v == null) return 0;
-  return Math.max(-MAX_DEG, Math.min(MAX_DEG, (v * 180) / Math.PI));
+// The dial follows the same lean as the numbers beside it (bike lean when the engine reports it, CONTRACTS §3.3 v1.8).
+const clampDeg = (v: number) => Math.max(-MAX_DEG, Math.min(MAX_DEG, (v * 180) / Math.PI));
+const selectLean = (m: LiveMetrics | null): number => {
+  const v = liveLeanView(m).cur.value;
+  return v == null ? 0 : clampDeg(v);
 };
 // −1 = no max yet: the marker is hidden instead of sitting at 0°, which would read as a measured value (audit L11).
-const selectMaxL = (m: { maxLeanLeftRad: { value: number | null } } | null) => (m?.maxLeanLeftRad.value == null ? -1 : Math.min(MAX_DEG, (m.maxLeanLeftRad.value * 180) / Math.PI));
-const selectMaxR = (m: { maxLeanRightRad: { value: number | null } } | null) => (m?.maxLeanRightRad.value == null ? -1 : Math.min(MAX_DEG, (m.maxLeanRightRad.value * 180) / Math.PI));
+const selectMaxL = (m: LiveMetrics | null) => {
+  const v = liveLeanView(m).maxL.value;
+  return v == null ? -1 : Math.min(MAX_DEG, Math.abs(clampDeg(v)));
+};
+const selectMaxR = (m: LiveMetrics | null) => {
+  const v = liveLeanView(m).maxR.value;
+  return v == null ? -1 : Math.min(MAX_DEG, Math.abs(clampDeg(v)));
+};
 
 /**
  * TFT-style lean dial (design round 5): ticks every 5° with 15/30/45 marked, an accent wedge from upright to the

@@ -5,9 +5,9 @@ import type { InsightKey, RidingStyleProfile, WarningEvent } from '@/engine/type
 import { fixtureRideResult, fixtureRolling, loadFixture } from '@/test/fixtures';
 
 import { guideFor, shouldResurfaceGuide, stepDone } from './batteryGuide';
-import { applyWarning, dataQualityView, NOTE_TEXT, noteText } from './dataQuality';
+import { applyWarning, cornerMaxLean, dataQualityView, NOTE_TEXT, noteText, rideLeanView } from './dataQuality';
 import { INSIGHT_COPY, insightViews } from './insights';
-import { gnssWord, LEAN_MIN_SPEED_MPS, leanWaitingText, liveLayout, shouldKeepAwake, sunlightActive } from './live';
+import { gnssWord, LEAN_MIN_SPEED_MPS, leanWaitingText, liveLayout, liveLeanNote, liveLeanView, shouldKeepAwake, sunlightActive } from './live';
 import { decodePolyline, downsample, encodePolyline } from './polyline';
 import { canStart, readinessChecks } from './readiness';
 import { rideTitle } from './rideTitle';
@@ -276,5 +276,46 @@ describe('lean waiting text', () => {
   it('matches the core threshold (4 m/s = 14.4 km/h, shown rounded up to 15)', () => {
     expect(LEAN_MIN_SPEED_MPS * 3.6).toBeLessThanOrEqual(15);
     expect(LEAN_MIN_SPEED_MPS * 2.2369).toBeLessThanOrEqual(9);
+  });
+});
+
+describe('bike lean display (CONTRACTS §3.3 v1.8)', () => {
+  const mv = (value: number | null, confidence: 'high' | 'medium' | 'low' | null = 'medium', sd: number | null = 0.05) => ({ value, confidence: value == null ? null : confidence, sd: value == null ? null : sd });
+  const eff = { leanRad: mv(0.5), maxLeanLeftRad: mv(0.55), maxLeanRightRad: mv(0.45) };
+
+  it('live: leads with estimated bike lean, showing its ± and the effective lean it came from', () => {
+    const v = liveLeanView({ ...eff, bikeLeanRad: mv(0.56, 'medium', 0.06), bikeLeanMethod: 'ESTIMATED', maxBikeLeanLeftRad: mv(0.6), maxBikeLeanRightRad: mv(0.5) });
+    expect(v.kind).toBe('bike-estimated');
+    expect(v.cur.value).toBe(0.56);
+    expect(v.maxL.value).toBe(0.6);
+    expect(liveLeanNote(v)).toBe('bike lean, estimated ±3° · effective 29°');
+  });
+
+  it('live: a measured bike lean says so; an older engine without it falls back to effective lean', () => {
+    expect(liveLeanNote(liveLeanView({ ...eff, bikeLeanRad: mv(0.5), bikeLeanMethod: 'MEASURED', maxBikeLeanLeftRad: mv(0.55), maxBikeLeanRightRad: mv(0.45) }))).toBe('bike lean · measured on the mount');
+    const old = liveLeanView(eff);
+    expect(old.kind).toBe('effective');
+    expect(old.cur).toBe(eff.leanRad);
+    expect(liveLeanNote(old)).toBe('effective lean (bike + rider)');
+    expect(liveLeanView(null).cur.value).toBeNull();
+  });
+
+  it('summary: bike lean from the fixture rides, effective lean for results without it', () => {
+    const pocket = fixtureRideResult('pocket-twisty').summary.lean;
+    const v = rideLeanView(pocket);
+    expect(v.bike).toBe(true);
+    expect(v.maxLeftRad).toEqual(pocket.bike?.maxLeftRad);
+    expect(v.caption).toMatch(/^Bike lean, estimated/);
+    expect(v.caption).toMatch(/Effective lean .*° left, .*° right\./);
+    expect(rideLeanView(fixtureRideResult('mounted-twisty').summary.lean).caption).toMatch(/measured/);
+    const old = rideLeanView({ ...pocket, bike: undefined });
+    expect(old.bike).toBe(false);
+    expect(old.maxLeftRad).toEqual(pocket.maxLeftRad);
+  });
+
+  it('corners: bike lean when present, otherwise effective lean', () => {
+    const c = fixtureRideResult('pocket-twisty').corners[0]!;
+    expect(cornerMaxLean(c)).toEqual({ mv: c.maxBikeLeanRad, bike: true });
+    expect(cornerMaxLean({ maxLeanRad: c.maxLeanRad })).toEqual({ mv: c.maxLeanRad, bike: false });
   });
 });

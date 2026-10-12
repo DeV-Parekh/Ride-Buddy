@@ -39,14 +39,15 @@ export function createServices(input: { db: Db; engine: () => RideEngineApi; app
   const settings = createSettingsRepository(db);
   const flags = createFeatureFlagService(db);
   const sync = NoopSyncService;
-  const rideService = createRideService({ engine, rides, profiles, meta, settings, flags, sync });
+  const bikes = createBikeRepository(db);
+  const rideService = createRideService({ engine, rides, profiles, meta, settings, flags, sync, bikes });
   const bridge = createEngineBridge({ engine, rides: rideService, store: () => useLiveStore.getState() });
   return {
     db,
     engine,
     rides,
     profiles,
-    bikes: createBikeRepository(db),
+    bikes,
     consents: createConsentRepository(db, { appVersion, installId: () => meta.installId() }),
     settings,
     meta,

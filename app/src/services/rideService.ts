@@ -1,3 +1,5 @@
+import { bikeGeometryFor } from '@/data/bikeCatalog';
+import type { BikeRepository } from '@/data/repositories/bikeRepository';
 import type { MetaRepository } from '@/data/repositories/metaRepository';
 import type { RideRepository } from '@/data/repositories/rideRepository';
 import type { StyleProfileRepository } from '@/data/repositories/styleProfileRepository';
@@ -48,6 +50,8 @@ export function createRideService(deps: {
   settings: SettingsRepository;
   flags: FeatureFlagService;
   sync: SyncService;
+  /** For the bike's tyre geometry (bike lean, CONTRACTS §2 v1.8). */
+  bikes?: Pick<BikeRepository, 'get'>;
   now?: () => number;
 }): RideService {
   const now = deps.now ?? (() => Date.now());
@@ -83,11 +87,12 @@ export function createRideService(deps: {
 
   const service: RideService = {
     async startRide({ bikeId, selfTest }) {
-      const [placement, mountIsHandlebar, liveRateHz, rolling] = await Promise.all([
+      const [placement, mountIsHandlebar, liveRateHz, rolling, bike] = await Promise.all([
         deps.settings.get('defaultPlacement'),
         deps.settings.get('mountIsHandlebar'),
         deps.settings.get('liveRateHz'),
         deps.profiles.getRolling('ROLLING_30D'),
+        bikeId && deps.bikes ? deps.bikes.get(bikeId).catch(() => null) : Promise.resolve(null),
       ]);
       const options: StartRideOptions = {
         bikeId,
@@ -97,6 +102,8 @@ export function createRideService(deps: {
         selfTest,
         featureFlags: { obd_bike_health: deps.flags.isOn('obd_bike_health'), crash_detection: deps.flags.isOn('crash_detection') },
         liveRateHz,
+        // Known catalog bike → its stock tyres; otherwise null and the core uses a wider default (honest ±).
+        bike: bikeGeometryFor(bike?.catalogId),
       };
       const { rideId } = await deps.engine().startRide(options);
       await deps.meta.set(PENDING_KEY(rideId), JSON.stringify({ bikeId, selfTest } satisfies RideMeta));

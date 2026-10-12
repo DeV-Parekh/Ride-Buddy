@@ -1,5 +1,6 @@
-import type { BrakingPattern, DataQualityNote, Placement, RideSummary, UnfinishedRide, WarningCode, WarningEvent, WarningSeverity } from '@/engine/types';
+import type { BrakingPattern, Corner, DataQualityNote, MeasuredValue, Placement, RideSummary, UnfinishedRide, WarningCode, WarningEvent, WarningSeverity } from '@/engine/types';
 import { formatDurationWords } from '@/format/time';
+import { toDeg } from '@/format/units';
 
 /** Plain sentences for core's closed set of `dataQuality.notes` (plan §3.4 rule 8: the honesty mechanism). */
 export const NOTE_TEXT: Record<DataQualityNote, string> = {
@@ -35,6 +36,51 @@ export const PLACEMENT_LABELS: Record<Placement, string> = {
 
 export function leanMethodLabel(method: RideSummary['lean']['method']): string {
   return method === 'KINEMATIC' ? 'effective lean (bike + rider)' : 'bike lean';
+}
+
+/**
+ * A ride's max lean as shown to the rider (CONTRACTS §3.3 v1.8): bike (chassis) lean when the result carries it —
+ * the number riders compare with TFTs and track data — otherwise effective lean (results from older cores).
+ */
+export function rideLeanView(lean: RideSummary['lean']): {
+  bike: boolean;
+  maxLeftRad: MeasuredValue;
+  maxRightRad: MeasuredValue;
+  /** What the number is, for labels: "bike lean" or "effective lean". */
+  noun: string;
+  caption: string;
+} {
+  const b = lean.bike;
+  if (b) {
+    const measured = b.method === 'MEASURED';
+    const eff = [lean.maxLeftRad.value, lean.maxRightRad.value].every((v) => v != null)
+      ? ` Effective lean (you and the bike together): ${Math.round(toDeg(lean.maxLeftRad.value ?? 0))}° left, ${Math.round(toDeg(lean.maxRightRad.value ?? 0))}° right.`
+      : '';
+    return {
+      bike: true,
+      maxLeftRad: b.maxLeftRad,
+      maxRightRad: b.maxRightRad,
+      noun: 'bike lean',
+      caption: measured
+        ? 'Bike lean, measured by the phone on its rigid mount.'
+        : `Bike lean, estimated from how hard you turned plus your bike's tyres; ± shows the uncertainty.${eff}`,
+    };
+  }
+  return {
+    bike: false,
+    maxLeftRad: lean.maxLeftRad,
+    maxRightRad: lean.maxRightRad,
+    noun: lean.method === 'KINEMATIC' ? 'effective lean' : 'bike lean',
+    caption:
+      lean.method === 'KINEMATIC'
+        ? 'Lean is the effective lean (bike + rider) — the tilt of you and the bike together; the bike itself leans a few degrees more.'
+        : 'Lean is the bike lean.',
+  };
+}
+
+/** A corner's max lean as shown: bike lean when present (v1.8), else effective lean. */
+export function cornerMaxLean(c: Pick<Corner, 'maxLeanRad' | 'maxBikeLeanRad'>): { mv: MeasuredValue; bike: boolean } {
+  return c.maxBikeLeanRad ? { mv: c.maxBikeLeanRad, bike: true } : { mv: c.maxLeanRad, bike: false };
 }
 
 export const BRAKING_PATTERN_TEXT: Record<BrakingPattern, { label: string; explain: string }> = {

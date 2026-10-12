@@ -7,7 +7,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { ActivityIndicator, AppState, Pressable, View, useWindowDimensions } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { gnssWord, leanWaitingText, liveLayout, liveLeanLabel, shouldKeepAwake, sunlightActive } from '@/analysis/live';
+import { gnssWord, leanWaitingText, liveLayout, liveLeanNote, liveLeanView, shouldKeepAwake, sunlightActive } from '@/analysis/live';
 import { PLACEMENT_LABELS, warningText } from '@/analysis/dataQuality';
 import { useSettings } from '@/data/hooks';
 import { HoldButton } from '@/design/components/HoldButton';
@@ -343,18 +343,10 @@ function SpeedBlock({ units, hero }: { units: Units; hero: boolean }) {
 }
 
 function LeanBlock({ width, arcHeight, units }: { width: number; arcHeight: number; units: Units }) {
-  const [lean, leanConf, maxL, maxLConf, maxR, maxRConf, method] = useLive(
-    (m) =>
-      [
-        m?.leanRad.value ?? null,
-        m?.leanRad.confidence ?? null,
-        m?.maxLeanLeftRad.value ?? null,
-        m?.maxLeanLeftRad.confidence ?? null,
-        m?.maxLeanRightRad.value ?? null,
-        m?.maxLeanRightRad.confidence ?? null,
-        m?.leanMethod ?? null,
-      ] as const,
-  );
+  const [lean, leanConf, maxL, maxLConf, maxR, maxRConf, note] = useLive((m) => {
+    const v = liveLeanView(m);
+    return [v.cur.value, v.cur.confidence, v.maxL.value, v.maxL.confidence, v.maxR.value, v.maxR.confidence, liveLeanNote(v)] as const;
+  });
   const cur = formatLean(lean);
   const waiting = useLive((m) => leanWaitingText(m, units));
   return (
@@ -393,7 +385,7 @@ function LeanBlock({ width, arcHeight, units }: { width: number; arcHeight: numb
       </View>
       {/* Fixed-height line: either why the dial is idle, or what the number means. */}
       <Text variant="label" tone={waiting ? 'accent' : 'text2'} weight={waiting ? '700' : '400'} numberOfLines={1} testID="live-lean-note">
-        {waiting ?? `${liveLeanLabel(method ? { leanMethod: method } : null)}${leanConf ? ` · ${confidenceShort(leanConf)}` : ''}`}
+        {waiting ?? `${note}${leanConf ? ` · ${confidenceShort(leanConf)}` : ''}`}
       </Text>
       <PhaseStrip width={width} />
     </View>

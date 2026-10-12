@@ -12,7 +12,7 @@ import { Grid, ListRow, Segmented } from '@/design/components/Layout';
 import { Screen } from '@/design/components/Screen';
 import { Text } from '@/design/components/Text';
 import { space, touch } from '@/design/tokens';
-import { TRAIT_KEYS, type RidingStyleProfile, type TraitKey } from '@/engine/types';
+import { TRAIT_KEYS, type MeasuredValue, type RidingStyleProfile, type TraitKey } from '@/engine/types';
 import { atLeast, confidenceGlyph, displayMeasured } from '@/format/confidence';
 import { formatDurationWords, formatShortDate } from '@/format/time';
 import { formatDistance, formatLeanMagnitude, formatNumber } from '@/format/units';
@@ -102,6 +102,12 @@ export default function ProgressScreen() {
   const leanFmt = (v: number) => ({ value: formatLeanMagnitude(v), unit: '' });
   const leanL = allTime ? displayMeasured('Most lean, left', allTime.maxLeanLeftRad, leanFmt, { nullReason: 'no reliable corners yet' }) : null;
   const leanR = allTime ? displayMeasured('Most lean, right', allTime.maxLeanRightRad, leanFmt, { nullReason: 'no reliable corners yet' }) : null;
+  // "Effective lean · ≈41° bike lean · from 3 reliable rides": the record ride's own bike lean when it has one (v1.8).
+  const leanSub = (bike: MeasuredValue | undefined) => {
+    const b = bike ? displayMeasured('Bike lean', bike, leanFmt) : null;
+    const n = allTime?.leanRecordBasisRideCount ?? 0;
+    return ['Effective lean', b?.confidence ? `${b.text} bike lean` : null, `from ${n} reliable ride${n === 1 ? '' : 's'}`].filter(Boolean).join(' · ');
+  };
   const openRide = (id: string | null | undefined) => (id ? { onPress: () => router.push({ pathname: '/ride/[rideId]', params: { rideId: id } }) } : {});
   const rt = styleTitle(rolling);
 
@@ -266,14 +272,14 @@ export default function ProgressScreen() {
             />
             <ListRow
               title="Most lean, left"
-              subtitle={leanL?.confidence ? `Effective lean · from ${allTime.leanRecordBasisRideCount} reliable ride${allTime.leanRecordBasisRideCount === 1 ? '' : 's'}` : (leanL?.chip ?? undefined)}
+              subtitle={leanL?.confidence ? leanSub(allTime.recordBikeLean.left) : (leanL?.chip ?? undefined)}
               value={leanL?.text ?? '—'}
               icon="arrow-left-bold"
               {...openRide(allTime.leanRecordRideIds.left)}
             />
             <ListRow
               title="Most lean, right"
-              subtitle={leanR?.confidence ? `Effective lean · from ${allTime.leanRecordBasisRideCount} reliable ride${allTime.leanRecordBasisRideCount === 1 ? '' : 's'}` : (leanR?.chip ?? undefined)}
+              subtitle={leanR?.confidence ? leanSub(allTime.recordBikeLean.right) : (leanR?.chip ?? undefined)}
               value={leanR?.text ?? '—'}
               icon="arrow-right-bold"
               {...openRide(allTime.leanRecordRideIds.right)}
