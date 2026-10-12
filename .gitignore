@@ -19,6 +19,8 @@ Thumbs.db
 *.jks
 *.keystore
 !debug.keystore
+# The internal TEST-ONLY signing key is committed on purpose (app/credentials/README.md).
+!app/credentials/internal-test.keystore
 google-services.json
 GoogleService-Info.plist
 service-account*.json

@@ -1,0 +1,231 @@
+# Android APK: core jar → expo prebuild → engine unit tests → release build signed with the internal-test key →
+# signature check → artifact → the `internal-latest` pre-release (PHASE2_PLAN §4.2, docs/research/ci.md §2.6–§2.9).
+# Not run on pull_request (the same commits are built by their push); `[skip ci]` in a commit message skips it.
+name: android
+
+on:
+  push:
+    branches: [main, "claude/**"]
+    paths: ["app/**", "core/**", ".github/workflows/android.yml", "!**/*.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CI: "1"
+  EXPO_NO_TELEMETRY: "1"
+  EXPO_NO_GIT_STATUS: "1"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      apk: ${{ steps.apk.outputs.name }}
+      version_code: ${{ steps.version.outputs.code }}
+      version_name: ${{ steps.version.outputs.name }}
+      maps: ${{ steps.prebuild.outputs.maps }}
+      sentry: ${{ steps.prebuild.outputs.sentry }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # 17 is listed last, so it is JAVA_HOME (Gradle 9.3 / AGP 8.12 / RN 0.86); 21 stays at JAVA_HOME_21_X64 for core.
+      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        with:
+          distribution: temurin
+          java-version: |
+            21
+            17
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
+        with:
+          cache-provider: basic
+          cache-read-only: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/claude/') }}
+
+      - name: Gradle memory for a 2-core / 8 GB runner
+        run: |
+          mkdir -p "${GRADLE_USER_HOME:-$HOME/.gradle}"
+          cat >> "${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties" <<'PROPS'
+          org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=1g -XX:+HeapDumpOnOutOfMemoryError -Dfile.encoding=UTF-8
+          kotlin.daemon.jvmargs=-Xmx1536m
+          org.gradle.workers.max=2
+          org.gradle.caching=true
+          PROPS
+
+      - name: Version
+        id: version
+        run: |
+          code=$((100 + GITHUB_RUN_NUMBER))
+          name="0.2.${GITHUB_RUN_NUMBER}"
+          {
+            echo "RB_VERSION_CODE=$code"
+            echo "RB_VERSION_NAME=$name"
+            echo "RB_BUILD_SHA=$GITHUB_SHA"
+            echo "RB_CHANNEL=internal"
+          } >> "$GITHUB_ENV"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - name: Publish the core jar (JDK 21)
+        working-directory: core
+        run: JAVA_HOME="$JAVA_HOME_21_X64" ./gradlew publishAllPublicationsToEngineLocalRepository --no-daemon
+
+      - name: npm ci
+        working-directory: app
+        run: npm ci
+
+      - name: NDK and CMake (the versions React Native pins)
+        run: |
+          NDK=$(sed -nE 's/^ndkVersion = "(.*)"/\1/p' app/node_modules/react-native/gradle/libs.versions.toml)
+          test -n "$NDK" || { echo "::error::could not read ndkVersion from react-native"; exit 1; }
+          echo "NDK $NDK"
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" --install "ndk;$NDK" "cmake;3.22.1" > /dev/null
+
+      - name: Expo prebuild
+        id: prebuild
+        working-directory: app
+        env:
+          GOOGLE_MAPS_API_KEY: ${{ secrets.GOOGLE_MAPS_API_KEY }}
+          SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+          SENTRY_DISABLE_AUTO_UPLOAD: "true"
+        run: |
+          maps=off; [ -n "$GOOGLE_MAPS_API_KEY" ] && maps=on
+          sentry=off; [ -n "$SENTRY_DSN" ] && sentry=on
+          echo "maps=$maps sentry=$sentry"
+          echo "maps=$maps" >> "$GITHUB_OUTPUT"
+          echo "sentry=$sentry" >> "$GITHUB_OUTPUT"
+          npx expo prebuild --platform android --clean --no-install
+          grep -q "@ride-engine core repository" android/build.gradle || { echo "::error::ride-engine plugin did not run"; exit 1; }
+          grep -q "@ride-buddy internal signing" android/app/build.gradle || { echo "::error::signing plugin did not run"; exit 1; }
+
+      - name: Engine unit tests
+        working-directory: app/android
+        run: |
+          ./gradlew projects --no-daemon -q | tee projects.txt
+          grep -q "ride-engine" projects.txt || { echo "::error::the :ride-engine Gradle project is missing (autolinking)"; exit 1; }
+          ./gradlew :ride-engine:testReleaseUnitTest --no-daemon
+
+      - name: Build the release APK
+        working-directory: app/android
+        env:
+          SENTRY_DISABLE_AUTO_UPLOAD: "true"
+        run: ./gradlew :app:assembleRelease -PreactNativeArchitectures=arm64-v8a,armeabi-v7a --no-daemon --build-cache
+
+      - name: Verify signature and package
+        run: |
+          APK=app/android/app/build/outputs/apk/release/app-release.apk
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/36.* | sort -V | tail -1)
+          out=$("$BT/apksigner" verify --print-certs --verbose "$APK")
+          echo "$out" | grep -E "Verified using|Signer #1 certificate (DN|SHA-256)"
+          echo "$out" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" || { echo "::error::APK is not v2-signed"; exit 1; }
+          got=$(echo "$out" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | tr -d '[:space:]')
+          want=$(tr -d '[:space:]' < app/credentials/internal-test.sha256)
+          [ "$got" = "$want" ] || { echo "::error::APK certificate $got is not the internal-test key $want"; exit 1; }
+          badging=$("$BT/aapt2" dump badging "$APK" | head -1)
+          echo "$badging"
+          echo "$badging" | grep -q "name='com.ridebuddy.app'" || { echo "::error::unexpected package name"; exit 1; }
+          echo "$badging" | grep -q "versionCode='$RB_VERSION_CODE'" || { echo "::error::unexpected versionCode"; exit 1; }
+          ls -l "$APK"
+          df -h / | tail -1
+          du -sh ~/.gradle app/node_modules 2>/dev/null || true
+
+      - name: Name the APK
+        id: apk
+        run: |
+          name="RideBuddy-${RB_VERSION_NAME}-${GITHUB_SHA::7}.apk"
+          cp app/android/app/build/outputs/apk/release/app-release.apk "$name"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          path: ${{ steps.apk.outputs.name }}
+          archive: false
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload build reports
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: android-build-reports
+          path: |
+            app/android/app/build/reports/
+            app/android/**/build/test-results/
+            app/android/hs_err_pid*.log
+          retention-days: 3
+          if-no-files-found: ignore
+
+  # Only `gh` and shell run with the write token; no checkout, no npm (docs/research/ci.md §2.7).
+  release:
+    needs: build
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: release-internal
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: internal-latest
+      APK: ${{ needs.build.outputs.apk }}
+      VERSION_CODE: ${{ needs.build.outputs.version_code }}
+      VERSION_NAME: ${{ needs.build.outputs.version_name }}
+      MAPS: ${{ needs.build.outputs.maps }}
+      SENTRY: ${{ needs.build.outputs.sentry }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ needs.build.outputs.apk }}
+
+      - name: Publish to the internal-latest pre-release
+        run: |
+          set -euo pipefail
+          test -f "$APK"
+          cat > notes.md <<NOTES
+          **TEST BUILD — not for the Play Store.** Internal build for Ride Buddy testers. Install over the previous build; never uninstall (rides live only on the phone).
+
+          - Version: ${VERSION_NAME} (versionCode: ${VERSION_CODE})
+          - Commit: ${GITHUB_SHA} on ${GITHUB_REF_NAME}
+          - Built: $(date -u +%Y-%m-%dT%H:%MZ)
+          - maps: ${MAPS} · sentry: ${SENTRY}
+
+          Download **RideBuddy-internal.apk** (always the newest build). Older builds are kept as RideBuddy-0.2.N-<commit>.apk. Install guide: docs/INSTALL_ANDROID.md.
+          NOTES
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            prev=$(gh release view "$TAG" --json body -q .body | sed -n 's/.*versionCode: \([0-9][0-9]*\).*/\1/p' | head -1)
+            if [ -n "$prev" ] && [ "$VERSION_CODE" -lt "$prev" ]; then
+              echo "::error::versionCode $VERSION_CODE is lower than the released $prev (phones would refuse the downgrade)"
+              exit 1
+            fi
+            gh release edit "$TAG" --notes-file notes.md --prerelease
+          else
+            gh release create "$TAG" --target "$DEFAULT_BRANCH" --prerelease --latest=false \
+              --title "Ride Buddy internal (latest)" --notes-file notes.md
+          fi
+          cp "$APK" RideBuddy-internal.apk
+          gh release upload "$TAG" RideBuddy-internal.apk "$APK" --clobber
+          # Keep the 5 newest versioned APKs as rollback copies.
+          gh release view "$TAG" --json assets -q '.assets[].name' \
+            | sed -n 's/^RideBuddy-0\.2\.\([0-9][0-9]*\)-[0-9a-f]\{7\}\.apk$/\1 &/p' \
+            | sort -n | head -n -5 | cut -d' ' -f2 \
+            | while read -r old; do gh release delete-asset "$TAG" "$old" -y; done
+          echo "Published $APK as $TAG"

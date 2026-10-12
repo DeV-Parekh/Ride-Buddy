@@ -1,3 +1,4 @@
 # workflows
 
-GitHub Actions CI: core tests, worker tests, db tests, Android APK build (added in Phase 1/2).
+GitHub Actions CI — see `docs/BUILD.md` for what each workflow runs and when, and `docs/research/ci.md` for the design.
+Actions are pinned to full commit SHAs (version in the trailing comment).

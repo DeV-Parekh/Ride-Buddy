@@ -1,0 +1,49 @@
+# Supabase Postgres schema: migrations + pgTAP + splinter on a throwaway cluster, PG 16 and 17
+# (docs/research/ci.md §2.4). Exit code 2 (prerequisites missing) fails the job; it is never a skip.
+name: db
+
+on:
+  push:
+    branches: [main, "claude/**"]
+    paths: ["backend/db/**", "docs/fixtures/**", ".github/workflows/db.yml"]
+  pull_request:
+    branches: [main]
+    paths: ["backend/db/**", "docs/fixtures/**", ".github/workflows/db.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pgtap:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ["16", "17"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Add the PGDG apt repository (PG 17)
+        if: matrix.pg == '17'
+        run: sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+      - name: Install PostgreSQL ${{ matrix.pg }}, PostGIS, pgTAP
+        env:
+          PG: ${{ matrix.pg }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y "postgresql-$PG" "postgresql-$PG-postgis-3" "postgresql-$PG-pgtap" libtap-parser-sourcehandler-pgtap-perl
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: backend/db/harness/.cache
+          key: splinter-${{ hashFiles('backend/db/harness/run-tests.sh') }}
+      - name: pgTAP + splinter
+        env:
+          PG_MAJOR: ${{ matrix.pg }}
+        run: backend/db/harness/run-tests.sh

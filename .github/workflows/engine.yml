@@ -1,0 +1,65 @@
+# Ride-engine Kotlin without the Android SDK (PHASE2_PLAN §5.1): the verify/ project compiles the Android-free engine
+# code against core, runs its JUnit tests (simulated rides, kill + recovery, OBD transcripts) and typechecks the
+# Android code against android-all (API 35) and the Expo module against stubs.
+name: engine
+
+on:
+  push:
+    branches: [main, "claude/**"]
+    paths:
+      - "core/**"
+      - "app/modules/ride-engine/android/**"
+      - "app/modules/ride-engine/verify/**"
+      - "app/modules/ride-engine/src/__tests__/fixtures/**"
+      - ".github/workflows/engine.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "core/**"
+      - "app/modules/ride-engine/android/**"
+      - "app/modules/ride-engine/verify/**"
+      - "app/modules/ride-engine/src/__tests__/fixtures/**"
+      - ".github/workflows/engine.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CI: "1"
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
+        with:
+          cache-provider: basic
+          cache-read-only: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/claude/') }}
+          gradle-version: "8.14.3"
+      - name: Publish the core jar
+        working-directory: core
+        run: ./gradlew publishAllPublicationsToEngineLocalRepository --no-daemon
+      - name: Engine verify (tests + Android/Expo typecheck)
+        run: gradle -p app/modules/ride-engine/verify check --no-daemon
+      - name: API 29 floor report (informational)
+        run: gradle -p app/modules/ride-engine/verify apiFloorReport --no-daemon -q
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: engine-test-reports
+          path: app/modules/ride-engine/verify/build/reports/tests/
+          retention-days: 7
