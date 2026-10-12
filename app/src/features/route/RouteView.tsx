@@ -24,7 +24,7 @@ const GoogleMap: ComponentType<MapProps> | null = mapsEnabled()
   : null;
 
 /** Route on a Google map when the build has a key; otherwise a drawn path with an honest caption (plan §2.6). */
-export function RouteView({ points, corners, height = 220, interactive = false }: { points: readonly LatLon[]; corners?: readonly Corner[]; height?: number; interactive?: boolean }) {
+export function RouteView({ points, corners, height = 220, interactive = false, drawIn = false }: { points: readonly LatLon[]; corners?: readonly Corner[]; height?: number; interactive?: boolean; drawIn?: boolean }) {
   const { colors } = useTheme();
   const frame = { borderRadius: radius.md, overflow: 'hidden' as const, backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border };
   if (points.length < 2) {
@@ -44,7 +44,7 @@ export function RouteView({ points, corners, height = 220, interactive = false }
   }
   return (
     <View style={frame} testID="route-sketch">
-      <RouteSketch points={points} height={height} {...(corners ? { corners } : {})} />
+      <RouteSketch points={points} height={height} {...(corners ? { corners } : {})} drawIn={drawIn} />
       <Text variant="caption" tone="text3" style={{ position: 'absolute', bottom: 6, left: 10 }}>
         Map preview unavailable in this build
       </Text>

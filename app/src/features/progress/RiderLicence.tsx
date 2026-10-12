@@ -7,6 +7,7 @@ import { useSetSetting } from '@/data/hooks';
 import { Odometer } from '@/design/components/Odometer';
 import { Text } from '@/design/components/Text';
 import { haptic } from '@/design/haptics';
+import { useReduceMotion } from '@/design/motion';
 import { useTheme } from '@/design/theme';
 import { palettes, slant, space, THEME_IDS, THEME_INFO, touch } from '@/design/tokens';
 import { atLeast } from '@/format/confidence';
@@ -24,10 +25,11 @@ export function RiderLicence({ rolling }: { rolling: RidingStyleProfile | null |
   const { colors } = useTheme();
   const t = styleTitle(rolling);
   const [w, setW] = useState(0);
+  const reduced = useReduceMotion();
   const sheen = useSharedValue(-1);
   useEffect(() => {
-    if (w > 0) sheen.set(withDelay(500, withTiming(1, { duration: 1100, easing: Easing.out(Easing.cubic) })));
-  }, [w, sheen]);
+    if (w > 0 && !reduced) sheen.set(withDelay(500, withTiming(1, { duration: 1100, easing: Easing.out(Easing.cubic) })));
+  }, [w, sheen, reduced]);
   const sheenStyle = useAnimatedStyle(() => ({ transform: [{ translateX: sheen.get() * w }, { skewX: '-20deg' }] }));
   const traits = rolling?.traits;
   return (

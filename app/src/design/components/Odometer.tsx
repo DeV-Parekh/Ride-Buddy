@@ -2,6 +2,7 @@ import { useEffect } from 'react';
 import { View } from 'react-native';
 import Animated, { Easing, useAnimatedStyle, useSharedValue, withDelay, withTiming } from 'react-native-reanimated';
 
+import { useReduceMotion } from '../motion';
 import { useTheme } from '../theme';
 import { fonts, type Palette } from '../tokens';
 
@@ -9,10 +10,11 @@ const DIGITS = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
 
 function Drum({ digit, size, color, delayMs, durationMs }: { digit: number; size: number; color: string; delayMs: number; durationMs: number }) {
   const h = Math.round(size * 1.1);
+  const reduced = useReduceMotion();
   const y = useSharedValue(0);
   useEffect(() => {
-    y.set(withDelay(delayMs, withTiming(-digit * h, { duration: durationMs, easing: Easing.bezier(0.2, 0.8, 0.2, 1) })));
-  }, [digit, h, delayMs, durationMs, y]);
+    y.set(reduced ? -digit * h : withDelay(delayMs, withTiming(-digit * h, { duration: durationMs, easing: Easing.bezier(0.2, 0.8, 0.2, 1) })));
+  }, [digit, h, delayMs, durationMs, y, reduced]);
   const style = useAnimatedStyle(() => ({ transform: [{ translateY: y.get() }] }));
   return (
     <View style={{ height: h, width: size * 0.56, overflow: 'hidden' }}>

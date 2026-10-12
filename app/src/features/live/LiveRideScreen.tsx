@@ -102,7 +102,7 @@ export default function LiveRideScreen() {
     try {
       const { rideId } = await rideService.stopRide();
       haptic('heavy');
-      router.replace({ pathname: '/ride/[rideId]', params: { rideId } });
+      router.replace({ pathname: '/ride/[rideId]', params: { rideId, reveal: '1' } });
     } catch (e) {
       // The result is still in the engine's outbox and is saved on the next sync.
       setError(engineErrorCode(e) === 'NOT_RECORDING' ? 'No ride is recording.' : `Could not finish the ride: ${e instanceof Error ? e.message : String(e)}`);
@@ -154,8 +154,8 @@ function NoRide({ onHome }: { onHome: () => void }) {
   return (
     <View style={{ flex: 1, backgroundColor: colors.bg, padding: space.lg, paddingTop: insets.top + space.xl, gap: space.md }}>
       <Text variant="title">No ride in progress</Text>
-      <Text tone="text2">Start a ride from Home. If a ride was interrupted, Home shows it under “Unfinished ride”.</Text>
-      <Button label="Go to Home" onPress={onHome} />
+      <Text tone="text2">Start a ride from the Garage. If a ride was interrupted, the Garage shows it under “Unfinished ride”.</Text>
+      <Button label="Go to Garage" onPress={onHome} />
     </View>
   );
 }
@@ -304,7 +304,7 @@ function StatusRow({ paused, onBack }: { paused: boolean; onBack: () => void }) 
   const g = gnssWord(gnss);
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: space.sm, minHeight: 48 }}>
-      <Pressable onPress={onBack} accessibilityRole="button" accessibilityLabel="Back to Home, the ride keeps recording" hitSlop={12} style={{ minWidth: 48, minHeight: 48, justifyContent: 'center' }}>
+      <Pressable onPress={onBack} accessibilityRole="button" accessibilityLabel="Back to the Garage, the ride keeps recording" hitSlop={12} style={{ minWidth: 48, minHeight: 48, justifyContent: 'center' }}>
         <Icon name="chevron-down" size={28} />
       </Pressable>
       <View style={{ width: 14, height: 14, borderRadius: 7, backgroundColor: paused ? colors.warn : colors.danger }} />
@@ -360,10 +360,10 @@ function LeanBlock({ width, arcHeight }: { width: number; arcHeight: number }) {
     <View style={{ alignItems: 'center', width }}>
       <View style={{ flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'space-between', width }}>
         <View accessible accessibilityLabel={`Max lean left ${formatLeanMagnitude(maxL)}, ${confidenceShort(maxLConf)}`}>
-          <Text variant="label" tone="leanLeft" weight="700">
-            MAX L
+          <Text variant="tag" tone="text2">
+            Max L
           </Text>
-          <Text variant="liveMedium" tone="leanLeft" numeric>
+          <Text variant="liveMedium" numeric>
             {formatLeanMagnitude(maxL)}
           </Text>
           <Text variant="label" tone="text2">
@@ -376,10 +376,10 @@ function LeanBlock({ width, arcHeight }: { width: number; arcHeight: number }) {
           </Text>
         </View>
         <View style={{ alignItems: 'flex-end' }} accessible accessibilityLabel={`Max lean right ${formatLeanMagnitude(maxR)}, ${confidenceShort(maxRConf)}`}>
-          <Text variant="label" tone="leanRight" weight="700">
-            MAX R
+          <Text variant="tag" tone="text2">
+            Max R
           </Text>
-          <Text variant="liveMedium" tone="leanRight" numeric>
+          <Text variant="liveMedium" numeric>
             {formatLeanMagnitude(maxR)}
           </Text>
           <Text variant="label" tone="text2">
@@ -392,6 +392,37 @@ function LeanBlock({ width, arcHeight }: { width: number; arcHeight: number }) {
         {liveLeanLabel(method ? { leanMethod: method } : null)}
         {leanConf ? ` · ${confidenceShort(leanConf)}` : ''}
       </Text>
+      <PhaseStrip width={width} />
+    </View>
+  );
+}
+
+const PHASES = [
+  { key: 'STRAIGHT', label: 'Straight' },
+  { key: 'ENTRY', label: 'Entry' },
+  { key: 'APEX', label: 'Apex' },
+  { key: 'EXIT', label: 'Exit' },
+] as const;
+
+/** Four fixed segments (TFT style): where you are in the current corner. Fixed slots, so nothing ever shifts. */
+function PhaseStrip({ width }: { width: number }) {
+  const { colors } = useTheme();
+  const phase = useLive((m) => (m?.corner ? m.corner.phase : m?.motion === 'MOVING' ? 'STRAIGHT' : null));
+  return (
+    <View style={{ flexDirection: 'row', gap: 6, width, marginTop: space.xs, paddingHorizontal: 4 }} accessible accessibilityLabel={phase ? `Corner phase: ${phase.toLowerCase()}` : 'Stopped'} testID="live-phase">
+      {PHASES.map((p) => {
+        const on = p.key === phase;
+        return (
+          <View
+            key={p.key}
+            style={{ flex: 1, height: 28, alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: on ? colors.accent : colors.border, backgroundColor: on ? colors.accent : 'transparent', transform: [{ skewX: '-12deg' }] }}
+          >
+            <Text variant="tag" tone={on ? 'onAccent' : 'text3'} style={{ fontSize: 9, lineHeight: 12, transform: [{ skewX: '12deg' }] }}>
+              {p.label}
+            </Text>
+          </View>
+        );
+      })}
     </View>
   );
 }
@@ -427,8 +458,8 @@ function HealthBlock({ units, large, stacked }: { units: Units; large: boolean; 
   return (
     <View style={{ flexDirection: stacked ? 'column' : 'row', gap: stacked ? space.xs : space.xl, justifyContent: 'center' }}>
       <View accessible accessibilityLabel={`Distance ${d.value} ${d.unit}`}>
-        <Text variant="label" tone="text2" weight="700">
-          DISTANCE
+        <Text variant="tag" tone="text2">
+          Distance
         </Text>
         <Text variant={large ? 'liveLarge' : 'liveMedium'} numeric tone={distConf === 'low' ? 'text3' : 'text'} testID="live-distance" numberOfLines={1} adjustsFontSizeToFit>
           {distConf === 'medium' ? '≈' : ''}
@@ -440,8 +471,8 @@ function HealthBlock({ units, large, stacked }: { units: Units; large: boolean; 
         </Text>
       </View>
       <View accessible accessibilityLabel={`Moving time ${formatClock(moving)}`}>
-        <Text variant="label" tone="text2" weight="700">
-          MOVING
+        <Text variant="tag" tone="text2">
+          Moving
         </Text>
         <Text variant={large ? 'liveLarge' : 'liveMedium'} numeric numberOfLines={1} adjustsFontSizeToFit>
           {formatClock(moving)}

@@ -12,7 +12,7 @@ import { Chip } from '@/design/components/Chip';
 import { EmptyState } from '@/design/components/Layout';
 import { Text } from '@/design/components/Text';
 import { useTheme } from '@/design/theme';
-import { space } from '@/design/tokens';
+import { slant, space } from '@/design/tokens';
 import { formatMonthHeader } from '@/format/time';
 
 import { RideCard } from './RideCard';
@@ -34,7 +34,7 @@ export function groupByMonth(rides: readonly RideListItem[]): Row[] {
   return rows;
 }
 
-/** History (research §7.9): newest first, grouped by month, keyset-paginated, filter by bike, test rides hidden. */
+/** Journal (design round 5; research §7.9): newest first, grouped by month, keyset-paginated, filter by bike, test rides hidden. */
 export default function HistoryScreen() {
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
@@ -60,9 +60,14 @@ export default function HistoryScreen() {
         onEndReachedThreshold={0.5}
         ListHeaderComponent={
           <View style={{ gap: space.sm, paddingVertical: space.md }}>
-            <Text variant="display" accessibilityRole="header">
-              History
-            </Text>
+            <View style={{ gap: 2 }}>
+              <Text variant="tag" tone="text3">
+                Journal
+              </Text>
+              <Text variant="display" accessibilityRole="header">
+                Your rides
+              </Text>
+            </View>
             {bikes.length > 1 ? (
               <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: space.xs }}>
                 <Chip label="All bikes" tone={bikeId === undefined ? 'accent' : 'neutral'} onPress={() => setBikeId(undefined)} />
@@ -75,9 +80,12 @@ export default function HistoryScreen() {
         }
         renderItem={({ item }) =>
           item.kind === 'header' ? (
-            <Text variant="label" tone="text2" weight="700" style={{ paddingTop: space.md, paddingBottom: space.xs }}>
-              {item.title.toUpperCase()}
-            </Text>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: space.xs, paddingTop: space.md, paddingBottom: space.xs }}>
+              <View style={{ width: 4, height: 14, backgroundColor: colors.accent, transform: [{ skewX: `${slant}deg` }] }} />
+              <Text variant="tag" tone="text2" style={{ textTransform: 'none' }}>
+                {item.title.toUpperCase()}
+              </Text>
+            </View>
           ) : (
             <View style={{ paddingBottom: space.sm }}>
               <RideCard ride={item.ride} units={units} />
@@ -91,8 +99,8 @@ export default function HistoryScreen() {
             <EmptyState
               icon="road-variant"
               title="No rides yet"
-              body="Your rides will appear here — start your first ride from Home."
-              action={<Button label="Go to Home" onPress={() => router.push('/')} />}
+              body="Your rides will appear here — start your first ride from the Garage."
+              action={<Button label="Go to Garage" onPress={() => router.push('/')} />}
             />
           )
         }

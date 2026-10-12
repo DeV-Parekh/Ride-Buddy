@@ -20,5 +20,22 @@ Binding rules from the founder so far: clean, techy, premium "high-end racing ga
   ≥ 4.5:1 on every surface, body text ≥ 7:1, `danger` never equal to the accent (Redline moves safety to yellow).
   Sunlight mode on the riding screen still overrides with its high-contrast schemes.
 - **Fonts** switched to Titillium Web + Michroma (Text variant `tag` = Michroma uppercase label).
-- Next: rebuild the screens to the round-5 structure and motion (Garage/Journal/Atlas/Rider, hold-to-ignite,
-  results reveal, rolling digits).
+- **Screens rebuilt to round 5** (same data, logic and tests underneath):
+  - Tabs **Garage · Journal · Atlas · Rider** (`design/components/GameTabBar.tsx`): fixed slots, Michroma labels, a
+    slanted accent indicator that slides; Settings opens from Rider.
+  - **Garage** (`features/home/HomeScreen.tsx`): bike line art that draws itself over a theme glow
+    (`features/garage/BikeArt.tsx`), distance ridden on rolling drums (`design/components/Odometer.tsx`), slanted
+    Start, readiness chips, last ride, this week.
+  - **Journal**: Michroma kicker, accent month markers.
+  - **Atlas** (`features/atlas/AtlasScreen.tsx`): every ridden road glows through a hex fog of war
+    (`analysis/atlas.ts`, unit-tested), own totals on drums. Place stamps wait for real place names (no invented data).
+  - **Rider** (`features/progress/`): licence card (30-day style title, three own trait scores, `--` until medium
+    confidence, one-off sheen), one-tap theme swatches, settings gear, then the existing progress content.
+  - **Riding screen**: TFT tick dial with accent wedge and max-lean triangles (`features/live/LeanArc.tsx`), fixed
+    4-segment corner phase strip (Straight/Entry/Apex/Exit from `LiveMetrics.corner.phase`), Michroma labels.
+  - **Ride-complete reveal** (`features/summary/Reveal.tsx`), only straight after a ride (`?reveal=1`): route draws
+    on, "Ride complete" flag slides in, title types itself (space reserved, no reflow), style card flips with a haptic.
+  - Components: slanted primary/hold buttons, chips and segmented controls; accent tick on card titles; sharper corners.
+  - Onboarding's last step lets a new rider pick a theme.
+  - Every decorative animation honours the phone's "Remove animations" setting (`design/motion.ts`).
+- Not verified on a phone yet: the founder's next APK install is the first real look.

@@ -23,7 +23,7 @@ export default function RecoverScreen() {
   if (unfinished.length === 0) {
     return (
       <Screen header>
-        <EmptyState icon="check-circle-outline" title="Nothing to recover" body="There is no unfinished ride." action={<Button label="Go to Home" onPress={() => router.replace('/')} />} />
+        <EmptyState icon="check-circle-outline" title="Nothing to recover" body="There is no unfinished ride." action={<Button label="Go to Garage" onPress={() => router.replace('/')} />} />
       </Screen>
     );
   }

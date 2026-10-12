@@ -12,6 +12,7 @@ import { EmptyState } from '@/design/components/Layout';
 import { Odometer } from '@/design/components/Odometer';
 import { Screen } from '@/design/components/Screen';
 import { Text } from '@/design/components/Text';
+import { useReduceMotion } from '@/design/motion';
 import { useTheme } from '@/design/theme';
 import { space } from '@/design/tokens';
 import type { LatLon } from '@/engine/types';
@@ -25,11 +26,12 @@ const FOG_OPACITY = [0.45, 0.7, 0.9];
 function AtlasCanvas({ routes }: { routes: LatLon[][] }) {
   const { colors } = useTheme();
   const [width, setWidth] = useState(0);
+  const reduced = useReduceMotion();
   const end = useSharedValue(0);
   useEffect(() => {
     end.set(0);
-    end.set(withDelay(200, withTiming(1, { duration: 1600, easing: Easing.bezier(0.2, 0.8, 0.2, 1) })));
-  }, [end, routes]);
+    end.set(reduced ? 1 : withDelay(200, withTiming(1, { duration: 1600, easing: Easing.bezier(0.2, 0.8, 0.2, 1) })));
+  }, [end, routes, reduced]);
 
   const drawn = useMemo(() => {
     if (width <= 0) return null;

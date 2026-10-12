@@ -1,15 +1,38 @@
 import { Canvas, Circle, Path, Skia, type SkPath } from '@shopify/react-native-skia';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { View, type LayoutChangeEvent } from 'react-native';
+import { Easing, useSharedValue, withDelay, withTiming } from 'react-native-reanimated';
 
 import { downsample } from '@/analysis/polyline';
 import { cornerMarkers, makeProjector } from '@/analysis/route';
+import { useReduceMotion } from '@/design/motion';
 import { useTheme } from '@/design/theme';
 import type { Corner, LatLon } from '@/engine/types';
 
 /** Skia drawing of a route (no map tiles): used when the build has no Maps key, and for list thumbnails. */
-export function RouteSketch({ points, height, corners, maxPoints = 1500, strokeWidth = 4 }: { points: readonly LatLon[]; height: number; corners?: readonly Corner[]; maxPoints?: number; strokeWidth?: number }) {
+export function RouteSketch({
+  points,
+  height,
+  corners,
+  maxPoints = 1500,
+  strokeWidth = 4,
+  drawIn = false,
+}: {
+  points: readonly LatLon[];
+  height: number;
+  corners?: readonly Corner[];
+  maxPoints?: number;
+  strokeWidth?: number;
+  /** Draw the route on from start to finish (ride-complete reveal). */
+  drawIn?: boolean;
+}) {
   const { colors } = useTheme();
+  const reduced = useReduceMotion();
+  const animate = drawIn && !reduced;
+  const end = useSharedValue(animate ? 0 : 1);
+  useEffect(() => {
+    end.set(!animate ? 1 : withDelay(300, withTiming(1, { duration: 1400, easing: Easing.bezier(0.4, 0, 0.2, 1) })));
+  }, [animate, end]);
   const [width, setWidth] = useState(0);
   const onLayout = (e: LayoutChangeEvent) => setWidth(Math.round(e.nativeEvent.layout.width));
   const pts = downsample(points, maxPoints);
@@ -26,18 +49,18 @@ export function RouteSketch({ points, height, corners, maxPoints = 1500, strokeW
   }
   const start = project && pts[0] ? project(pts[0]) : null;
   const last = pts[pts.length - 1];
-  const end = project && last ? project(last) : null;
+  const finish = project && last ? project(last) : null;
   const markers = project && corners ? cornerMarkers(corners).map((m) => ({ ...m, ...project({ lat: m.lat, lon: m.lon }) })) : [];
   return (
     <View onLayout={onLayout} style={{ height, width: '100%' }} importantForAccessibility="no-hide-descendants">
       {path ? (
         <Canvas style={{ width, height }}>
-          <Path path={path} style="stroke" strokeWidth={strokeWidth} color={colors.accent} strokeJoin="round" strokeCap="round" />
+          <Path path={path} style="stroke" strokeWidth={strokeWidth} color={colors.accent} strokeJoin="round" strokeCap="round" start={0} end={end} />
           {markers.map((m) => (
             <Circle key={m.index} cx={m.x} cy={m.y} r={m.band === 'strong' ? 6 : m.band === 'moderate' ? 4.5 : 3} color={m.direction === 'LEFT' ? colors.leanLeft : colors.leanRight} />
           ))}
           {start ? <Circle cx={start.x} cy={start.y} r={strokeWidth * 1.6} color={colors.ok} /> : null}
-          {end ? <Circle cx={end.x} cy={end.y} r={strokeWidth * 1.6} color={colors.danger} /> : null}
+          {finish ? <Circle cx={finish.x} cy={finish.y} r={strokeWidth * 1.6} color={colors.text} /> : null}
         </Canvas>
       ) : null}
     </View>

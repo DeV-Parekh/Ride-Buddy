@@ -19,6 +19,7 @@ import { Icon } from '@/design/components/Icon';
 import { Divider, EmptyState, Grid, ListRow, SwitchRow } from '@/design/components/Layout';
 import { Screen } from '@/design/components/Screen';
 import { Text } from '@/design/components/Text';
+import { useTheme } from '@/design/theme';
 import { holdMs, space } from '@/design/tokens';
 import { engineErrorCode } from '@/engine/types';
 import { displayMeasured } from '@/format/confidence';
@@ -28,15 +29,19 @@ import { TextField } from '@/features/bikes/BikePicker';
 import { RouteView } from '@/features/route/RouteView';
 import { useServices } from '@/services/ServicesProvider';
 
+import { FLIP_AT, FlipIn, RevealFlag, RevealTitle } from './Reveal';
+
 /** Ride summary (research §7.6, plan §3.4): route, key stats with confidence, data quality, full table, actions. */
 export default function SummaryScreen() {
-  const { rideId } = useLocalSearchParams<{ rideId: string }>();
+  const { rideId, reveal } = useLocalSearchParams<{ rideId: string; reveal?: string }>();
+  const revealing = reveal === '1';
   const ride = useRide(rideId);
   const corners = useCorners(rideId).data;
   const profile = useRideProfile(rideId).data;
   const settings = useSettings().data;
   const units = settings?.units ?? 'metric';
   const router = useRouter();
+  const { colors } = useTheme();
 
   if (ride.isLoading) {
     return (
@@ -61,19 +66,23 @@ export default function SummaryScreen() {
   return (
     <Screen header testID="summary">
       <Stack.Screen options={{ title: 'Ride summary' }} />
-      <Header ride={r} title={title} />
+      <RevealFlag enabled={revealing} />
+      <Header ride={r} title={title} reveal={revealing} />
       <Pressable onPress={() => router.push({ pathname: '/ride/[rideId]/map', params: { rideId: r.id } })} accessibilityRole="button" accessibilityLabel="Open full-screen route">
-        <RouteView points={points} {...(corners ? { corners } : {})} height={220} />
+        <RouteView points={points} {...(corners ? { corners } : {})} height={220} drawIn={revealing} />
       </Pressable>
 
-      <Card onPress={() => router.push({ pathname: '/ride/[rideId]/analysis', params: { rideId: r.id } })} accessibilityLabel="Open Bike Riding Analysis" testID="summary-analysis-cta">
+      <FlipIn enabled={revealing} delayMs={FLIP_AT}>
+      <Card onPress={() => router.push({ pathname: '/ride/[rideId]/analysis', params: { rideId: r.id } })} accessibilityLabel="Open Bike Riding Analysis" testID="summary-analysis-cta" tone="surface2" style={{ borderLeftWidth: 4, borderLeftColor: colors.accent }}>
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: space.sm }}>
           <Icon name="account-cowboy-hat" tone="accent" size={32} />
           <View style={{ flex: 1 }}>
-            <Text variant="label" tone="text2">
-              Bike Riding Analysis
+            <Text variant="tag" tone="accent">
+              Your style · this ride
             </Text>
-            <Text variant="headline">{st.title}</Text>
+            <Text variant="headline" weight="700">
+              {st.title}
+            </Text>
             <Text variant="label" tone="text2">
               {st.formed ? 'Style card, corners, braking, smoothness and insights' : st.subtitle}
             </Text>
@@ -81,6 +90,7 @@ export default function SummaryScreen() {
           <Icon name="chevron-right" tone="text3" />
         </View>
       </Card>
+      </FlipIn>
 
       <KeyStats ride={r} units={units} />
       <DataQualityCard ride={r} />
@@ -90,14 +100,12 @@ export default function SummaryScreen() {
   );
 }
 
-function Header({ ride, title }: { ride: RideRecord; title: string }) {
+function Header({ ride, title, reveal }: { ride: RideRecord; title: string; reveal: boolean }) {
   const s = ride.summary;
   const bike = useBike(ride.bikeId).data;
   return (
     <View style={{ gap: 2 }}>
-      <Text variant="display" accessibilityRole="header">
-        {title}
-      </Text>
+      <RevealTitle title={title} enabled={reveal} />
       <Text tone="text2">{formatRideDateTime(s.startedAt, s.timezone)}</Text>
       <Text variant="label" tone="text2">
         {bike ? bikeLabel(bike) : 'No bike'} · {PLACEMENT_LABELS[s.placement.dominant]}

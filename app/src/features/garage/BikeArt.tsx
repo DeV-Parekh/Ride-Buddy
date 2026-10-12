@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { View, type LayoutChangeEvent } from 'react-native';
 import { Easing, useSharedValue, withDelay, withTiming } from 'react-native-reanimated';
 
+import { useReduceMotion } from '@/design/motion';
 import { useTheme } from '@/design/theme';
 
 /** Line drawing of a roadster in a 420 × 230 box (design round 5). `accent` strokes take the theme accent. */
@@ -36,10 +37,11 @@ const LINES: { d: string; accent?: boolean; width?: number; faint?: boolean }[] 
 export function BikeArt({ height = 170 }: { height?: number }) {
   const { colors } = useTheme();
   const [width, setWidth] = useState(0);
+  const reduced = useReduceMotion();
   const end = useSharedValue(0);
   useEffect(() => {
-    end.set(withDelay(150, withTiming(1, { duration: 1300, easing: Easing.bezier(0.4, 0, 0.2, 1) })));
-  }, [end]);
+    end.set(reduced ? 1 : withDelay(150, withTiming(1, { duration: 1300, easing: Easing.bezier(0.4, 0, 0.2, 1) })));
+  }, [end, reduced]);
   const paths = useMemo(() => LINES.map((l) => ({ ...l, path: Skia.Path.MakeFromSVGString(l.d) })), []);
   const scale = width > 0 ? Math.min(width / 420, height / 230) : 0;
   const dx = width > 0 ? (width - 420 * scale) / 2 : 0;
