@@ -119,6 +119,9 @@ internal class RidePipeline(private val config: RideConfig) {
         private set
     private var lastGnssFastNs = Long.MIN_VALUE
     private var seenSpeedResets = 0
+
+    /** The bike's tyre factor (replaces the old nominal 0.15, which was above every catalog bike). */
+    private val tyreK = LeanModel.tyreK(config.bike).first
     private val recentSpeeds = ArrayDeque<Double>()
     private var recentSpeedSigma = 0.5
 
@@ -750,7 +753,7 @@ internal class RidePipeline(private val config: RideConfig) {
      */
     private fun bikeYawRate(yawVertical: Double, omega: Vec3?, down: Vec3?, xHat: Vec3?, leanEff: Double): Double {
         if (yawVertical.isNaN() || omega == null || down == null || xHat == null || leanEff.isNaN()) return yawVertical
-        val phi = LeanModel.chassisFromEffective(leanEff, NOMINAL_TYRE_K)
+        val phi = LeanModel.chassisFromEffective(leanEff, tyreK)
         if (abs(phi) > MAX_AXIS_YAW_LEAN) return yawVertical
         val right = down cross xHat
         return yawVertical - kotlin.math.tan(phi) * (omega dot right)
@@ -912,7 +915,7 @@ internal class RidePipeline(private val config: RideConfig) {
         val jerkLag = abs(signals.jerk.takeIf { it.isFinite() } ?: 0.0) * (lag.lagS + 0.75)
         val sigmaX2 = if (gnssAccelFresh) sq(0.15) + sq(jerkLag) + sq(0.3) else sq(2.0)
         // Centripetal acceleration at the phone, which rides h·sin φ inside the contact line's radius.
-        val phi = if (prevLean.isNaN()) 0.0 else LeanModel.chassisFromEffective(prevLean, NOMINAL_TYRE_K)
+        val phi = if (prevLean.isNaN()) 0.0 else LeanModel.chassisFromEffective(prevLean, tyreK)
         val aLatComp = if (yaw.isNaN()) 0.0 else v * yaw - yaw * yaw * params.phoneHeightM * kotlin.math.sin(phi)
         val yawSd = signals.yawSd.takeIf { it.isFinite() } ?: 0.02
         val sigmaY2 = sq(yaw.takeIf { it.isFinite() } ?: 0.0) * sq(speed.speedSd) + sq(v * yawSd) +
@@ -1109,7 +1112,6 @@ internal class RidePipeline(private val config: RideConfig) {
         const val ACCEL_WHITE = 0.05
         const val VIB_FACTOR = 4.0
         const val MOUNT_MODEL_SD = 0.01 // rad: mount flex and road crown (estimate)
-        const val NOMINAL_TYRE_K = 0.15
         const val MAX_AXIS_YAW_LEAN = 1.1 // rad (63°)
         const val MAX_CORRECTION_LEAN_RAD = 0.96 // 55°
         const val CORRECTION_LEAN_TAU_S = 0.3

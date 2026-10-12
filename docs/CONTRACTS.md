@@ -180,6 +180,13 @@ Caps:
 
 The UI MUST label pocket lean as "effective lean (bike + rider)".
 
+**Bike (chassis) lean (v1.8).** Riders mean the bike's own lean. Core adds it next to `leanRad`, which keeps the meaning above:
+- `bikeLeanMethod = MEASURED` when `leanMethod = ATTITUDE` (a rigid mount measures the chassis); the value equals `leanRad`.
+- `bikeLeanMethod = ESTIMATED` otherwise: φ_c = φ_g + asin(k·sin φ_g), with φ_g = atan(1.02·tan φ_eff) (2 % wheel gyroscopic moment) and the tyre factor k = r_eff/(h − r_eff), r_eff = 0.55·(0.45·W_front + 0.55·W_rear), h by `LeanClass` (SCOOTER 0.62, COMMUTER 0.68, STREET 0.66, RETRO 0.65, CRUISER 0.62, ADV 0.70 m). Unknown tyres: k = 0.10, σ_k = 0.04; known tyres σ_k = 0.03 (docs/research/bike-lean.md §9).
+- The sd of an estimate adds, in quadrature, the effective-lean sd through the transform, σ_k·sin φ/√(1 − k²sin²φ) and the unobservable rider posture max(0.5°, 6 % of φ) (doubled below 8 m/s). An ESTIMATED bike lean is **never above `medium`**.
+- The UI MUST mark an ESTIMATED bike lean as an estimate ("≈ bike lean (est.)" with its ±) and keep effective lean visible next to it; MEASURED may read "bike lean".
+- Physical bounds (all lean, effective or bike): |lean| > 60°, |a_lat| > 1.2 g₀ and |a_long| > 1.3 g₀ are sensor or model errors and never become a maximum.
+
 ### 3.4 Placement
 
 `placement` is one of:
@@ -202,7 +209,7 @@ Placement comes with a `placementConfidence`. A placement change starts re-estim
 | `rideId` | string | |
 | `tNs` / `utcMs` | long | The instant the snapshot describes |
 | `state` | `RECORDING` \| `PAUSED` | `PAUSED` = user pause |
-| `motion` | `MOVING` \| `STOPPED` | `STOPPED` when speed < 0.5 m/s for ≥ 3 s. `MOVING` again at ≥ 1.0 m/s. |
+| `motion` | `MOVING` \| `STOPPED` | v1.8: `STOPPED` when speed < max(0.5, 1.2·σ_Doppler) m/s (σ capped at 0.8) for ≥ 3 s. `MOVING` again once speed holds ≥ 1.0 m/s for 2 s (those 2 s count as moving) or at once at ≥ 2.0 m/s. The ride summary recomputes motion post-ride on the smoothed speed with the same rule. |
 | `elapsedS`, `movingTimeS`, `stoppedTimeS` | number | elapsed = moving + stopped (user-paused time excluded) |
 | `placement`, `placementConfidence` | enum, conf | §3.4 |
 | `gnss` | `{status: NO_FIX\|FIX\|STALE, hAccM?, satellitesUsed?, fixAgeS?}` | `STALE` when the last fix is more than 3 s old |
@@ -214,6 +221,8 @@ Placement comes with a `placementConfidence`. A placement change starts re-estim
 | `elevationGainM`, `elevationLossM` | MeasuredValue | Plus `elevationSource` |
 | `leanRad` | MeasuredValue | Signed, + right. Plus `leanMethod`. |
 | `maxLeanLeftRad`, `maxLeanRightRad` | MeasuredValue | **Magnitudes ≥ 0** |
+| `bikeLeanRad`, `bikeLeanMethod` | MeasuredValue?, `MEASURED` \| `ESTIMATED`? | v1.8, §3.3. Signed, + right. null when unavailable (older cores). |
+| `maxBikeLeanLeftRad`, `maxBikeLeanRightRad` | MeasuredValue? | v1.8. Magnitudes ≥ 0. |
 | `longAccelMps2`, `latAccelMps2` | MeasuredValue | Vehicle frame, §1.4 signs |
 | `yawRateRadps` | number? | + right |
 | `longJerkMps3` | number? | Smoothed d(longAccel)/dt |
@@ -244,7 +253,7 @@ Core produces it. It is stored in `rides.summary` (jsonb), and selected fields a
   "timezone": "Asia/Kolkata",
   "groupRideId": null,
   "bikeId": null,
-  "device": { "manufacturer": "Xiaomi", "model": "22101320I", "osName": "android", "osVersion": "15", "appVersion": "0.2.0", "engineVersion": "0.2.0", "coreVersion": "0.1.0" },
+  "device": { "manufacturer": "Xiaomi", "model": "22101320I", "osName": "android", "osVersion": "15", "appVersion": "0.2.0", "engineVersion": "0.2.0", "coreVersion": "0.2.0" },
   "placement": { "dominant": "BODY", "sharesByPlacement": { "MOUNTED": 0.0, "BODY": 0.97, "BAG": 0.0, "UNKNOWN": 0.03 }, "changes": 2 },
   "durations": { "elapsedS": 11550.0, "movingTimeS": 10200.0, "stoppedTimeS": 1350.0, "userPausedS": 0.0 },
   "distanceM": { "value": 182340.0, "confidence": "high", "sd": 910.0 },
@@ -258,7 +267,13 @@ Core produces it. It is stored in `rides.summary` (jsonb), and selected fields a
     "method": "KINEMATIC",
     "maxLeftRad": { "value": 0.61, "confidence": "high", "sd": 0.03 },
     "maxRightRad": { "value": 0.66, "confidence": "high", "sd": 0.03 },
-    "p95LeftRad": 0.42, "p95RightRad": 0.45
+    "p95LeftRad": 0.42, "p95RightRad": 0.45,
+    "bike": {
+      "method": "ESTIMATED",
+      "maxLeftRad": { "value": 0.69, "confidence": "medium", "sd": 0.05 },
+      "maxRightRad": { "value": 0.75, "confidence": "medium", "sd": 0.05 },
+      "tyreK": 0.134, "tyreKSd": 0.03
+    }
   },
   "accel": {
     "maxBrakingMps2": { "value": 6.1, "confidence": "high", "sd": 0.2 },
@@ -324,11 +339,12 @@ A minimum heading change of 0.35 rad (20°) MUST hold for an interval to count a
   },
   "exitAccelMps2": { "value": 1.2, "confidence": "high", "sd": 0.15 },
   "smoothness": { "score": 78, "leanRateRmsRadps": 0.21, "latJerkRmsMps3": 2.4, "longJerkRmsMps3": 1.8 },
-  "confidence": "high"
+  "confidence": "high",
+  "maxBikeLeanRad": { "value": 0.62, "confidence": "medium", "sd": 0.04 }
 }
 ```
 
-`maxLeanRad` is a magnitude ≥ 0, because the side is given by `direction`. Entry, apex and exit `leanRad` are signed.
+`maxLeanRad` is a magnitude ≥ 0, because the side is given by `direction`. Entry, apex and exit `leanRad` are signed. `maxBikeLeanRad` (v1.8, nullable) is the bike lean at that maximum (§3.3).
 
 `braking.pattern` takes one value. When patterns co-occur, precedence is `MID_CORNER` > `TRAIL_BRAKING` > `BEFORE_TURN_IN` > `NONE`. A **braking event** is `longAccelMps2 ≤ −1.0` sustained for ≥ 0.3 s.
 - `NONE`: no braking event within the 5 s before entry or between entry and exit.
@@ -347,7 +363,7 @@ Core computes the per-ride profile (`scope: RIDE`) at `finish()`. It also aggreg
   "scope": "RIDE",
   "rideId": "01928f3e-7c1a-7b4e-9a2d-3f5e6a7b8c9d",
   "computedAt": "2026-10-05T04:12:31.000Z",
-  "coreVersion": "0.1.0",
+  "coreVersion": "0.2.0",
   "basis": { "rideCount": 1, "movingTimeS": 10200.0, "distanceM": 182340.0, "cornerCount": 148, "brakingEventCount": 214, "accelEventCount": 260 },
   "traits": {
     "brakingSmoothness":      { "score": 82, "band": "EXCELLENT", "confidence": "high", "basisCount": 214, "inputs": { "onsetJerkP50Mps3": 3.1, "releaseJerkP50Mps3": 2.7 } },
@@ -372,6 +388,7 @@ Rules:
 - `vsBaseline` is present only for `scope: RIDE` when a baseline exists. For ROLLING scopes the equivalent field is `progress` (deltas vs the previous 30-day window).
 - `insights[].key` comes from a closed set owned by core. The app localises the text. Insight keys MUST NOT reference speed values.
 - `leftRightBalance` = (maxRight − maxLeft) / max(maxLeft, maxRight), in [−1, 1].
+- v1.8: `leanUsage.p50Rad`/`p95Rad` are over the ticks inside detected corners (entry..exit), not all moving ticks. `cornerConsistency.basisCount` is Σ(n_class − 1), and its confidence is at most `medium` unless one corner class has ≥ 8 corners.
 
 ### 5.4 Group style cards (no rankings, normative)
 
@@ -411,7 +428,7 @@ offset  size  field
   "bootToUtcOffsetNs": 1759625876543211000,
   "timezone": "Asia/Kolkata",
   "device": { "manufacturer": "Xiaomi", "model": "22101320I", "osName": "android", "osVersion": "15", "sdkInt": 35 },
-  "app": { "appVersion": "0.2.0", "engineVersion": "0.2.0", "coreVersion": "0.1.0" },
+  "app": { "appVersion": "0.2.0", "engineVersion": "0.2.0", "coreVersion": "0.2.0" },
   "sensors": [ { "streamId": 1, "androidType": 1, "name": "…", "vendor": "…", "version": 1, "resolution": 0.0024, "maxRange": 78.4, "minDelayUs": 2500, "requestedRateHz": 200, "fifoMaxEventCount": 0 } ],
   "streams": [ { "id": 1, "name": "accel", "columns": [ { "name": "t", "scale": 1, "unit": "us", "nullable": false }, { "name": "x", "scale": 0.001, "unit": "m/s2", "nullable": false } ] } ],
   "placementAtStart": "UNKNOWN",
@@ -890,3 +907,10 @@ WebSocket-only codes:
   - `RideProcessor.noteServiceRestart(tNs)`; the replay applies `service_restarted` events with their time (previously only counted), so a ride recovered after a kill gap > 10 s gives the same result on the device and in a replay.
   - Streaming `RbrReplay.restore`/`restoreStreaming` (unfinished processor; segments decoded one at a time; a simulated 3.8 h ride replays in a 256 MB heap, where the whole-ride replay ran out of memory at 512 MB). Item order unchanged (checked against the previous implementation).
   - `WireJson` string codec for the engine ⇄ app boundary; `RbrReader.readHeaderOnly`; core published as a JVM 17 jar for the Android build.
+- **v1.8 (2026-10-12)**: Accuracy audit and bike lean (docs/research/audit-core-accuracy.md, docs/research/bike-lean.md). Additive on the wire (new nullable fields); `coreVersion` 0.2.0.
+  - §2: `RideConfig.bike: BikeGeometry?` = `{tyreFrontWidthMm?, tyreRearWidthMm?, leanClass?}`; the engine passes it from `StartRideOptions.bike` and keeps it in the ride config so replays match.
+  - §3.3/§4/§5.1/§5.2: bike (chassis) lean: `LiveMetrics.bikeLeanRad`, `bikeLeanMethod`, `maxBikeLeanLeftRad`, `maxBikeLeanRightRad`; `RideSummary.lean.bike = {method, maxLeftRad, maxRightRad, tyreK, tyreKSd}`; `Corner.maxBikeLeanRad`. Physical bounds for maxima.
+  - §4: motion rule (start hold, noise-aware stop threshold) and post-ride motion from the smoothed speed (stop-and-go: audit H5).
+  - §5.1 semantics (no field change): GNSS gaps bridged by scaled dead reckoning (H1); the speed filter starts from two agreeing fixes and Doppler speeds > 70 m/s are dropped (H2); GNSS-only elevation from a distance-based turning-point profile with a noise-calibrated sd, `low` unless gain ≥ 3 sd (H3); braking/acceleration events the IMU under-reads against GNSS have no jerks and are `low` (H4); lean from a bag is `low` and gets no corner or lean-balance insights (H6).
+  - §5.3: `leanUsage` p50/p95 over cornering ticks; corner-consistency basis and cap.
+

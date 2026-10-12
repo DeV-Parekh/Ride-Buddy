@@ -4,7 +4,7 @@ import app.ridebuddy.core.model.DeviceInfo
 import app.ridebuddy.core.model.Placement
 
 /** Version of the core maths. Scores and thresholds are versioned with it (CONTRACTS §5.3). */
-const val CORE_VERSION = "0.1.0"
+const val CORE_VERSION = "0.2.0"
 
 /**
  * Per-ride configuration supplied by the engine.
@@ -34,6 +34,8 @@ data class RideConfig(
     val gnssMaxLatenessS: Double = 2.5,
     val baseline: app.ridebuddy.core.model.RidingStyleProfile? = null,
     val gnssSpeedLagPriorS: Double? = null,
+    /** v1.8: tyre widths and class of the bike, for bike (chassis) lean; null when unknown. */
+    val bike: app.ridebuddy.core.model.BikeGeometry? = null,
 ) {
     init {
         require(rideId.isNotBlank()) { "rideId required" }

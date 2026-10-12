@@ -19,6 +19,7 @@ import app.ridebuddy.core.math.savitzkyGolayDerivative
 import app.ridebuddy.core.math.slidingMin
 import app.ridebuddy.core.math.wrapPi
 import app.ridebuddy.core.model.AccelSummary
+import app.ridebuddy.core.model.BikeLeanSummary
 import app.ridebuddy.core.model.BoundingBox
 import app.ridebuddy.core.model.BrakingPattern
 import app.ridebuddy.core.model.Confidence
@@ -455,6 +456,9 @@ internal class RideAnalyzer(
         return if (p == Placement.UNKNOWN && i < first.first) first.second else p
     }
 
+    /** The bike's tyre factor k and its sd (CONTRACTS §3.3 v1.8). */
+    private val tyreK = LeanModel.tyreK(config.bike)
+
     private val dominantIsBag: Boolean by lazy {
         val d = dominantPlacement()
         d == Placement.BAG || (d == Placement.UNKNOWN && firstKnownPlacement?.second == Placement.BAG)
@@ -728,16 +732,25 @@ internal class RideAnalyzer(
     private val sustainedLeft by lazy { sustainedLean(-1.0) }
 
     private fun leanSummary(): LeanSummary {
+        val bestAt = DoubleArray(2) { Double.NaN }
         fun side(sign: Double): MeasuredValue {
             val sustained = if (sign > 0) sustainedRight else sustainedLeft
             var best = -1
             for (i in 0 until n) if (sustained[i].isFinite() && sustained[i] > 0 && (best < 0 || sustained[i] > sustained[best])) best = i
             if (best < 0) return MeasuredValue.UNAVAILABLE
+            bestAt[if (sign > 0) 1 else 0] = v[best]
             val mv = leanMv(best)
             return MeasuredValue.of(round4(sustained[best]), mv.confidence ?: Confidence.LOW, mv.sd)
         }
         val left = side(-1.0)
         val right = side(1.0)
+        val bike = BikeLeanSummary(
+            method = LeanModel.bikeLeanMethod(leanMethod),
+            maxLeftRad = LeanModel.bikeLeanMv(left, leanMethod, tyreK.first, tyreK.second, bestAt[0].takeIf { it.isFinite() } ?: 8.0),
+            maxRightRad = LeanModel.bikeLeanMv(right, leanMethod, tyreK.first, tyreK.second, bestAt[1].takeIf { it.isFinite() } ?: 8.0),
+            tyreK = round3(tyreK.first),
+            tyreKSd = round3(tyreK.second),
+        )
         val lefts = ArrayList<Double>()
         val rights = ArrayList<Double>()
         for (i in 0 until n) if (leanEligible(i)) {
@@ -749,6 +762,7 @@ internal class RideAnalyzer(
             maxRightRad = right,
             p95LeftRad = if (lefts.size >= 10) round4(Stats.percentile(lefts, 95.0)) else null,
             p95RightRad = if (rights.size >= 10) round4(Stats.percentile(rights, 95.0)) else null,
+            bike = bike,
         )
     }
 
@@ -948,6 +962,7 @@ internal class RideAnalyzer(
                     longJerkRmsMps3 = longJerkRms.takeIf { it.isFinite() }?.let(::round3),
                 ),
                 confidence = confidence,
+                maxBikeLeanRad = LeanModel.bikeLeanMv(maxLeanMv, leanMethod, tyreK.first, tyreK.second, v[apex].takeIf { it.isFinite() } ?: 8.0),
             )
             corners.add(corner)
             stats.add(

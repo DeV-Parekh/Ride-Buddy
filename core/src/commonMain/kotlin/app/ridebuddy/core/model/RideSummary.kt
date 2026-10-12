@@ -66,6 +66,8 @@ data class LeanSummary(
     val maxRightRad: MeasuredValue,
     val p95LeftRad: Double?,
     val p95RightRad: Double?,
+    /** v1.8: bike (chassis) lean maxima; null for results from older cores. */
+    val bike: BikeLeanSummary? = null,
 )
 
 @Serializable

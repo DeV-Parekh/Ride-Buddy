@@ -45,6 +45,11 @@ data class LiveMetrics(
     val crashCandidate: Boolean,
     val dataQuality: LiveDataQuality,
     val obd: ObdLive?,
+    /** v1.8: bike (chassis) lean, measured (rigid mount) or estimated from effective lean; null when unavailable. */
+    val bikeLeanRad: MeasuredValue? = null,
+    val bikeLeanMethod: BikeLeanMethod? = null,
+    val maxBikeLeanLeftRad: MeasuredValue? = null,
+    val maxBikeLeanRightRad: MeasuredValue? = null,
 )
 
 @Serializable

@@ -111,6 +111,8 @@ class ContractShapeTest {
             "maxLeanLeftRad", "maxLeanRightRad", "longAccelMps2", "latAccelMps2", "yawRateRadps", "longJerkMps3",
             "maxBrakingMps2", "maxAccelMps2", "maxLatAccelMps2", "corner", "cornerCount", "braking", "crashCandidate",
             "dataQuality", "obd",
+            // v1.8 bike (chassis) lean
+            "bikeLeanRad", "bikeLeanMethod", "maxBikeLeanLeftRad", "maxBikeLeanRightRad",
         )
         val live = run.live.last { it.speedMps.value != null }
         val o = Json.parseToJsonElement(RideJson.encodeToString(LiveMetrics.serializer(), live)).jsonObject

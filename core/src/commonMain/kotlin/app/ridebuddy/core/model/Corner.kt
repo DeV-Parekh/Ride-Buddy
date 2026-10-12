@@ -19,6 +19,8 @@ data class Corner(
     val exitAccelMps2: MeasuredValue,
     val smoothness: CornerSmoothness,
     val confidence: Confidence,
+    /** v1.8: bike (chassis) lean at the corner's max lean; null for results from older cores. */
+    val maxBikeLeanRad: MeasuredValue? = null,
 )
 
 @Serializable

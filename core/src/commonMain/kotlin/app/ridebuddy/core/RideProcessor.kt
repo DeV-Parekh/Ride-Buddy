@@ -284,6 +284,8 @@ class RideProcessor(val config: RideConfig) {
         if (useAttitude && config.mountIsHandlebar && s.speedMps < 8.0) leanCap = leanCap.cap(Confidence.MEDIUM)
         if (placement == Placement.BAG) leanCap = leanCap.cap(Confidence.LOW) // audit H6
         val lean = mv(leanValue, leanSd, ConfidenceRules.lean(leanSd).cap(leanCap), mock)
+        val liveMethod = if (useAttitude) LeanMethod.ATTITUDE else LeanMethod.KINEMATIC
+        val vNow = s.speedMps.takeIf { it.isFinite() } ?: 0.0
 
         val ex = pipeline.extremes
         val (gain, loss) = pipeline.elevation.liveGainLoss()
@@ -347,8 +349,18 @@ class RideProcessor(val config: RideConfig) {
                 mockLocation = mock,
             ),
             obd = obdLive(tNs),
-        )
+        ).let { m ->
+            // v1.8 bike (chassis) lean: measured on a rigid mount, otherwise estimated from effective lean for this bike.
+            m.copy(
+                bikeLeanRad = LeanModel.bikeLeanMv(m.leanRad, liveMethod, tyreK.first, tyreK.second, vNow),
+                bikeLeanMethod = LeanModel.bikeLeanMethod(liveMethod),
+                maxBikeLeanLeftRad = LeanModel.bikeLeanMv(m.maxLeanLeftRad, liveMethod, tyreK.first, tyreK.second, MAX_LEAN_SPEED_MPS),
+                maxBikeLeanRightRad = LeanModel.bikeLeanMv(m.maxLeanRightRad, liveMethod, tyreK.first, tyreK.second, MAX_LEAN_SPEED_MPS),
+            )
+        }
     }
+
+    private val tyreK = LeanModel.tyreK(config.bike)
 
     /**
      * Finalise the ride and run the post-ride analysis. [rawSegmentCount] is the number of `.rbr` segments the engine
@@ -416,6 +428,9 @@ class RideProcessor(val config: RideConfig) {
     private fun floorDiv(a: Long, b: Long): Long = if (a >= 0) a / b else -((-a + b - 1) / b)
 
     companion object {
+        /** Maxima are sustained at riding speed: no slow-turn posture term (LeanModel.bikeLeanSd). */
+        const val MAX_LEAN_SPEED_MPS = 8.0
+
         const val IMU_LATENESS_NS = 200_000_000L
         private val DTC_FORMAT = Regex("[PCBU][0-3][0-9A-F]{3}")
     }
