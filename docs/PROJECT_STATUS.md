@@ -5,7 +5,9 @@
 > Keep it updated at the end of every work session (see "How to update this file" at the bottom).
 
 **Last updated:** 2026-10-12 — Phase 1 complete. Phase 2: engine **rebuilt** (its sources had been lost, see §5b), all CI green,
-**first installable APK published** (`internal-latest`, 0.2.3). Next: founder installs it and runs the field tests; adversarial audit — see §5b
+APK with the round-5 redesign published (`internal-latest`). **Accuracy pass done:** every displayed number audited (app + core), all high
+findings fixed with reproducing tests, and **bike (chassis) lean** added (measured on a mount, estimated per bike in a pocket). Next: founder
+installs the new APK and runs the field tests (incl. the lean check in §5b) — see §5b
 **Working branch:** `claude/lucid-pasteur-2ybaz7` (continues `claude/eager-ride-r298wf`; repo `DeV-Parekh/Ride-Buddy`, private).
 Any `claude/**` branch and `main` trigger CI.
 **Founder:** GitHub `DeV-Parekh` — rides a Royal Enfield Guerrilla 450 (2026), phone POCO X5 Pro 5G (Xiaomi HyperOS), Windows 11 laptop
@@ -113,6 +115,8 @@ Exit criteria per phase are in ARCHITECTURE §9.
 | CI findings fixed | ✅ | (1) **Pause crashed below Android 15**: core bound `ArrayList.addLast` to the JDK 21 API → core and engine now compile with `-Xjdk-release=17`. (2) Runner **out of disk** in the native build → free-disk step, no local build cache |
 | Audit + fix (engine, app, CI) | ⏳ Not started | — |
 | On a phone | ⏳ Not started | Field protocol PHASE2_PLAN §5.2 |
+| Accuracy of every displayed number | ✅ audited and fixed, ⏳ field check | Audits: `docs/research/audit-displayed-numbers.md` (app: H1–H4, M1–M14, most L fixed), `docs/research/audit-core-accuracy.md` (core: H1–H6, M2, M3, M8 fixed, each with a failing-then-passing scenario test in `core/src/commonTest/.../scenario/AdverseConditionsTest.kt`). Deferred and documented there: M4 urban-canyon Doppler bias, M5 cross-check windows, M6 placement cap on speed/distance (contract wording), M7 cornering smoothness speed-normalisation (UI keeps "early estimate" wording), M9 jacket-pocket jerk noise, M10 untested adverse inputs. Commands: `cd core && ./gradlew jvmTest` → 164 tests, 0 failures; `gradle -p app/modules/ride-engine/verify check` → 32 tests, 0 failures; `cd app && npm run typecheck && npm run lint && npx jest` → 19 suites, 167 tests pass |
+| Bike (chassis) lean | ✅ core + contract v1.8 + engine + app, ⏳ field check | Research `docs/research/bike-lean.md`: φ_bike = φ_eff + tyre-width correction, k from the bike's stock tyres (catalog of 62 bikes with sizes) and class CoM height; MEASURED on a rigid mount, ESTIMATED (≤ medium, with ±) otherwise. The app leads with bike lean (live dial, summary, corners, analysis), shows effective lean beside it, and falls back to effective lean for older results. Lean records stay ranked by effective lean (comparable across bikes). Tests: `core/.../scenario/BikeLeanTest.kt`, engine `bikeGeometryRoundTripsAndIsLenient`, app `analysis.test.ts`/`bikeCatalog.test.ts`/`rideService.test.ts`. **Before any public launch: patent freedom-to-operate check** on the estimated-bike-lean method |
 | UI redesign | ✅ Built (round 5) and in APK **0.2.6** (`internal-latest` → `RideBuddy-internal.apk`, commit 46c6e0b, CI run 38263511226 green, 40m50s), ⏳ not seen on a phone | `docs/design/README.md`. Rider-selectable themes (Settings → Theme, 5 themes, instant, persisted) and Titillium Web + Michroma fonts are in `app/`; `npm run typecheck`, `npm run lint`, `npx jest --ci` → 16 suites, 143 tests pass; `npx expo prebuild` embeds both fonts. Screens rebuilt: Garage/Journal/Atlas/Rider tabs, TFT riding screen with phase strip, ride-complete reveal, rolling drums, Atlas fog; `npm run typecheck`, `npm run lint`, `npx jest --ci` → 18 suites, 150 tests pass. Details: `docs/design/README.md` |
 
 ### To resume (any Claude session/account)
@@ -122,7 +126,10 @@ Exit criteria per phase are in ARCHITECTURE §9.
 3. Adversarial audit of engine, app and CI → fix → regression tests (CLAUDE.md working rules).
 4. Founder installs the APK (docs/INSTALL_ANDROID.md) and runs F0 (self-check) and F1 (30-min pocket ride); send debug bundles.
 5. UI redesign is built: founder installs the new APK and reports what feels off (layout on the POCO X5 Pro, animation feel, theme colours).
-6. Update this file (§4, §5, §5b, §6, §10) and commit.
+6. **Lean field check** (needs a second phone or a known roundabout): ride the same roundabout at a steady speed with one phone mounted
+   (MEASURED bike lean) and one in a pocket (ESTIMATED); the pocket value should sit inside its ±. Share both debug bundles.
+7. Deferred accuracy items (M4–M10 in `docs/research/audit-core-accuracy.md`) after field data.
+8. Update this file (§4, §5, §5b, §6, §10) and commit.
 
 Cloud-session notes: Maven Central sometimes answers HTTP 429 to this environment's IP; a container-only Gradle init script
 (`~/.gradle/init.d/`) that prefers Google's Maven Central mirror (`maven-central.storage-download.googleapis.com/maven2/`) fixes it. System
@@ -148,6 +155,7 @@ Gradle 8.14 is at `/opt/gradle`.
 | Phase 3 | Supabase project (Mumbai) | GitHub secrets for project ref / DB password / access token |
 | Phase 3 | Firebase project (FCM) | `google-services.json` via GitHub secret; service account for Worker as Cloudflare secret |
 | Ongoing | Test rides + debug recordings from the Guerrilla 450 | Export from app, share with the developer |
+| Before public launch | Patent freedom-to-operate check for estimated bike lean (and lean features generally) | Patent attorney; nothing needed for the internal test APK |
 
 ## 8. Environment notes (Claude cloud session)
 
@@ -176,6 +184,7 @@ Gradle 8.14 is at `/opt/gradle`.
 | 2026-10-05 | Research report, architecture & contracts, Phase 1 modules built and audited (worker, db done; core finishing). This status file created. |
 | 2026-10-05 | Core audit fixes finished. Integration review: cross-module fixture (core → DB RPCs), Worker raw-upload consent gate, contracts v1.6, ARCHITECTURE budget/testing refreshed. Phase 1 done. |
 | 2026-10-05 | Phase 2 started: plan + research done, engine ~80 % and app ~60 % built, CI not started. **Paused** (credits). Core tests re-verified green at pause. See §5b. |
+| 2026-10-12 | Founder: "every number we show must be reliable and correct". Audited every displayed number (app and core) and fixed all high findings with reproducing tests (GNSS gaps, bad first fix, stop-and-go, GNSS-only elevation, phone under-reading hard braking, lean from a bag, records and totals never a confident 0). Added bike (chassis) lean end to end (contracts v1.8, core 0.2.0, engine `StartRideOptions.bike`, tyre data for all 62 catalog bikes). Core 164, engine 32, app 167 tests green. |
 | 2026-10-12 | First APK: all six workflows green; fixed a pause crash on Android < 15 (JDK 21 API in core) and runner disk exhaustion. `internal-latest` 0.2.3 published (111 MB, ≈ 39 min build ≈ 40 of the 2,000 free minutes/month). |
 | 2026-10-12 | APK 0.2.7: the idle lean dial now says why (lean is speed × turn rate, shown from 15 km/h with GPS; phone tilt is never used). Founder asked for real bike lean: proposal (bike lean as hero, ≈ in pocket via tyre-width correction, core + CONTRACTS change, feature-flagged, patent FTO before public launch) awaits the founder's go-ahead. |
 | 2026-10-12 | APK 0.2.6 published with the round-5 redesign and rider-selectable themes (all workflows green). |
