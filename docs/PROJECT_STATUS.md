@@ -4,8 +4,10 @@
 > should read this file first, then `docs/ARCHITECTURE.md` and `docs/CONTRACTS.md`.
 > Keep it updated at the end of every work session (see "How to update this file" at the bottom).
 
-**Last updated:** 2026-10-05 — Phase 1 complete. **Phase 2 PAUSED mid-build** (founder's free credits ran out) — see §5b "Resume here"
-**Working branch:** `claude/eager-ride-r298wf` (repo `DeV-Parekh/Ride-Buddy`, private)
+**Last updated:** 2026-10-12 — Phase 1 complete. Phase 2 resumed: engine **rebuilt** (its sources had been lost, see §5b), app checks green,
+CI built and pushed. Next: get the APK job green on GitHub Actions, then audit + field test — see §5b "Resume here"
+**Working branch:** `claude/lucid-pasteur-2ybaz7` (continues `claude/eager-ride-r298wf`; repo `DeV-Parekh/Ride-Buddy`, private).
+Any `claude/**` branch and `main` trigger CI.
 **Founder:** GitHub `DeV-Parekh` — rides a Royal Enfield Guerrilla 450 (2026), phone POCO X5 Pro 5G (Xiaomi HyperOS), Windows 11 laptop
 
 ---
@@ -70,7 +72,7 @@ These technologies are also the right choice at full budget — scaling means up
 |---|---|---|
 | 0 | Market, competitor, monetization & tech research | ✅ Done — `reports/Ride Buddy market and tech analysis.md`, notes in `research_notes/` |
 | **1** | `/core` engine, `/backend/worker`, `/backend/db`, architecture + contracts | ✅ Done (all tests green locally; nothing deployed) — see §5 |
-| 2 | Android ride-engine + Expo app shell + GitHub Actions APK build | ⏸️ **Paused mid-build** — see §5b |
+| 2 | Android ride-engine + Expo app shell + GitHub Actions APK build | 🔄 Engine + app + CI built; first CI runs pending; audit + phone test not done — see §5b |
 | 3 | Group ride UI, crash/SOS flow, analysis screens (style card, corners, progress, group style cards) | ⏳ |
 | 4 | OBD Bike Health UI, DTC explanations, trends, garage report; enable flag after real-bike validation | ⏳ |
 | Later | iOS engine (Swift + KMP iOS targets), trip planning, Pro tier, hardware | ⏳ |
@@ -87,39 +89,41 @@ Exit criteria per phase are in ARCHITECTURE §9.
 | `/backend/db` | ✅ Built, audited, fixed | `backend/db/harness/run-tests.sh`: 373 pgTAP tests in 14 files | 8 migrations. Audit: 15 findings fixed. Notable: invite-only sign-up allowlist, per-rider daily quotas & storage caps (free-tier protection), strict validation of style-card payloads, RLS on all tables, DPDP consent + erasure |
 | `/core` | ✅ Built, audited, fixed | `cd core && ./gradlew check`: 147 tests in 38 classes | Includes RideProcessor (live), RideAnalyzer (post-ride), ESKF attitude, forward-axis & placement detection, kinematic lean φ = atan(v·ω/g) + mounted attitude lean, speed filter, corners, braking patterns, fatigue, style profile & insights, crash detector, route simplifier, `.rbr` writer/reader/replay, deterministic ride simulator. Audit fixes: pocket corner-lean bias, crash countdown cancel on resumed riding, NaN GNSS sanitising, pause accounting, future-timestamp rejection, confidence caps, `.rbr` reader allocation bounds, fatigue significance. All accuracy figures are from simulation |
 | Integration check | ✅ Done | Core `CrossModuleFixtureTest` + DB `160_core_fixture` | Real core output (`docs/fixtures/core-payloads.v1.json`: pocket, mounted, no-corner and no-GNSS rides + rolling profiles) passes `submit_ride`, `upsert_style_profile`, group cards, personal stats. Fixed: Worker now checks `raw_upload` consent before presigning; style-card `leanP95Rad` bound aligned to π/2; stale ARCHITECTURE budget/testing text; CONTRACTS v1.6 |
-| CI workflows | ⏸️ Phase 2 — researched, not built | — | Research done (`docs/research/ci.md`); `.github/workflows/` still only a README |
-| `/app` | ⏸️ Phase 2 — partially built | — | See §5b |
+| CI workflows | ✅ Built 2026-10-12 (Phase 2) | actionlint + zizmor clean | See §5b |
+| `/app` | 🔄 Phase 2 | `npm run check` green | See §5b |
 
-## 5b. ⏸️ RESUME HERE — Phase 2 state when paused (2026-10-05)
+## 5b. ▶️ RESUME HERE — Phase 2 state (2026-10-12)
 
-Phase 2 was stopped on purpose (credits running out). All files written so far are committed on branch
-`claude/eager-ride-r298wf`. **Nothing in Phase 2 has been audited, CI-built or run on a phone yet.**
-`cd core && ./gradlew check` was re-run at pause time: **passes** (core additions from Phase 2 are tested).
+### What happened
+- 2026-10-05: Phase 2 paused mid-build (credits). **Lost code:** `app/.gitignore` had an unanchored `android/` rule that also matched
+  `app/modules/ride-engine/android/`, so the engine's Kotlin sources were never committed and were lost with that container.
+- 2026-10-12 (new Claude account/session): ignore rule anchored (`/android/`, `/ios/`), the whole engine **rebuilt** from the plan, research
+  and the surviving tests/TS/plugin; app lint fixed; CI, signing key and docs built. Details: `docs/research/engine.md` §12.4.
 
-Phase 2 process per workstream: plan → research → build → audit → fix → CI integration (push, run GitHub Actions, iterate until APK is green).
+### Status
 
-| Step | Status | Output |
+| Step | Status | Evidence (commands run in the cloud session) |
 |---|---|---|
-| Phase 2 plan | ✅ Done | `docs/PHASE2_PLAN.md` (engine ⇄ JS API contract, app structure, SQLite model, design rules, CI plan, field-test protocol), `docs/research/phase2-architect.md` |
-| Research: engine / app / CI | ✅ Done | `docs/research/engine.md`, `docs/research/app.md`, `docs/research/ci.md` |
-| Core additions for Android | ✅ Done | Publishable jar (JVM 17), streaming `RbrReplay.restore`, `WireJson` + tests, CONTRACTS v1.7 |
-| **Build: engine** (`app/modules/ride-engine`) | 🔄 ~80 % | ✅ pure-Kotlin logic + OBD protocol layer + JVM tests; ✅ Android code (foreground service, sensors, session, IPC, power/battery helpers, export, BLE, Expo module); ✅ `verify/` Gradle project (compiles pure code, typechecks Android code against Robolectric android-all). 🔄 **In progress:** TypeScript API, zod contract schemas, wrapper, JS mock, config plugin + JS tests. ⏳ **Not started:** docs (engine README, PHASE2_PLAN amendments) + final check run |
-| **Build: app** (`app/`) | 🔄 ~60 % | ✅ config (`app.config.ts`, package.json, TS/ESLint/Jest) + design system + formatters; ✅ data layer (SQLite + migrations, repositories, settings, flags, consent); ✅ engine bridge, live store, service seams. 🔄 **In progress:** screens (onboarding, home, live ride, summary, Bike Riding Analysis, history, progress, settings) — partially written in `app/src`. ⏳ **Not started:** typecheck/lint/jest pass + app README |
-| **Build: CI** | ⏳ Not started | Needs `ci.yml`, `android-apk.yml`, internal-test keystore in `app/credentials/`, `docs/BUILD.md` (spec in PHASE2_PLAN + research/ci.md) |
+| Phase 2 plan + research | ✅ | `docs/PHASE2_PLAN.md`, `docs/research/{phase2-architect,engine,app,ci}.md` |
+| Core | ✅ | `cd core && ./gradlew check` → 153 tests, 0 failures |
+| Engine (`app/modules/ride-engine`) | ✅ built, ⏳ not audited | `gradle -p app/modules/ride-engine/verify check` → 31 JUnit tests pass (simulated 35-min ride with rollover and a killed + recovered ride both **equal their replay**; logic, session, OBD transcripts); Android code typechecks against API 35, Expo module against stubs, no warnings; API-29 report reviewed. TS wrapper/schemas/plugin tests pass in Jest |
+| App (`app/`) | ✅ checks green, ⏳ not audited | `npm run typecheck`, `npm run lint`, `npx jest --ci` → 15 suites, 126 tests pass. A real `npx expo prebuild` applies the engine plugin (core repo, `:engine` guard, largeHeap) and the signing plugin; autolinking finds `:ride-engine` |
+| CI | ✅ built, 🔄 first runs on GitHub | `.github/workflows/{core,engine,worker,db,app-js,android}.yml`; actionlint + zizmor clean. Internal test key in `app/credentials/` (TEST-ONLY), `app/plugins/withInternalSigning.js` (+ Jest). Docs: `docs/BUILD.md`, `docs/INSTALL_ANDROID.md` |
+| Gradle Android build, APK | ⏳ **not verified** | Only possible on GitHub Actions (no Android SDK in the session) |
 | Audit + fix (engine, app, CI) | ⏳ Not started | — |
-| CI integration (APK green on GitHub Actions) | ⏳ Not started | — |
+| On a phone | ⏳ Not started | Field protocol PHASE2_PLAN §5.2 |
 
-**To resume (any Claude session/account):**
-1. Read `CLAUDE.md`, this file, `docs/PHASE2_PLAN.md`, and `docs/research/{engine,app,ci}.md`.
-2. Engine: finish the TS API / zod schemas / mock / config plugin + JS tests, then docs; run the `verify/` project and JVM tests.
-3. App: review existing screens in `app/src`, finish the remaining ones, then `npm install && npm run typecheck && npm run lint && npm test` in `app/` until green.
-4. CI: build the workflows + keystore + `docs/BUILD.md` per PHASE2_PLAN.
-5. Adversarial audit of engine, app and CI → fix → regression tests.
-6. Push, watch GitHub Actions, fix until the APK job is green; publish the APK as a GitHub pre-release.
-7. Update this file (§4, §5, §5b, §6, §10) and commit.
+### To resume (any Claude session/account)
+1. Read `CLAUDE.md`, this file, `docs/PHASE2_PLAN.md`, `docs/BUILD.md`.
+2. Check the GitHub Actions runs of the newest commit (GitHub MCP tools: `actions_list` / `get_job_logs`). Fix until `android.yml` is green
+   and `internal-latest` holds `RideBuddy-internal.apk`.
+3. Adversarial audit of engine, app and CI → fix → regression tests (CLAUDE.md working rules).
+4. Founder installs the APK (docs/INSTALL_ANDROID.md) and runs F0 (self-check) and F1 (30-min pocket ride); send debug bundles.
+5. Update this file (§4, §5, §5b, §6, §10) and commit.
 
-The coordinating session used a multi-agent workflow (one agent per step above, same prompts as described in §9).
-Re-running it is optional — the steps can also be done one at a time in a normal session.
+Cloud-session notes: Maven Central sometimes answers HTTP 429 to this environment's IP; a container-only Gradle init script
+(`~/.gradle/init.d/`) that prefers Google's Maven Central mirror (`maven-central.storage-download.googleapis.com/maven2/`) fixes it. System
+Gradle 8.14 is at `/opt/gradle`.
 
 ## 6. Next steps (in order)
 
@@ -169,6 +173,7 @@ Re-running it is optional — the steps can also be done one at a time in a norm
 | 2026-10-05 | Research report, architecture & contracts, Phase 1 modules built and audited (worker, db done; core finishing). This status file created. |
 | 2026-10-05 | Core audit fixes finished. Integration review: cross-module fixture (core → DB RPCs), Worker raw-upload consent gate, contracts v1.6, ARCHITECTURE budget/testing refreshed. Phase 1 done. |
 | 2026-10-05 | Phase 2 started: plan + research done, engine ~80 % and app ~60 % built, CI not started. **Paused** (credits). Core tests re-verified green at pause. See §5b. |
+| 2026-10-12 | Resumed on `claude/lucid-pasteur-2ybaz7`. Found the engine Kotlin sources were never committed (gitignore) → rule fixed, engine rebuilt and tested (31 JVM tests, Android/Expo typecheck). App lint fixed (126 Jest tests green). CI workflows, internal signing key + plugin, BUILD/INSTALL docs added and pushed. |
 
 ---
 
