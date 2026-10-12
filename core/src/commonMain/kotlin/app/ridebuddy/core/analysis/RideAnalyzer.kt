@@ -150,8 +150,8 @@ internal class RideAnalyzer(
         val segments = CornerDetector.detect(v.map { if (it.isNaN()) 0.0 else it }.toDoubleArray(), yaw, aLat, hz)
         val (corners, cornerStats) = buildCorners(segments, braking)
         val accelSummary = AccelSummary(
-            maxBrakingMps2 = sustainedPeak(longAccel, longSd, sign = -1.0),
-            maxAccelMps2 = sustainedPeak(longAccel, longSd, sign = 1.0),
+            maxBrakingMps2 = withAttenuation(sustainedPeak(longAccel, longSd, sign = -1.0), braking),
+            maxAccelMps2 = withAttenuation(sustainedPeak(longAccel, longSd, sign = 1.0), accelEvents),
             maxLatAccelMps2 = sustainedPeak(aLat.map { abs(it) }.toDoubleArray(), aLatSd, sign = 1.0),
             brakingEventCount = braking.size,
             hardBrakingEventCount = braking.count { it.peakMps2 >= LongitudinalEvents.HARD_BRAKING_MPS2 },
@@ -782,22 +782,75 @@ internal class RideAnalyzer(
         return accelMv(sustained[best], sd[best].takeIf { it.isFinite() } ?: 1.0, best)
     }
 
-    private fun eventStat(e: LongitudinalEvent) = EventStat(
-        offsetS = offsetS(e.startIdx),
-        movingOffsetS = movingOffset[e.startIdx],
-        speedMps = v[e.startIdx].takeIf { it.isFinite() } ?: 0.0,
-        onsetJerk = e.onsetJerkMps3,
-        releaseJerk = e.releaseJerkMps3,
-        score = e.score,
-        cap = capOver(e.startIdx, e.endIdx),
-    )
+    /**
+     * Largest non-spike 1 s GNSS Doppler acceleration (signed by [sign]: −1 braking) across an event, lag-shifted. Independent of
+     * how the phone is held, so it is the check on the IMU (audit H4).
+     */
+    private fun gnssPeakAcross(e: LongitudinalEvent, sign: Double): Double {
+        val lagNs = (p.lag.lagS * 1e9).roundToLong()
+        val from = tr.tNs[e.startIdx] - 1_500_000_000L + lagNs
+        val to = tr.tNs[e.endIdx] + 1_500_000_000L + lagNs
+        // Every sanitised fix, not only the filter-accepted ones: an attenuated IMU makes the filter reject exactly the
+        // fixes that show the real deceleration.
+        val fixes = p.gnss.fixes.filter { it.speedMps != null && it.tNs in from..to }
+        val accs = ArrayList<Double>()
+        for (k in 1 until fixes.size) {
+            val dt = (fixes[k].tNs - fixes[k - 1].tNs) / 1e9
+            if (dt !in 0.5..1.6) continue
+            accs.add(sign * (fixes[k].speedMps!! - fixes[k - 1].speedMps!!) / dt)
+        }
+        // A one-fix spike shows as a jump and an equal jump back; real braking does not reverse (within 1.5 m/s²).
+        var best = 0.0
+        for (k in accs.indices) {
+            val prevOk = k == 0 || accs[k - 1] >= -1.5
+            val nextOk = k == accs.size - 1 || accs[k + 1] >= -1.5
+            if (prevOk && nextOk && accs[k] > best) best = accs[k]
+        }
+        return best
+    }
+
+    /**
+     * The IMU saw much less of this event than GNSS did: the phone is not rigidly coupled (a chest pocket pitches with
+     * the torso and smears the onset), so its peak, onset and release jerks are not the bike's (audit H4). GNSS's 1 s
+     * average can only under-read a peak, so an IMU peak below 85 % of it is attenuation, not noise.
+     */
+    private fun attenuated(e: LongitudinalEvent): Boolean {
+        val g = gnssPeakAcross(e, if (e.kind == LongitudinalEvent.Kind.BRAKING) -1.0 else 1.0)
+        return g >= ATTENUATION_MIN_GNSS_MPS2 && e.peakMps2 < ATTENUATION_RATIO * g
+    }
+
+    private fun eventStat(e: LongitudinalEvent): EventStat {
+        val att = attenuated(e)
+        return EventStat(
+            offsetS = offsetS(e.startIdx),
+            movingOffsetS = movingOffset[e.startIdx],
+            speedMps = v[e.startIdx].takeIf { it.isFinite() } ?: 0.0,
+            onsetJerk = if (att) Double.NaN else e.onsetJerkMps3,
+            releaseJerk = if (att) Double.NaN else e.releaseJerkMps3,
+            score = e.score,
+            cap = if (att) capOver(e.startIdx, e.endIdx).cap(Confidence.LOW) else capOver(e.startIdx, e.endIdx),
+        )
+    }
+
+    /**
+     * A ride maximum from an IMU that under-read some events (audit H4): the larger of the IMU value and those events'
+     * GNSS peaks, at LOW confidence.
+     */
+    private fun withAttenuation(m: MeasuredValue, events: List<LongitudinalEvent>): MeasuredValue {
+        val att = events.filter { attenuated(it) }
+        if (att.isEmpty()) return m
+        val sign = if (att.first().kind == LongitudinalEvent.Kind.BRAKING) -1.0 else 1.0
+        val g = att.maxOf { gnssPeakAcross(it, sign) }
+        val value = max(m.value ?: 0.0, g)
+        return MeasuredValue.of(round3(value), Confidence.LOW, m.sd)
+    }
 
     private fun eventInfo(e: LongitudinalEvent, corners: List<CornerSegment>) = EventInfo(
         startOffsetS = offsetS(e.startIdx),
         endOffsetS = offsetS(e.endIdx),
-        peakMps2 = round3(e.peakMps2),
-        onsetJerkMps3 = e.onsetJerkMps3.takeIf { it.isFinite() }?.let(::round3),
-        releaseJerkMps3 = e.releaseJerkMps3.takeIf { it.isFinite() }?.let(::round3),
+        peakMps2 = round3(if (attenuated(e)) max(e.peakMps2, gnssPeakAcross(e, if (e.kind == LongitudinalEvent.Kind.BRAKING) -1.0 else 1.0)) else e.peakMps2),
+        onsetJerkMps3 = e.onsetJerkMps3.takeIf { it.isFinite() && !attenuated(e) }?.let(::round3),
+        releaseJerkMps3 = e.releaseJerkMps3.takeIf { it.isFinite() && !attenuated(e) }?.let(::round3),
         inCorner = corners.any { e.endIdx >= it.entryIdx && e.startIdx <= it.exitIdx },
     )
 
@@ -1077,6 +1130,10 @@ internal class RideAnalyzer(
         /** Share of the Doppler σ that can remain as a bias through a crawl after the fold correction (simulation). */
         const val CRAWL_RESIDUAL_FRACTION = 0.6
         const val LIVE_MOVING_SLACK_NS = 5_000_000_000L
+        /** An IMU event peak below this share of the GNSS 1 s peak is attenuation (audit H4). */
+        const val ATTENUATION_RATIO = 0.85
+        /** Only GNSS peaks from this size are trusted for the attenuation check (Doppler noise). */
+        const val ATTENUATION_MIN_GNSS_MPS2 = 2.0
         /** 1σ of where a start or stop falls in time (simulation, stop-and-go with urban Doppler noise). */
         const val TRANSITION_TIME_SD_S = 1.5
         /** GNSS gaps from this long are bridged by scaled dead reckoning (audit H1). */

@@ -188,4 +188,39 @@ class AdverseConditionsTest {
             assertTrue(run.result.corners.all { it.confidence == Confidence.LOW }, "$tag: a bag-detected corner is above LOW")
         }
     }
+
+    /**
+     * Audit H4: on a highway the forward axis used to decay on every straight, so hard braking was measured from 1 Hz
+     * GNSS speed alone: onset jerk read ≈ 6× low and abrupt riding scored EXCELLENT in a pocket. Same riding must give
+     * the same braking band in every placement, with every hard brake found.
+     */
+    @Test
+    fun highwayAbruptBrakingIsNotSmooth() {
+        val b = RouteBuilder().pullAway(25.0)
+        repeat(10) { b.straight(120.0).speedTo(12.0, 6.0, 0.3).straight(5.0).speedTo(25.0, 2.0) }
+        val route = b.straight(20.0).speedTo(0.0, 2.0).stop(5.0).build()
+        val confidentBands = HashMap<SimPlacement, app.ridebuddy.core.model.TraitBand?>()
+        for (p in listOf(SimPlacement.MOUNTED, SimPlacement.THIGH, SimPlacement.JACKET)) {
+            val run = SimHarness.run(route, SimOptions(placement = p), 4)
+            val hard = run.result.extras.brakingEvents.filter { it.peakMps2 >= 4.0 }
+            assertTrue(hard.size == 10, "$p: found ${hard.size} of 10 hard brakes")
+            val onset = hard.mapNotNull { it.onsetJerkMps3 }
+            // Either the jerk is measured right, or it is withheld (a phone that is not rigidly coupled smears it).
+            if (onset.size >= 8) {
+                val median = onset.sorted()[onset.size / 2]
+                assertTrue(median in 10.0..30.0, "$p: median onset jerk $median m/s³ (truth 20)")
+            }
+            val trait = run.result.style.traits.brakingSmoothness
+            val confident = trait.confidence != null && trait.confidence!! >= Confidence.MEDIUM
+            if (confident) {
+                assertTrue(trait.band != app.ridebuddy.core.model.TraitBand.EXCELLENT, "$p: abrupt braking scored ${trait.band} (${trait.score})")
+                confidentBands[p] = trait.band
+            }
+            val maxB = run.result.summary.accel.maxBrakingMps2
+            val mb = assertNotNull(maxB.value, p.toString())
+            assertTrue(mb >= 4.5 || maxB.confidence == Confidence.LOW, "$p: max braking $mb (${maxB.confidence}), truth 6")
+        }
+        assertTrue(SimPlacement.MOUNTED in confidentBands, "the rigid mount must measure braking smoothness")
+        assertTrue(confidentBands.values.toSet().size == 1, "confident braking bands differ by placement: $confidentBands")
+    }
 }
