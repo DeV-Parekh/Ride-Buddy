@@ -184,7 +184,8 @@ class ElevationEstimator {
 
     private fun medianVAcc(): Double? = vAccs.median()
 
-    private fun gnssThreshold(): Double = maxOf(3.0, medianVAcc() ?: 3.0)
+    /** Live dead-band: twice the receiver's vertical accuracy (audit H3), at least 3 m. */
+    private fun gnssThreshold(): Double = maxOf(3.0, 2 * (medianVAcc() ?: 3.0))
 
     private fun baroStable(): Boolean =
         baroAvailable && samplesWithBaro >= 0.6 * samples.size && samplesWithBaro >= 60 && regression.converged()
@@ -200,14 +201,17 @@ class ElevationEstimator {
                 return ElevationResult(null, null, null, null, null, null, ref, ElevationSource.GNSS, false)
             }
             val sm = AltitudeSmoother()
-            val acc = HysteresisAccumulator(gnssThreshold())
             val smoothed = withGnss.map { sm.update(it.tS, it.gnssAltM!!, (it.vAccM ?: DEFAULT_VACC_M).coerceAtLeast(0.5)) }
-            smoothed.forEach { acc.add(it) }
-            val conf = ConfidenceRules.elevation(false, medianVAcc())
-            // GNSS-only gain error is dominated by slowly wandering vertical error: ±15 % (estimate) plus 5 m.
-            val sd = 0.15 * maxOf(acc.gainM, acc.lossM) + 5.0
+            // Distance-based dead-band profile with a noise-calibrated sd (audit H3, GnssOnlyElevation).
+            val out = GnssOnlyElevation.compute(
+                withGnss.map { it.tS }.toDoubleArray(), withGnss.map { it.gnssAltM!! }.toDoubleArray(),
+                withGnss.map { it.speedMps }.toDoubleArray(), medianVAcc(),
+            )
+            var conf = ConfidenceRules.elevation(false, medianVAcc())
+            if (out?.confidenceCap != null) conf = conf.cap(out.confidenceCap)
             return ElevationResult(
-                acc.gainM, acc.lossM, sd, conf, smoothed.finiteMin(), smoothed.finiteMax(), ref, ElevationSource.GNSS, false,
+                out?.gainM ?: 0.0, out?.lossM ?: 0.0, out?.sdM ?: 0.0, conf, smoothed.finiteMin(), smoothed.finiteMax(), ref,
+                ElevationSource.GNSS, false,
             )
         }
         val reg = DriftRegression()

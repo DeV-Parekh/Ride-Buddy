@@ -135,4 +135,28 @@ class AdverseConditionsTest {
             if (avg.confidence == Confidence.HIGH) assertTrue(abs(aErr) / avgTruth <= 0.03, "$tag: HIGH moving average off by ${aErr / avgTruth * 100} %")
         }
     }
+
+    /**
+     * Audit H3: without a barometer (e.g. the POCO X5 Pro) a flat ride must not report the GNSS altitude noise as
+     * climbing; whatever remains must sit inside its sd, and a gain that is not clearly above its sd is LOW.
+     */
+    @Test
+    fun flatRideElevationIsNotNoise() {
+        val b = RouteBuilder().pullAway(12.0)
+        repeat(8) {
+            b.straight(200.0).corner(60.0, 90.0, right = it % 2 == 0).straight(30.0).speedTo(0.0, 1.5).stop(20.0).speedTo(12.0, 1.5)
+        }
+        val route = b.straight(30.0).speedTo(0.0, 2.0).stop(5.0).build()
+        val openSky = SimOptions(placement = SimPlacement.THIGH, baro = false)
+        val urban = openSky.copy(gnssPosSigmaRange = 5.0..10.0)
+        for ((name, o) in listOf("open" to openSky, "urban" to urban)) for (seed in listOf(1L, 2L, 3L)) {
+            val run = SimHarness.run(route, o, seed)
+            val g = run.result.summary.elevation.gainM
+            val tag = "$name/$seed"
+            val gain = assertNotNull(g.value, tag)
+            val sd = assertNotNull(g.sd, tag)
+            assertTrue(gain <= maxOf(10.0, 2 * sd), "$tag: flat ride gain $gain m (${g.confidence}, sd $sd)")
+            if (gain < 3 * sd) assertTrue(g.confidence == Confidence.LOW, "$tag: gain $gain m with sd $sd is ${g.confidence}, must be LOW")
+        }
+    }
 }
