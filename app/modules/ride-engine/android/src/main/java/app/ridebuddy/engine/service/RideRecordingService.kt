@@ -99,7 +99,18 @@ class RideRecordingService : Service() {
         files = EngineFiles(root)
         store = RideStore(root)
         io = IoWriter { what, t -> onIoError(what, t) }
-        engineThread = HandlerThread("rb-engine", Process.THREAD_PRIORITY_URGENT_DISPLAY - 1).apply { start() }
+        engineThread = object : HandlerThread("rb-engine", Process.THREAD_PRIORITY_URGENT_DISPLAY) {
+            override fun onLooperPrepared() {
+                // One step above display priority (PHASE2_PLAN §1.5) where the platform allows it; never fatal.
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY - 1)
+                } catch (e: SecurityException) {
+                    // stays at URGENT_DISPLAY
+                } catch (e: IllegalArgumentException) {
+                    // stays at URGENT_DISPLAY
+                }
+            }
+        }.apply { start() }
         engine = Handler(engineThread.looper)
         notif = RideNotification(this).apply { ensureChannels() }
         wake = WakeLockHolder(this) { e, f -> diag(e, activeRideId, f) }
@@ -121,7 +132,8 @@ class RideRecordingService : Service() {
             null -> stickyRestart()
             else -> stopSelfIfIdle()
         }
-        return START_STICKY
+        // Sticky only while a ride is (being) recorded: an idle engine must not be restarted after it is killed.
+        return if (activeRideId != null) START_STICKY else START_NOT_STICKY
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
