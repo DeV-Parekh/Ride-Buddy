@@ -133,7 +133,7 @@ class RideProcessor(val config: RideConfig) {
     fun onAccuracy(e: SensorAccuracyEvent) {
         if (result != null) return
         if (e.sensor != SensorKind.ACCEL && e.sensor != SensorKind.GYRO) return
-        controls.addLast(Control(e.tNs, ControlKind.ACCURACY, e))
+        controls.add(Control(e.tNs, ControlKind.ACCURACY, e))
         drainAvailable()
     }
 
@@ -146,7 +146,7 @@ class RideProcessor(val config: RideConfig) {
     fun pause(tNs: Long) {
         if (result != null || paused) return
         paused = true
-        controls.addLast(Control(tNs, ControlKind.PAUSE))
+        controls.add(Control(tNs, ControlKind.PAUSE))
         drainAvailable()
     }
 
@@ -154,7 +154,7 @@ class RideProcessor(val config: RideConfig) {
         if (result != null || !paused) return
         paused = false
         merger.noteResume(tNs)
-        controls.addLast(Control(tNs, ControlKind.RESUME))
+        controls.add(Control(tNs, ControlKind.RESUME))
         drainAvailable()
     }
 

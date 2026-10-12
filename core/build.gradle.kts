@@ -16,6 +16,10 @@ kotlin {
         // inline bytecode of a newer target, so the jar the engine consumes must be JVM 17 bytecode (PHASE2_PLAN D5).
         compilerOptions {
             jvmTarget.set(JvmTarget.JVM_17)
+            // Compile against the JDK 17 *API*, not only JDK 17 bytecode: with the JDK 21 API, Kotlin binds e.g.
+            // `ArrayList.addLast` to JDK 21's SequencedCollection method, which does not exist on JDK 17 or on Android
+            // before API 35 (NoSuchMethodError at runtime; found by the engine's unit tests in CI).
+            freeCompilerArgs.add("-Xjdk-release=17")
         }
     }
 

@@ -653,3 +653,8 @@ kept). What changed compared with §12.1–§12.3:
 - `SegmentRecorder.close` returns the END record exactly as written (decoded from the bytes) so the device ends a ride where a replay does.
 - Still **not verified here**: the Gradle Android build of `:ride-engine` (AGP 8.12 / Gradle 9.3), the merged manifest, and everything on a
   phone. These are CI and field-test items (PHASE2_PLAN §5).
+- **Found by the first CI run (2026-10-12):** core was compiled with JDK 21 *APIs* (only the bytecode level was 17), so Kotlin bound
+  `ArrayList.addLast` in `RideProcessor` (pause, resume, accuracy) to JDK 21's `SequencedCollection.addLast`. That method is missing on
+  JDK 17 and on **Android below API 35 (Android 15)**: pausing a ride would have crashed with `NoSuchMethodError` on most phones, the
+  founder's included. The engine's unit tests caught it on the CI runner (JDK 17). Fix: `add()`, and core plus the engine's Android-free
+  code now compile with `-Xjdk-release=17`, so any JDK 21-only call fails at compile time.

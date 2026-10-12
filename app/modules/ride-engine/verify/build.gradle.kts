@@ -107,6 +107,11 @@ dependencies {
     "replayImplementation"("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
 }
 
+// The Android-free engine code and its tests compile against the JDK 17 API (not just 17 bytecode), like core: JDK 21-only
+// methods (e.g. List.addLast) would throw NoSuchMethodError on JDK 17 and on Android before API 35.
+tasks.named<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>("compileKotlin") { compilerOptions.freeCompilerArgs.add("-Xjdk-release=17") }
+tasks.named<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>("compileTestKotlin") { compilerOptions.freeCompilerArgs.add("-Xjdk-release=17") }
+
 // Java bytecode level matches the Kotlin target (17, what the Android build uses).
 tasks.withType<JavaCompile>().configureEach { options.release.set(17) }
 
