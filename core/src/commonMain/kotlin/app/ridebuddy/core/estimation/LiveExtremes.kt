@@ -85,14 +85,28 @@ class LiveExtremes(tickHz: Double) {
         speedCap: Confidence = Confidence.HIGH, leanCap: Confidence = Confidence.HIGH, imuCap: Confidence = Confidence.HIGH,
     ) {
         this.speed.add(speed, speedSd, speedEligible, speedCap)
-        leanRight.add(lean, leanSd, leanEligible && lean > 0, leanCap)
-        leanLeft.add(-lean, leanSd, leanEligible && lean < 0, leanCap)
-        braking.add(-longAccel, longSd, accelEligible && longAccel < 0, imuCap)
-        accel.add(longAccel, longSd, accelEligible && longAccel > 0, imuCap)
-        lat.add(abs(latAccel), latSd, accelEligible && !latAccel.isNaN(), imuCap)
+        // Physically impossible values never become a maximum (audit M3): they are sensor or model errors.
+        val leanOk = leanEligible && abs(lean) <= Plausibility.MAX_LEAN_RAD
+        leanRight.add(lean, leanSd, leanOk && lean > 0, leanCap)
+        leanLeft.add(-lean, leanSd, leanOk && lean < 0, leanCap)
+        val longOk = accelEligible && abs(longAccel) <= Plausibility.MAX_LONG_ACCEL_MPS2
+        braking.add(-longAccel, longSd, longOk && longAccel < 0, imuCap)
+        accel.add(longAccel, longSd, longOk && longAccel > 0, imuCap)
+        lat.add(abs(latAccel), latSd, accelEligible && !latAccel.isNaN() && abs(latAccel) <= Plausibility.MAX_LAT_ACCEL_MPS2, imuCap)
     }
 
     companion object {
         private fun ticks(seconds: Double, hz: Double) = maxOf(1, (seconds * hz).roundToInt() + 1)
     }
+}
+
+/**
+ * Physical bounds for a motorcycle on a public road (audit M3). Road tyres give a friction coefficient of about 1.2 at
+ * most, which bounds lateral acceleration (and so lean, atan(1.2) ≈ 50°; 60° leaves room for chassis lean and
+ * measurement noise) and braking. A value beyond them is a sensor or model error and must never become a maximum.
+ */
+object Plausibility {
+    const val MAX_LEAN_RAD = 60.0 * kotlin.math.PI / 180.0
+    const val MAX_LAT_ACCEL_MPS2 = 1.2 * app.ridebuddy.core.math.G0
+    const val MAX_LONG_ACCEL_MPS2 = 1.3 * app.ridebuddy.core.math.G0
 }

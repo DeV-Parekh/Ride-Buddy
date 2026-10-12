@@ -154,6 +154,7 @@ object StyleProfileBuilder {
         val weights = ArrayList<Double>()
         val caps = ArrayList<Confidence>()
         var basis = 0
+        var largestClass = 0
         for (cls in usable.map { it.cornerClass }.distinct().sortedBy { it.first.ordinal * 10 + it.second }) {
             val members = usable.filter { it.cornerClass == cls }
             if (members.size < 3) continue
@@ -164,7 +165,9 @@ object StyleProfileBuilder {
             leanCvs.add(cvLean)
             weights.add(members.size.toDouble())
             members.forEach { caps.add(it.cap) }
-            basis += members.size
+            // A CV from n corners has n − 1 degrees of freedom (audit M8).
+            basis += members.size - 1
+            largestClass = maxOf(largestClass, members.size)
         }
         if (speedCvs.isEmpty()) return Trait.of(null, 0, emptyMap())
         val speedCv = Stats.weightedMedian(speedCvs, weights)
@@ -172,7 +175,8 @@ object StyleProfileBuilder {
         return Trait.of(
             Scoring.consistencyScore(speedCv, leanCv), basis,
             mapOf("entrySpeedCvP50" to round3(speedCv), "apexLeanCvP50" to round3(leanCv)),
-            capFor(caps),
+            // CVs of 3–7 corners scatter widely: HIGH needs at least one class of 8 or more (audit M8).
+            if (largestClass >= 8) capFor(caps) else capFor(caps).cap(Confidence.MEDIUM),
         )
     }
 

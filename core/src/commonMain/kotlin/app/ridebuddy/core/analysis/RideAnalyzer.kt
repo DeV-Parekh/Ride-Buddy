@@ -8,6 +8,7 @@ import app.ridebuddy.core.RideResult
 import app.ridebuddy.core.estimation.FixRecord
 import app.ridebuddy.core.estimation.LeanModel
 import app.ridebuddy.core.estimation.PlacementParams
+import app.ridebuddy.core.estimation.Plausibility
 import app.ridebuddy.core.estimation.RidePipeline
 import app.ridebuddy.core.math.G0
 import app.ridebuddy.core.math.IsoTime
@@ -150,9 +151,9 @@ internal class RideAnalyzer(
         val segments = CornerDetector.detect(v.map { if (it.isNaN()) 0.0 else it }.toDoubleArray(), yaw, aLat, hz)
         val (corners, cornerStats) = buildCorners(segments, braking)
         val accelSummary = AccelSummary(
-            maxBrakingMps2 = withAttenuation(sustainedPeak(longAccel, longSd, sign = -1.0), braking),
-            maxAccelMps2 = withAttenuation(sustainedPeak(longAccel, longSd, sign = 1.0), accelEvents),
-            maxLatAccelMps2 = sustainedPeak(aLat.map { abs(it) }.toDoubleArray(), aLatSd, sign = 1.0),
+            maxBrakingMps2 = withAttenuation(sustainedPeak(longAccel, longSd, sign = -1.0, Plausibility.MAX_LONG_ACCEL_MPS2), braking),
+            maxAccelMps2 = withAttenuation(sustainedPeak(longAccel, longSd, sign = 1.0, Plausibility.MAX_LONG_ACCEL_MPS2), accelEvents),
+            maxLatAccelMps2 = sustainedPeak(aLat.map { abs(it) }.toDoubleArray(), aLatSd, sign = 1.0, Plausibility.MAX_LAT_ACCEL_MPS2),
             brakingEventCount = braking.size,
             hardBrakingEventCount = braking.count { it.peakMps2 >= LongitudinalEvents.HARD_BRAKING_MPS2 },
         )
@@ -172,7 +173,7 @@ internal class RideAnalyzer(
                 braking = brakingStats,
                 acceleration = accelStats,
                 leanUsage = StyleProfileBuilder.leanUsage(
-                    leanAbsMoving(), leanSummary.maxLeftRad.value, leanSummary.maxRightRad.value,
+                    leanAbsCornering(segments), leanSummary.maxLeftRad.value, leanSummary.maxRightRad.value,
                 ),
                 hardBrakingCount = accelSummary.hardBrakingEventCount,
                 baseline = config.baseline,
@@ -707,7 +708,8 @@ internal class RideAnalyzer(
     // ------------------------------------------------------------------ lean
 
     private fun leanEligible(i: Int): Boolean =
-        tr.has(i, TickFlags.MOVING) && !lean[i].isNaN() && !v[i].isNaN() && v[i] >= LeanModel.LOW_CONFIDENCE_SPEED_MPS &&
+        tr.has(i, TickFlags.MOVING) && !lean[i].isNaN() && abs(lean[i]) <= Plausibility.MAX_LEAN_RAD &&
+            !v[i].isNaN() && v[i] >= LeanModel.LOW_CONFIDENCE_SPEED_MPS &&
             leanSd[i] <= 0.087 && !bodyYawSpan[i]
 
     /**
@@ -750,9 +752,13 @@ internal class RideAnalyzer(
         )
     }
 
-    private fun leanAbsMoving(): List<Double> {
+    /**
+     * |lean| over the ticks inside detected corners (entry..exit), for lean usage p50/p95 (audit M2): over all moving
+     * ticks the median mostly measured straight-road noise (0.3–4°).
+     */
+    private fun leanAbsCornering(segments: List<CornerSegment>): List<Double> {
         val out = ArrayList<Double>()
-        for (i in 0 until n) if (leanEligible(i)) out.add(abs(lean[i]))
+        for (s in segments) for (i in s.entryIdx..min(s.exitIdx, n - 1)) if (leanEligible(i)) out.add(abs(lean[i]))
         return out
     }
 
@@ -770,10 +776,11 @@ internal class RideAnalyzer(
 
     // ------------------------------------------------------------------ accelerations and events
 
-    private fun sustainedPeak(signal: DoubleArray, sd: DoubleArray, sign: Double): MeasuredValue {
+    private fun sustainedPeak(signal: DoubleArray, sd: DoubleArray, sign: Double, bound: Double): MeasuredValue {
         val half = (0.1 * hz).roundToInt()
         val masked = DoubleArray(n) {
-            if (tr.has(it, TickFlags.MOVING) && !signal[it].isNaN() && sign * signal[it] > 0) sign * signal[it] else Double.NEGATIVE_INFINITY
+            val x = sign * signal[it]
+            if (tr.has(it, TickFlags.MOVING) && !signal[it].isNaN() && x > 0 && x <= bound) x else Double.NEGATIVE_INFINITY
         }
         val sustained = slidingMin(masked, half)
         var best = -1

@@ -318,6 +318,22 @@ class MotionTrackerTest {
     }
 }
 
+class PlausibilityTest {
+    @Test
+    fun impossibleValuesNeverBecomeMaxima() {
+        val ex = LiveExtremes(20.0)
+        repeat(40) { ex.onTick(15.0, 0.2, true, 0.5, 0.02, true, -4.0, 0.2, 5.0, 0.2, true) }
+        val lean = ex.leanRight.max
+        val braking = ex.braking.max
+        val lat = ex.lat.max
+        // 70° lean, 2 g lateral and 1.6 g braking for 2 s: sensor or model errors (audit M3).
+        repeat(40) { ex.onTick(15.0, 0.2, true, 70.0 * kotlin.math.PI / 180, 0.02, true, -1.6 * 9.80665, 0.2, 2 * 9.80665, 0.2, true) }
+        assertEquals(lean, ex.leanRight.max, 1e-12)
+        assertEquals(braking, ex.braking.max, 1e-12)
+        assertEquals(lat, ex.lat.max, 1e-12)
+    }
+}
+
 class LeanModelTest {
     @Test
     fun kinematicLeanAndSignConvention() {
