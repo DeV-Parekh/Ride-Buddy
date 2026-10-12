@@ -113,7 +113,7 @@ Exit criteria per phase are in ARCHITECTURE §9.
 | CI findings fixed | ✅ | (1) **Pause crashed below Android 15**: core bound `ArrayList.addLast` to the JDK 21 API → core and engine now compile with `-Xjdk-release=17`. (2) Runner **out of disk** in the native build → free-disk step, no local build cache |
 | Audit + fix (engine, app, CI) | ⏳ Not started | — |
 | On a phone | ⏳ Not started | Field protocol PHASE2_PLAN §5.2 |
-| UI redesign | ✅ Built (round 5), ⏳ not seen on a phone | `docs/design/README.md`. Rider-selectable themes (Settings → Theme, 5 themes, instant, persisted) and Titillium Web + Michroma fonts are in `app/`; `npm run typecheck`, `npm run lint`, `npx jest --ci` → 16 suites, 143 tests pass; `npx expo prebuild` embeds both fonts. Screens rebuilt: Garage/Journal/Atlas/Rider tabs, TFT riding screen with phase strip, ride-complete reveal, rolling drums, Atlas fog; `npm run typecheck`, `npm run lint`, `npx jest --ci` → 18 suites, 150 tests pass. Details: `docs/design/README.md` |
+| UI redesign | ✅ Built (round 5) and in APK **0.2.6** (`internal-latest` → `RideBuddy-internal.apk`, commit 46c6e0b, CI run 38263511226 green, 40m50s), ⏳ not seen on a phone | `docs/design/README.md`. Rider-selectable themes (Settings → Theme, 5 themes, instant, persisted) and Titillium Web + Michroma fonts are in `app/`; `npm run typecheck`, `npm run lint`, `npx jest --ci` → 16 suites, 143 tests pass; `npx expo prebuild` embeds both fonts. Screens rebuilt: Garage/Journal/Atlas/Rider tabs, TFT riding screen with phase strip, ride-complete reveal, rolling drums, Atlas fog; `npm run typecheck`, `npm run lint`, `npx jest --ci` → 18 suites, 150 tests pass. Details: `docs/design/README.md` |
 
 ### To resume (any Claude session/account)
 1. Read `CLAUDE.md`, this file, `docs/PHASE2_PLAN.md`, `docs/BUILD.md`.
@@ -177,6 +177,7 @@ Gradle 8.14 is at `/opt/gradle`.
 | 2026-10-05 | Core audit fixes finished. Integration review: cross-module fixture (core → DB RPCs), Worker raw-upload consent gate, contracts v1.6, ARCHITECTURE budget/testing refreshed. Phase 1 done. |
 | 2026-10-05 | Phase 2 started: plan + research done, engine ~80 % and app ~60 % built, CI not started. **Paused** (credits). Core tests re-verified green at pause. See §5b. |
 | 2026-10-12 | First APK: all six workflows green; fixed a pause crash on Android < 15 (JDK 21 API in core) and runner disk exhaustion. `internal-latest` 0.2.3 published (111 MB, ≈ 39 min build ≈ 40 of the 2,000 free minutes/month). |
+| 2026-10-12 | APK 0.2.6 published with the round-5 redesign and rider-selectable themes (all workflows green). |
 | 2026-10-12 | Screens rebuilt to round 5: Garage/Journal/Atlas/Rider, TFT riding dial + phase strip, ride-complete reveal, odometer drums, Atlas fog of war, theme pick in onboarding and on Rider; reduce-motion respected. 150 Jest tests green. |
 | 2026-10-12 | Round 5 approved. Rider-selectable app themes (Ignition, Redline, Nitro, Monsoon, Ladakh Day) with a Settings → Theme picker, contrast-tested; fonts switched to Titillium Web + Michroma. |
 | 2026-10-12 | UI redesign rounds 1–5 (`docs/design/`): Mechanical fonts chosen, fixed-cell layout rule, expert-led structure (Garage/Journal/Atlas/Rider), round 5 prototype with five themes and energetic motion. Awaiting founder approval before app implementation. |
