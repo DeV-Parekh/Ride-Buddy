@@ -1,0 +1,585 @@
+<title>Ride Buddy Garage</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Michroma&family=Titillium+Web:wght@400;600;700&display=swap">
+<style>
+/* Layout: a presentation wall of seven phone screens, ordered as a rider meets them: Garage → Live → Chai stop →
+   Ride complete → Journal → Atlas → Rider. Each screen has one hero. Single dark world; the live screen carries its
+   own Sun palette toggle. */
+:root {
+  --wall: #0c0c0d; --wall-line: #222326; --ink: #ecebe8; --ink-2: #a3a19c; --ink-3: #6e6c68;
+  /* app: night */
+  --bg: #121214; --bg-2: #18181b; --rule: #26262a; --rule-2: #34343a;
+  --fg: #f2f1ed; --fg-2: #a6a49f; --fg-3: #6f6d69;
+  --you: #e2a23b;        /* amber: your data, progress */
+  --you-soft: rgba(226,162,59,.16);
+  --past: #6fb3b8;       /* steel teal: past you */
+  --safe: #e5484d;       /* red: safety only */
+  --ok: #5cbf8a;
+  --f-num: "Titillium Web", "Segoe UI", sans-serif;
+  --f-lab: "Michroma", "Segoe UI", sans-serif;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html, body { background: var(--wall); color: var(--ink); }
+body { margin: 0; font-family: var(--f-num); font-size: 15px; line-height: 1.55; padding-inline: 20px; padding-block: 28px 72px; }
+.wrap { max-width: 1340px; margin: 0 auto; display: grid; gap: 40px; }
+header.top { display: grid; gap: 12px; max-width: 800px; }
+.kicker { font-family: var(--f-lab); font-size: 10px; letter-spacing: .2em; text-transform: uppercase; color: var(--ink-3); }
+h1 { margin: 0; font-weight: 700; font-size: clamp(32px, 5.5vw, 54px); line-height: 1.02; text-wrap: balance; }
+.lede { margin: 0; color: var(--ink-2); max-width: 70ch; }
+.board { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 40px 26px; }
+.item { display: grid; gap: 10px; align-content: start; justify-items: center; min-width: 0; }
+.cap { width: 100%; max-width: 300px; display: grid; gap: 4px; }
+.cap b { font-size: 16px; color: var(--ink); }
+.cap span { font-size: 13.5px; color: var(--ink-2); }
+.ctl { display: flex; gap: 8px; width: 100%; max-width: 300px; }
+.ctl button { flex: 1; font-family: var(--f-lab); font-size: 8.5px; letter-spacing: .16em; text-transform: uppercase; background: transparent; color: var(--ink); border: 1px solid var(--wall-line); padding: 9px 8px; cursor: pointer; }
+.ctl button:hover { border-color: var(--ink-3); }
+.ctl button:focus-visible { outline: 2px solid var(--you); outline-offset: 2px; }
+
+/* ---------- phone ---------- */
+.phone { width: 300px; max-width: 100%; }
+.screen { position: relative; aspect-ratio: 300 / 640; border-radius: 34px; border: 8px solid #19191b; box-shadow: 0 0 0 1px #2c2c30, 0 34px 70px -34px #000;
+  background: var(--bg); color: var(--fg); overflow: hidden; display: flex; flex-direction: column; isolation: isolate; }
+.screen::after { /* film grain */
+  content: ""; position: absolute; inset: 0; pointer-events: none; opacity: .07; mix-blend-mode: overlay; z-index: 5;
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>"); }
+.sb { display: flex; justify-content: space-between; padding: 8px 18px 2px; font-size: 11px; color: var(--fg-3); position: relative; z-index: 2; }
+.lab { font-family: var(--f-lab); font-size: 7.5px; letter-spacing: .2em; text-transform: uppercase; color: var(--fg-3); white-space: nowrap; }
+.digits { display: inline-flex; font-family: var(--f-num); font-weight: 700; line-height: 1; }
+.digits > span { display: inline-block; width: .56em; text-align: center; }
+.digits > span.sep { width: .28em; }
+.digits > span.dim { opacity: .22; }
+.pips { display: inline-flex; gap: 2px; vertical-align: middle; }
+.pips i { width: 5px; height: 5px; border-radius: 50%; border: 1px solid var(--fg-3); }
+.pips i.on { background: var(--fg-2); border-color: var(--fg-2); }
+.tabbar { margin-top: auto; display: grid; grid-template-columns: repeat(4, 1fr); border-top: 1px solid var(--rule); position: relative; z-index: 2; background: var(--bg); }
+.tabbar span { display: grid; justify-items: center; gap: 4px; padding: 9px 0 13px; color: var(--fg-3); }
+.tabbar svg { width: 18px; height: 18px; }
+.tabbar span.on { color: var(--fg); }
+.tabbar span.on .lab { color: var(--fg); }
+
+/* ---------- GARAGE ---------- */
+.garage { flex: 1; display: flex; flex-direction: column; }
+.stage { position: relative; height: 300px; overflow: hidden;
+  background: radial-gradient(70% 55% at 30% 18%, rgba(255,236,200,.13), transparent 60%), radial-gradient(90% 60% at 50% 100%, rgba(226,162,59,.08), transparent 70%), var(--bg); }
+.odo-bg { position: absolute; left: 0; right: 0; top: 56px; text-align: center; font-size: 112px; opacity: .07; letter-spacing: 0; z-index: 0; }
+.bikehead { position: absolute; top: 18px; left: 18px; right: 18px; display: flex; justify-content: space-between; align-items: baseline; z-index: 2; }
+.bikehead b { font-size: 26px; font-weight: 700; line-height: 1; }
+.bikehead small { display: block; font-size: 12px; color: var(--fg-2); font-weight: 400; margin-top: 4px; }
+.bike { position: absolute; left: 8px; right: 8px; bottom: 42px; z-index: 1; }
+.bike svg { width: 100%; height: auto; display: block; }
+.floor { position: absolute; left: 10%; right: 10%; bottom: 40px; height: 1px; background: linear-gradient(90deg, transparent, var(--rule-2), transparent); }
+.odo { position: absolute; left: 18px; bottom: 10px; display: flex; gap: 10px; align-items: baseline; z-index: 2; }
+.odo .digits { font-size: 18px; }
+.sweep { position: absolute; inset: 0; background: linear-gradient(100deg, transparent 35%, rgba(255,246,228,.10) 50%, transparent 65%); transform: translateX(-100%); animation: sweep 6s ease-in-out infinite 1s; z-index: 1; pointer-events: none; }
+@keyframes sweep { 0% { transform: translateX(-100%); } 35%, 100% { transform: translateX(100%); } }
+.g-body { padding: 12px 14px 12px; display: grid; gap: 12px; }
+.startbtn { height: 58px; display: grid; grid-template-columns: 1fr auto; align-items: center; padding: 0 16px; background: var(--you); color: #1a1205; border-radius: 3px;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.35), inset 0 -2px 0 rgba(0,0,0,.18); }
+.startbtn b { font-size: 21px; font-weight: 700; letter-spacing: .01em; }
+.startbtn span { font-family: var(--f-lab); font-size: 7.5px; letter-spacing: .18em; }
+.statusline { display: flex; gap: 12px; font-size: 12px; color: var(--fg-2); }
+.statusline i { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--ok); margin-right: 5px; vertical-align: 1px; }
+.strip { display: grid; grid-template-columns: 62px 1fr; gap: 12px; align-items: center; padding-top: 12px; border-top: 1px solid var(--rule); }
+.thumb { width: 62px; height: 46px; }
+.strip b { font-size: 15px; font-weight: 600; display: block; line-height: 1.2; }
+.strip span { font-size: 12.5px; color: var(--fg-2); }
+.goal { display: grid; grid-template-columns: 44px 1fr; gap: 12px; align-items: center; padding-top: 12px; border-top: 1px solid var(--rule); }
+.goal b { font-size: 14px; font-weight: 600; display: block; }
+.goal span { font-size: 12px; color: var(--fg-2); }
+
+/* ---------- LIVE (mounted glance) ---------- */
+.screen.sun { --bg: #ecebe5; --bg-2: #e2e0d9; --rule: #c8c5bc; --rule-2: #a9a59a; --fg: #101114; --fg-2: #3d3e42; --fg-3: #5c5b57; --you: #8a6418; --past: #2f6f74; --ok: #2e7d4f; }
+.screen.sun::after { opacity: 0; }
+.live { flex: 1; display: grid; grid-template-rows: 30px auto auto auto auto 1fr; padding: 4px 16px 14px; }
+.rail { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--rule); }
+.rail .rec { display: inline-flex; align-items: center; gap: 7px; font-size: 14px; font-weight: 600; }
+.rail .rec i { width: 8px; height: 8px; border-radius: 50%; background: var(--safe); }
+.gpsbars { display: inline-flex; gap: 2px; align-items: end; height: 12px; margin-right: 10px; vertical-align: -1px; }
+.gpsbars i { width: 3px; background: var(--fg); }
+.gpsbars i.off { background: var(--rule-2); }
+.dial svg { display: block; width: 100%; height: auto; }
+.leanread { display: flex; justify-content: center; align-items: baseline; gap: 6px; margin-top: -6px; }
+.leanread .side { font-size: 30px; font-weight: 700; width: 22px; text-align: center; }
+.leanread .digits { font-size: 66px; }
+.leanread .deg { font-size: 34px; font-weight: 700; }
+.leanread .cf { width: 20px; font-size: 22px; color: var(--fg-2); }
+.speedband { display: grid; grid-template-columns: 1fr auto; align-items: end; border-top: 1px solid var(--rule); padding-top: 8px; margin-top: 6px; }
+.speedband .digits { font-size: 52px; }
+.brakebar { height: 4px; margin-top: 6px; background: var(--rule); position: relative; }
+.brakebar i { position: absolute; inset: 0; background: var(--you); opacity: 0; transition: opacity .1s; }
+.phases { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; margin-top: 12px; }
+.phases span { height: 22px; border: 1px solid var(--rule-2); display: grid; place-items: center; font-family: var(--f-lab); font-size: 6.5px; letter-spacing: .14em; color: var(--fg-3); transition: background .1s; }
+.phases span.on { background: var(--fg); color: var(--bg); border-color: var(--fg); }
+.dist { display: flex; justify-content: space-between; align-items: end; border-top: 1px solid var(--rule); margin-top: 12px; padding-top: 8px; align-self: start; }
+.dist .digits { font-size: 30px; }
+
+/* ---------- STOP CARD ---------- */
+.stop { flex: 1; display: grid; grid-template-rows: auto auto auto auto 1fr auto; gap: 14px; padding: 8px 16px 16px; }
+.stop .hero { display: grid; gap: 4px; }
+.stop .hero .row { display: flex; gap: 14px; align-items: baseline; }
+.stop .hero .digits { font-size: 44px; }
+.stop .hero .u { font-size: 14px; color: var(--fg-2); }
+.stint { font-size: 14px; color: var(--fg-2); border-top: 1px solid var(--rule); padding-top: 10px; }
+.stint b { color: var(--fg); font-weight: 600; }
+.mirror { display: grid; gap: 6px; border-top: 1px solid var(--rule); padding-top: 10px; }
+.mirror .bars { display: grid; grid-template-columns: 1fr 2px 1fr; align-items: center; gap: 0; height: 18px; }
+.mirror .bars .l { justify-self: end; height: 10px; background: var(--fg-2); }
+.mirror .bars .r { justify-self: start; height: 10px; background: var(--fg-2); }
+.mirror .bars .c { height: 18px; background: var(--fg); }
+.mirror .vals { display: flex; justify-content: space-between; font-size: 14px; }
+.mirror .vals .digits { font-size: 24px; }
+.health { font-size: 13px; color: var(--fg-2); display: flex; gap: 14px; flex-wrap: wrap; border-top: 1px solid var(--rule); padding-top: 10px; }
+.health i { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--ok); margin-right: 5px; vertical-align: 1px; }
+.holds { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.hold { height: 64px; border: 1px solid var(--rule-2); display: grid; place-items: center; position: relative; }
+.hold svg { position: absolute; width: 40px; height: 40px; }
+.hold .lab { position: relative; color: var(--fg); margin-top: 40px; }
+.hold .ic { position: absolute; top: 14px; width: 14px; height: 14px; }
+
+/* ---------- RIDE COMPLETE ---------- */
+.done { flex: 1; display: flex; flex-direction: column; position: relative; }
+.done .map { height: 300px; position: relative; background: radial-gradient(80% 70% at 50% 40%, #1b1b1f, var(--bg)); }
+.done .map svg { width: 100%; height: 100%; display: block; }
+.done .banner { position: absolute; left: 16px; right: 16px; top: 18px; }
+.done .banner .lab { color: var(--you); }
+.done .banner h3 { margin: 4px 0 0; font-size: 26px; font-weight: 700; line-height: 1.05; min-height: 1.1em; }
+.done .banner p { margin: 4px 0 0; font-size: 12.5px; color: var(--fg-2); }
+.flipwrap { perspective: 800px; padding: 0 16px; margin-top: -54px; position: relative; z-index: 3; }
+.card3d { position: relative; height: 120px; transform-style: preserve-3d; transition: transform .7s cubic-bezier(.2,.8,.2,1); transform: rotateY(180deg); }
+.card3d.in { transform: rotateY(0deg); }
+.face { position: absolute; inset: 0; backface-visibility: hidden; border-radius: 6px; padding: 12px 14px; display: grid; align-content: space-between; }
+.face.front { background: linear-gradient(135deg, #2a2116, #17140f 60%); border: 1px solid #5a4423; }
+.face.back { transform: rotateY(180deg); background: repeating-linear-gradient(45deg, #1a1a1d 0 6px, #161618 6px 12px); border: 1px solid var(--rule-2); }
+.face.front b { font-size: 21px; font-weight: 700; line-height: 1.05; }
+.face.front .lab { color: var(--you); }
+.face.front .meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--fg-2); }
+.chips { display: grid; gap: 8px; padding: 14px 16px 0; }
+.chip { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: baseline; font-size: 13.5px; border-bottom: 1px solid var(--rule); padding-bottom: 8px; opacity: 0; transform: translateY(6px); transition: opacity .35s, transform .35s; }
+.chip.in { opacity: 1; transform: none; }
+.chip b { font-weight: 600; }
+.chip span { color: var(--you); font-weight: 600; }
+
+/* ---------- JOURNAL ---------- */
+.journal { flex: 1; display: flex; flex-direction: column; padding: 6px 0 0; }
+.jhead { padding: 6px 16px 10px; display: grid; gap: 2px; }
+.jhead b { font-size: 26px; font-weight: 700; line-height: 1; }
+.month { padding: 12px 16px 6px; display: flex; justify-content: space-between; align-items: baseline; border-top: 1px solid var(--rule); }
+.month b { font-size: 15px; font-weight: 600; }
+.month span { font-size: 12px; color: var(--fg-3); }
+.ride { display: grid; grid-template-columns: 72px 1fr auto; gap: 12px; align-items: center; padding: 9px 16px; }
+.ride svg { width: 72px; height: 50px; }
+.ride b { font-size: 14.5px; font-weight: 600; display: block; line-height: 1.25; }
+.ride span { font-size: 12px; color: var(--fg-2); }
+.ride .km { text-align: right; }
+.ride .km .digits { font-size: 18px; }
+.trip { margin: 6px 16px; border: 1px solid #5a4423; background: linear-gradient(90deg, rgba(226,162,59,.10), transparent); padding: 10px 12px; display: grid; gap: 2px; }
+.trip b { font-size: 14.5px; font-weight: 600; }
+.trip span { font-size: 12px; color: var(--fg-2); }
+
+/* ---------- ATLAS ---------- */
+.atlas { flex: 1; display: flex; flex-direction: column; position: relative; }
+.atlas canvas { display: block; width: 100%; height: 360px; }
+.atlas .over { position: absolute; left: 16px; top: 10px; right: 16px; display: flex; justify-content: space-between; align-items: start; }
+.atlas .over b { font-size: 24px; font-weight: 700; display: block; line-height: 1; }
+.sheet { margin-top: -14px; position: relative; z-index: 2; background: var(--bg); border-top: 1px solid var(--rule-2); border-radius: 14px 14px 0 0; padding: 10px 16px 0; display: grid; gap: 10px; }
+.grab { width: 36px; height: 4px; border-radius: 2px; background: var(--rule-2); justify-self: center; }
+.counters { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.counters .digits { font-size: 26px; }
+.stamps { display: flex; gap: 10px; }
+.stamp { width: 62px; height: 62px; border-radius: 50%; border: 1.5px dashed var(--you); display: grid; place-items: center; text-align: center; transform: rotate(-8deg); color: var(--you); padding: 6px; }
+.stamp:nth-child(2) { transform: rotate(6deg); }
+.stamp:nth-child(3) { transform: rotate(-3deg); border-color: var(--rule-2); color: var(--fg-3); }
+.stamp b { font-family: var(--f-lab); font-size: 5.6px; letter-spacing: .1em; line-height: 1.3; font-weight: 400; display: block; }
+.stamp span { font-size: 10px; font-weight: 700; display: block; }
+
+/* ---------- RIDER ---------- */
+.rider { flex: 1; display: flex; flex-direction: column; padding: 8px 16px 0; gap: 14px; }
+.licence { border-radius: 8px; padding: 14px; background: linear-gradient(160deg, #2b2418 0%, #1a1712 45%, #121214 100%); border: 1px solid #5a4423; position: relative; overflow: hidden; display: grid; gap: 10px; }
+.licence::before { content: ""; position: absolute; inset: 0; background: repeating-linear-gradient(-30deg, rgba(255,255,255,.025) 0 2px, transparent 2px 7px); }
+.licence > * { position: relative; }
+.licence .top { display: flex; justify-content: space-between; align-items: start; }
+.licence .top .lab { color: var(--you); }
+.licence b.style { font-size: 23px; font-weight: 700; line-height: 1.05; }
+.licence .traits { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; border-top: 1px solid rgba(226,162,59,.25); padding-top: 8px; }
+.licence .traits .digits { font-size: 20px; }
+.licence .hist { font-size: 12px; color: var(--fg-2); }
+.licence .hist b { color: var(--fg); font-weight: 600; }
+.tests { display: grid; gap: 0; }
+.test { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center; padding: 10px 0; border-top: 1px solid var(--rule); }
+.test b { font-size: 14.5px; font-weight: 600; display: block; }
+.test span { font-size: 12px; color: var(--fg-2); }
+.medals { display: flex; gap: 6px; }
+.medals i { width: 18px; height: 18px; border-radius: 50%; border: 1.5px solid var(--rule-2); }
+.medals i.b { background: #9a6a3f; border-color: #c08a57; }
+.medals i.s { background: #a9adb3; border-color: #d4d7db; }
+.medals i.g { background: #d9a93c; border-color: #f0cd72; }
+
+footer { border-top: 1px solid var(--wall-line); padding-top: 18px; color: var(--ink-2); max-width: 820px; font-size: 14px; display: grid; gap: 8px; }
+footer b { color: var(--ink); }
+@media (prefers-reduced-motion: reduce) { .sweep { animation: none; } .card3d { transition: none; } .chip { transition: none; } }
+</style>
+
+<div class="wrap">
+  <header class="top">
+    <div class="kicker">Ride Buddy · round 4 · built with game, dash and rider-retention specialists</div>
+    <h1>Your garage, your roads, your riding</h1>
+    <p class="lede">Every screen now has one hero: your bike, your route, your map or your rider card. The riding screen behaves like a real TFT dash (lean is the hero, your bike already shows speed). Rides end with a results moment like a racing game. Progress is a map you light up and licences you earn against your own past, never against other riders.</p>
+  </header>
+
+  <div class="board">
+    <!-- 1 GARAGE -->
+    <div class="item">
+      <div class="phone"><div class="screen">
+        <div class="sb"><span>07:42</span><span>91%</span></div>
+        <div class="garage">
+          <div class="stage">
+            <div class="odo-bg digits" id="odoBg"></div>
+            <div class="bikehead"><div><b>Shadow</b><small>Royal Enfield Guerrilla 450</small></div><span class="lab">Garage</span></div>
+            <div class="bike"><svg viewBox="0 0 420 230" aria-label="Your bike"><defs>
+              <linearGradient id="rim" x1="0" x2="1" y1="0" y2="0"><stop offset="0" stop-color="#f6e7c8"/><stop offset=".5" stop-color="#e2a23b"/><stop offset="1" stop-color="#6e5530"/></linearGradient>
+            </defs>
+              <g fill="none" stroke="url(#rim)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <!-- wheels -->
+                <circle cx="92" cy="168" r="56"/><circle cx="92" cy="168" r="40" stroke-width="1.2" opacity=".7"/><circle cx="92" cy="168" r="7"/>
+                <circle cx="326" cy="168" r="56"/><circle cx="326" cy="168" r="40" stroke-width="1.2" opacity=".7"/><circle cx="326" cy="168" r="7"/>
+                <path d="M92 128 L92 136 M92 200 L92 208 M52 168 L60 168 M124 168 L132 168 M64 140 L69 145 M115 191 L120 196 M64 196 L69 191 M115 145 L120 140" stroke-width="1.6" opacity=".8"/>
+                <path d="M326 128 L326 136 M326 200 L326 208 M286 168 L294 168 M358 168 L366 168 M298 140 L303 145 M349 191 L354 196 M298 196 L303 191 M349 145 L354 140" stroke-width="1.6" opacity=".8"/>
+                <!-- rear swingarm + shock -->
+                <path d="M92 168 L196 150"/><path d="M150 158 L178 102" stroke-width="3"/>
+                <!-- engine block -->
+                <path d="M190 112 L246 112 L256 150 L232 172 L196 168 L182 140 Z"/><path d="M200 124 L238 124 M198 136 L242 136 M200 148 L236 148" stroke-width="1.1" opacity=".7"/>
+                <!-- exhaust -->
+                <path d="M236 168 C210 186 160 190 128 184 L96 176" stroke-width="2.6"/><path d="M128 184 L150 194 L104 188 Z" stroke-width="1.6"/>
+                <!-- frame -->
+                <path d="M178 102 L276 84 L292 112 L256 150"/><path d="M196 112 L270 92"/>
+                <!-- tank -->
+                <path d="M200 94 C206 70 236 60 264 64 C282 66 290 76 288 88 L276 94 Z"/>
+                <path d="M222 78 C238 72 256 72 270 78" stroke-width="1" opacity=".6"/>
+                <!-- seat + tail -->
+                <path d="M200 94 L140 98 C128 99 120 94 112 92 L106 96 L136 106 L180 104"/>
+                <path d="M110 92 L92 110" stroke-width="1.6"/><path d="M84 112 L118 104" stroke-width="1.6"/>
+                <!-- fork + headlight + bars -->
+                <path d="M290 74 L326 168" stroke-width="3"/><path d="M300 74 L334 162" stroke-width="1.4" opacity=".7"/>
+                <circle cx="312" cy="76" r="15"/><circle cx="312" cy="76" r="9" stroke-width="1.2" opacity=".75"/>
+                <path d="M282 60 L296 58 L306 46" stroke-width="2"/><path d="M282 60 L270 54" stroke-width="2"/>
+                <!-- front fender -->
+                <path d="M292 132 C302 118 322 112 344 118" stroke-width="1.8"/>
+                <!-- rear fender -->
+                <path d="M70 128 C82 116 104 112 124 118" stroke-width="1.8"/>
+              </g>
+            </svg></div>
+            <div class="floor"></div>
+            <div class="sweep"></div>
+            <div class="odo"><span class="lab">Odo</span><span class="digits" id="odo"></span><span class="lab">km</span></div>
+          </div>
+          <div class="g-body">
+            <div class="startbtn"><b>Start ride</b><span>Pocket · Auto</span></div>
+            <div class="statusline"><span><i></i>GPS fix</span><span><i></i>Battery 91%</span><span><i></i>Background OK</span></div>
+            <div class="strip">
+              <svg class="thumb" viewBox="0 0 62 46"><path d="M4 38 C12 14 20 40 28 22 S44 6 50 18 S56 32 58 8" fill="none" stroke="#e2a23b" stroke-width="2"/></svg>
+              <div><b>Sunday dawn · Nandi Hills</b><span>82 km · 2 h 05 · braking smoother than your last 3 Sundays</span></div>
+            </div>
+            <div class="goal">
+              <svg viewBox="0 0 44 44" width="44" height="44"><circle cx="22" cy="22" r="18" fill="none" stroke="#34343a" stroke-width="4"/><circle cx="22" cy="22" r="18" fill="none" stroke="#e2a23b" stroke-width="4" stroke-dasharray="75 113" transform="rotate(-90 22 22)" stroke-linecap="round"/><text x="22" y="26" fill="#f2f1ed" font-family="Titillium Web" font-weight="700" font-size="11" text-anchor="middle">2/3</text></svg>
+              <div><b>Focus: brake earlier into hairpins</b><span>2 of 3 ghat rides done · next: any ghat road</span></div>
+            </div>
+          </div>
+          <div class="tabbar">
+            <span class="on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 10 L12 4 L21 10 V20 H3 Z"/><path d="M8 20 V14 H16 V20"/></svg><span class="lab">Garage</span></span>
+            <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M5 4 H17 A2 2 0 0 1 19 6 V20 H7 A2 2 0 0 1 5 18 Z"/><path d="M9 9 H15 M9 13 H15"/></svg><span class="lab">Journal</span></span>
+            <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 6 L9 4 L15 6 L21 4 V18 L15 20 L9 18 L3 20 Z"/><path d="M9 4 V18 M15 6 V20"/></svg><span class="lab">Atlas</span></span>
+            <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4" y="5" width="16" height="14" rx="2"/><circle cx="10" cy="11" r="2.5"/><path d="M14 10 H18 M14 14 H18 M6.5 16 C7.5 14 12.5 14 13.5 16"/></svg><span class="lab">Rider</span></span>
+          </div>
+        </div>
+      </div></div>
+      <div class="cap"><b>1 · Garage (home)</b><span>Your bike is the hero, lit like a game showroom, with its name and odometer. One last-ride strip, one focus goal, and Start.</span></div>
+    </div>
+
+    <!-- 2 LIVE -->
+    <div class="item">
+      <div class="phone"><div class="screen" id="liveScreen">
+        <div class="sb"><span>10:42</span><span>62%</span></div>
+        <div class="live">
+          <div class="rail"><span class="rec"><i></i><span class="digits" id="mov"></span></span><span><span class="gpsbars"><i style="height:4px"></i><i style="height:7px"></i><i style="height:10px"></i><i style="height:12px" class="off"></i></span><span class="digits" id="batt" style="font-size:14px"></span>%</span></div>
+          <div class="dial"><svg viewBox="0 0 268 150" id="dial" aria-label="Lean angle"></svg></div>
+          <div class="leanread"><span class="side" id="side">R</span><span class="digits" id="lean"></span><span class="deg">°</span><span class="cf" id="cf"></span></div>
+          <div class="speedband"><div><span class="digits" id="spd"></span><div class="brakebar"><i id="brake"></i></div></div><span class="lab">km/h</span></div>
+          <div class="phases" id="phases"><span>Straight</span><span>Entry</span><span>Apex</span><span>Exit</span></div>
+          <div class="dist"><span class="lab">Distance</span><span><span class="digits" id="dist"></span> <span class="lab">km</span></span></div>
+        </div>
+      </div></div>
+      <div class="ctl"><button type="button" id="sunBtn">Sun mode</button><button type="button" id="lowBtn">Low confidence</button></div>
+      <div class="cap"><b>2 · Riding (mounted)</b><span>Like a real TFT: lean is the hero on a tick-mark dial with max markers; speed is secondary. No stop button while moving. Try Sun mode and Low confidence.</span></div>
+    </div>
+
+    <!-- 3 STOP -->
+    <div class="item">
+      <div class="phone"><div class="screen">
+        <div class="sb"><span>11:20</span><span>58%</span></div>
+        <div class="stop">
+          <div><span class="lab">Chai stop · recording</span></div>
+          <div class="hero">
+            <div class="row"><span class="digits" data-f="dist" data-v="46.3"></span><span class="u">km</span><span class="digits" data-f="hm" data-v="4320"></span><span class="u">moving</span></div>
+          </div>
+          <div class="stint">This stint <b>18.2 km · 0:31</b> since Hoskote toll</div>
+          <div class="mirror">
+            <div class="lab">Lean this ride <span class="pips"><i class="on"></i><i class="on"></i><i></i></span></div>
+            <div class="bars"><i class="l" style="width:76%"></i><i class="c"></i><i class="r" style="width:82%"></i></div>
+            <div class="vals"><span>L <span class="digits" data-f="deg" data-v="38"></span></span><span><span class="digits" data-f="int3" data-v="54"></span> corners</span><span>R <span class="digits" data-f="deg" data-v="41"></span></span></div>
+          </div>
+          <div class="health"><span><i></i>Recording OK</span><span><i></i>GPS good</span><span><i></i>58% · about 3 h left</span></div>
+          <div></div>
+          <div class="holds">
+            <div class="hold"><svg viewBox="0 0 40 40"><circle cx="20" cy="20" r="17" fill="none" stroke="var(--rule-2)" stroke-width="2"/></svg><svg class="ic" viewBox="0 0 14 14"><rect x="2" y="1" width="3.5" height="12" fill="var(--fg)"/><rect x="8.5" y="1" width="3.5" height="12" fill="var(--fg)"/></svg><span class="lab">Hold · pause</span></div>
+            <div class="hold"><svg viewBox="0 0 40 40"><circle cx="20" cy="20" r="17" fill="none" stroke="var(--rule-2)" stroke-width="2"/><circle cx="20" cy="20" r="17" fill="none" stroke="var(--safe)" stroke-width="2.5" stroke-dasharray="40 107" transform="rotate(-90 20 20)"/></svg><svg class="ic" viewBox="0 0 14 14"><rect x="1.5" y="1.5" width="11" height="11" fill="var(--safe)"/></svg><span class="lab">Hold · finish</span></div>
+          </div>
+        </div>
+      </div></div>
+      <div class="cap"><b>3 · Chai stop</b><span>Take the phone out at a stop and see what matters in 3 seconds: distance, this stint, lean range, recording health. Pause and finish need a 1.5 s hold.</span></div>
+    </div>
+
+    <!-- 4 RIDE COMPLETE -->
+    <div class="item">
+      <div class="phone"><div class="screen">
+        <div class="sb"><span>12:58</span><span>41%</span></div>
+        <div class="done">
+          <div class="map">
+            <svg viewBox="0 0 284 300" id="doneMap">
+              <g stroke="#202024" stroke-width="1" fill="none"><path d="M0 60 H284 M0 120 H284 M0 180 H284 M0 240 H284 M60 0 V300 M130 0 V300 M200 0 V300"/></g>
+              <path d="M10 250 C40 220 50 260 80 230 S120 160 150 170 S190 210 210 180 S240 120 230 100 S250 70 272 64" fill="none" stroke="#26262a" stroke-width="7" stroke-linecap="round"/>
+              <path id="routeDraw" d="M10 250 C40 220 50 260 80 230 S120 160 150 170 S190 210 210 180 S240 120 230 100 S250 70 272 64" fill="none" stroke="#e2a23b" stroke-width="3" stroke-linecap="round" pathLength="100" stroke-dasharray="100" stroke-dashoffset="100"/>
+              <circle cx="10" cy="250" r="4" fill="#f2f1ed"/><circle cx="272" cy="64" r="5" fill="#e2a23b" id="endDot" opacity="0"/>
+              <text x="18" y="270" fill="#6f6d69" font-family="Michroma" font-size="6" letter-spacing="1">YELAHANKA</text>
+              <text x="196" y="56" fill="#6f6d69" font-family="Michroma" font-size="6" letter-spacing="1">NANDI HILLS · 1,478 M</text>
+            </svg>
+            <div class="banner"><div class="lab">Ride complete</div><h3 id="typed"></h3><p id="sub">82.4 km · 2 h 05 moving · 146 corners</p></div>
+          </div>
+          <div class="flipwrap"><div class="card3d" id="card3d">
+            <div class="face front"><div class="lab">Your style · this ride</div><b>Trail-Braking Technician</b><div class="meta"><span>Medium confidence <span class="pips"><i class="on"></i><i class="on"></i><i></i></span></span><span>was: Smooth & Steady</span></div></div>
+            <div class="face back"></div>
+          </div></div>
+          <div class="chips">
+            <div class="chip"><b>Braking finished before turn-in</b><span>52%</span></div>
+            <div class="chip"><b>Smoother than your last 3 Sundays</b><span>+6</span></div>
+            <div class="chip"><b>Corners stayed consistent all ride</b><span>no fade</span></div>
+          </div>
+        </div>
+      </div></div>
+      <div class="ctl"><button type="button" id="replayBtn">Replay the reveal</button></div>
+      <div class="cap"><b>4 · Ride complete</b><span>The results moment: the route draws itself, the ride gets its name, your style card flips in with a haptic, then three things you did well. Specific, never about speed.</span></div>
+    </div>
+
+    <!-- 5 JOURNAL -->
+    <div class="item">
+      <div class="phone"><div class="screen">
+        <div class="sb"><span>21:10</span><span>80%</span></div>
+        <div class="journal">
+          <div class="jhead"><span class="lab">Journal</span><b>Your rides</b></div>
+          <div class="month"><b>October 2026</b><span>4 rides · 312 km</span></div>
+          <div class="ride"><svg viewBox="0 0 72 50"><path d="M4 42 C14 16 24 44 34 24 S52 6 58 20 S64 34 68 8" fill="none" stroke="#e2a23b" stroke-width="2"/></svg><div><b>Sunday dawn · Nandi Hills</b><span>Trail-Braking Technician</span></div><div class="km"><span class="digits" data-f="dist" data-v="82.4"></span></div></div>
+          <div class="ride"><svg viewBox="0 0 72 50"><path d="M6 10 L24 14 L30 30 L52 34 L66 44" fill="none" stroke="#a6a49f" stroke-width="2"/></svg><div><b>Office run · ORR</b><span>Commute · smooth stops</span></div><div class="km"><span class="digits" data-f="dist" data-v="23.1"></span></div></div>
+          <div class="trip"><b>Trip · Coorg weekend</b><span>3 days · 612 km · Western Ghats · 2 chai stops a day</span></div>
+          <div class="ride"><svg viewBox="0 0 72 50"><path d="M4 30 C12 6 20 46 30 22 C38 4 44 40 52 18 C58 4 64 30 68 12" fill="none" stroke="#e2a23b" stroke-width="2"/></svg><div><b>Coorg → Bhagamandala ghats</b><span>Smooth & Consistent</span></div><div class="km"><span class="digits" data-f="dist" data-v="146.8"></span></div></div>
+          <div class="month"><b>September 2026</b><span>6 rides · 488 km</span></div>
+          <div class="ride"><svg viewBox="0 0 72 50"><path d="M6 40 C20 34 26 12 40 16 S58 38 66 10" fill="none" stroke="#a6a49f" stroke-width="2"/></svg><div><b>Monsoon evening · Hesaraghatta</b><span>Wet roads · early estimate</span></div><div class="km"><span class="digits" data-f="dist" data-v="41.0"></span></div></div>
+          <div class="tabbar">
+            <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 10 L12 4 L21 10 V20 H3 Z"/><path d="M8 20 V14 H16 V20"/></svg><span class="lab">Garage</span></span>
+            <span class="on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M5 4 H17 A2 2 0 0 1 19 6 V20 H7 A2 2 0 0 1 5 18 Z"/><path d="M9 9 H15 M9 13 H15"/></svg><span class="lab">Journal</span></span>
+            <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 6 L9 4 L15 6 L21 4 V18 L15 20 L9 18 L3 20 Z"/><path d="M9 4 V18 M15 6 V20"/></svg><span class="lab">Atlas</span></span>
+            <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4" y="5" width="16" height="14" rx="2"/><circle cx="10" cy="11" r="2.5"/><path d="M14 10 H18 M14 14 H18 M6.5 16 C7.5 14 12.5 14 13.5 16"/></svg><span class="lab">Rider</span></span>
+          </div>
+        </div>
+      </div></div>
+      <div class="cap"><b>5 · Journal</b><span>Every ride is drawn by its own route shape, so no two rows look the same. Multi-day trips group together, the way riders tell stories.</span></div>
+    </div>
+
+    <!-- 6 ATLAS -->
+    <div class="item">
+      <div class="phone"><div class="screen">
+        <div class="sb"><span>21:12</span><span>80%</span></div>
+        <div class="atlas">
+          <canvas id="atlas" width="568" height="720" aria-label="Your Atlas"></canvas>
+          <div class="over"><div><span class="lab">Atlas · Karnataka</span><b>Roads you've ridden</b></div><span class="lab" style="color:var(--you)">Live</span></div>
+          <div class="sheet">
+            <div class="grab"></div>
+            <div class="counters">
+              <div><div class="lab">New road · 2026</div><span class="digits" data-f="int4" data-v="1284"></span> <span class="lab">km</span></div>
+              <div><div class="lab">Ghats ridden</div><span class="digits" data-f="int2" data-v="7"></span> <span class="lab">of 23</span></div>
+            </div>
+            <div class="stamps">
+              <div class="stamp"><div><b>NANDI HILLS</b><span>1,478 m</span></div></div>
+              <div class="stamp"><div><b>AGUMBE GHAT</b><span>14 bends</span></div></div>
+              <div class="stamp"><div><b>KHARDUNG LA</b><span>5,359 m</span></div></div>
+            </div>
+          </div>
+          <div class="tabbar">
+            <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 10 L12 4 L21 10 V20 H3 Z"/><path d="M8 20 V14 H16 V20"/></svg><span class="lab">Garage</span></span>
+            <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M5 4 H17 A2 2 0 0 1 19 6 V20 H7 A2 2 0 0 1 5 18 Z"/><path d="M9 9 H15 M9 13 H15"/></svg><span class="lab">Journal</span></span>
+            <span class="on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 6 L9 4 L15 6 L21 4 V18 L15 20 L9 18 L3 20 Z"/><path d="M9 4 V18 M15 6 V20"/></svg><span class="lab">Atlas</span></span>
+            <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4" y="5" width="16" height="14" rx="2"/><circle cx="10" cy="11" r="2.5"/><path d="M14 10 H18 M14 14 H18 M6.5 16 C7.5 14 12.5 14 13.5 16"/></svg><span class="lab">Rider</span></span>
+          </div>
+        </div>
+      </div></div>
+      <div class="cap"><b>6 · Atlas</b><span>Like the GTA map: the state starts in fog, every road you ride lights up. Passes and ghats become stamps. Exploration is the reward, not speed.</span></div>
+    </div>
+
+    <!-- 7 RIDER -->
+    <div class="item">
+      <div class="phone"><div class="screen">
+        <div class="sb"><span>21:14</span><span>80%</span></div>
+        <div class="rider">
+          <div class="licence">
+            <div class="top"><div><div class="lab">Rider licence</div><b class="style">Trail-Braking<br>Technician</b></div><svg viewBox="0 0 60 40" width="60" height="40"><g fill="none" stroke="#e2a23b" stroke-width="1.4"><circle cx="13" cy="28" r="10"/><circle cx="47" cy="28" r="10"/><path d="M13 28 L28 25 L36 14 L44 14 L47 28 M28 25 L40 24 M36 14 L32 10 L26 11"/></g></svg></div>
+            <div class="traits">
+              <div><div class="lab">Braking</div><span class="digits" data-f="int2" data-v="78"></span></div>
+              <div><div class="lab">Smooth</div><span class="digits" data-f="int2" data-v="82"></span></div>
+              <div><div class="lab">Steady</div><span class="digits" data-f="int2" data-v="64"></span></div>
+            </div>
+            <div class="hist">Since August · was <b>Late Hard Braker</b> in June</div>
+          </div>
+          <div class="tests">
+            <div class="lab">Licence tests · vs your own baseline</div>
+            <div class="test"><div><b>Smooth Stops</b><span>Ramp the brake on, not stab it</span></div><div class="medals"><i class="b"></i><i class="s"></i><i class="g"></i></div></div>
+            <div class="test"><div><b>Steady Arc</b><span>Hold one lean through the corner</span></div><div class="medals"><i class="b"></i><i class="s"></i><i></i></div></div>
+            <div class="test"><div><b>Trail Release</b><span>Ease off the brake as you turn in</span></div><div class="medals"><i class="b"></i><i></i><i></i></div></div>
+            <div class="test"><div><b>Long Haul</b><span>Stay consistent past 3 hours</span></div><div class="medals"><i></i><i></i><i></i></div></div>
+          </div>
+          <div class="tabbar" style="margin-inline:-16px">
+            <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 10 L12 4 L21 10 V20 H3 Z"/><path d="M8 20 V14 H16 V20"/></svg><span class="lab">Garage</span></span>
+            <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M5 4 H17 A2 2 0 0 1 19 6 V20 H7 A2 2 0 0 1 5 18 Z"/><path d="M9 9 H15 M9 13 H15"/></svg><span class="lab">Journal</span></span>
+            <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 6 L9 4 L15 6 L21 4 V18 L15 20 L9 18 L3 20 Z"/><path d="M9 4 V18 M15 6 V20"/></svg><span class="lab">Atlas</span></span>
+            <span class="on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4" y="5" width="16" height="14" rx="2"/><circle cx="10" cy="11" r="2.5"/><path d="M14 10 H18 M14 14 H18 M6.5 16 C7.5 14 12.5 14 13.5 16"/></svg><span class="lab">Rider</span></span>
+          </div>
+        </div>
+      </div></div>
+      <div class="cap"><b>7 · Rider</b><span>Your licence card shows the style you've earned and how it changed. Licence tests (like Gran Turismo's) reward smoothness against your own baseline, never speed.</span></div>
+    </div>
+  </div>
+
+  <footer>
+    <b>What's next</b>
+    <span>If this feels right, I rebuild the app around it: Garage, Journal, Atlas and Rider tabs, the riding screen with Sun mode, the chai-stop card, and the ride-complete reveal, then a new APK. The bike drawing becomes a proper line drawing per model (Guerrilla, Classic, Himalayan, Pulsar, Apache, Duke). Tell me what to change first. Names, places and values are an example rider.</span>
+  </footer>
+</div>
+
+<script>
+(function () {
+  // ---------- fixed digit cells ----------
+  function cells(str, lead) { return str.split('').map(function (ch, i) { var c = (ch === '.' || ch === ':' || ch === ',') ? 'sep' : (i < lead ? 'dim' : ''); return '<span' + (c ? ' class="' + c + '"' : '') + '>' + ch + '</span>'; }).join(''); }
+  function pad(n, w) { var s = String(n); var l = Math.max(0, w - s.length); return { s: '0'.repeat(l) + s, l: l }; }
+  var F = {
+    int2: function (v) { var p = pad(Math.round(v), 2); return cells(p.s, Math.min(p.l, 1)); },
+    int3: function (v) { var p = pad(Math.round(v), 3); return cells(p.s, Math.min(p.l, 2)); },
+    int4: function (v) { var p = pad(Math.round(v), 4); return cells(p.s, Math.min(p.l, 3)); },
+    deg: function (v) { var p = pad(Math.round(Math.abs(v)), 2); return cells(p.s, Math.min(p.l, 1)); },
+    dist: function (v) { var w = Math.floor(v), p = pad(w, 3); return cells(p.s + '.' + Math.floor((v - w) * 10 + 1e-6), Math.min(p.l, 2)); },
+    hm: function (v) { var h = Math.floor(v / 3600), m = Math.floor(v / 60) % 60; return cells(h + ':' + String(m).padStart(2, '0'), 0); },
+    odo: function (v) { var s = Math.round(v).toLocaleString('en-IN'); var p = s.padStart(8, '0'); return cells(p, 8 - s.length); },
+  };
+  document.querySelectorAll('[data-f]').forEach(function (e) { e.innerHTML = F[e.dataset.f](parseFloat(e.dataset.v)); });
+  var $ = function (id) { return document.getElementById(id); };
+  $('odo').innerHTML = F.odo(12480); $('odoBg').innerHTML = F.odo(12480);
+
+  // ---------- live dial ----------
+  var ns = 'http://www.w3.org/2000/svg', dial = $('dial');
+  var cx = 134, cy = 136, R = 118;
+  function mk(n, a, parent) { var e = document.createElementNS(ns, n); for (var k in a) e.setAttribute(k, a[k]); (parent || dial).appendChild(e); return e; }
+  function pt(d, r) { var a = (d - 90) * Math.PI / 180; return [cx + r * Math.cos(a), cy + r * Math.sin(a)]; }
+  var tickG = mk('g', {});
+  for (var d = -60; d <= 60; d += 5) {
+    var major = d % 15 === 0, p1 = pt(d, R), p2 = pt(d, R - (major ? 14 : 7));
+    mk('line', { x1: p1[0], y1: p1[1], x2: p2[0], y2: p2[1], stroke: 'var(--fg)', 'stroke-width': major ? 2.4 : 1.4, opacity: major ? 1 : .55 }, tickG);
+    if (major && d !== 0 && Math.abs(d) !== 60) { var t = pt(d, R - 28); var tx = mk('text', { x: t[0], y: t[1] + 4, fill: 'var(--fg-2)', 'font-size': 11, 'font-weight': 700, 'text-anchor': 'middle', 'font-family': 'Titillium Web' }, tickG); tx.textContent = Math.abs(d); }
+  }
+  var maxLm = mk('path', { fill: 'var(--you)' }), maxRm = mk('path', { fill: 'var(--you)' });
+  var wedgeG = mk('g', {});
+  var wedge = mk('path', { d: 'M' + (cx - 6) + ' ' + cy + ' L' + cx + ' ' + (cy - R + 2) + ' L' + (cx + 6) + ' ' + cy + ' Z', fill: 'var(--fg)', stroke: 'var(--fg)', 'stroke-width': 1.5 }, wedgeG);
+  mk('circle', { cx: cx, cy: cy, r: 8, fill: 'var(--bg)', stroke: 'var(--fg)', 'stroke-width': 2 });
+  function marker(deg) { var a = pt(deg, R + 3), b = pt(deg - 2.6, R + 13), c = pt(deg + 2.6, R + 13); return 'M' + a + 'L' + b + 'L' + c + 'Z'; }
+
+  var low = false, sun = false;
+  $('sunBtn').addEventListener('click', function () { sun = !sun; $('liveScreen').classList.toggle('sun', sun); this.textContent = sun ? 'Night mode' : 'Sun mode'; });
+  $('lowBtn').addEventListener('click', function () { low = !low; this.textContent = low ? 'High confidence' : 'Low confidence'; });
+
+  var maxL = 23, maxR = 31, dist = 64.2, mov = 4323, shownSpeed = 64, speedHold = 0, lastLean = 0;
+  var phaseEls = $('phases').children;
+  var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  function frame(t) {
+    var s = t / 1000;
+    var target = 36 * Math.sin(s * 0.48) * (0.55 + 0.45 * Math.sin(s * 0.12));
+    lastLean += (target - lastLean) * 0.2;                              // critically damped feel, no overshoot
+    var lean = lastLean;
+    var speed = Math.max(0, 74 - Math.abs(lean) * 0.7 + 5 * Math.sin(s * 0.7));
+    if (Math.abs(speed - shownSpeed) >= 1) { speedHold += 16; if (speedHold > 400) { shownSpeed = Math.round(speed); speedHold = 0; } } else speedHold = 0;
+    if (lean < 0) maxL = Math.max(maxL, Math.round(-lean)); else maxR = Math.max(maxR, Math.round(lean));
+    $('spd').innerHTML = F.int3(shownSpeed);
+    $('lean').innerHTML = low ? cells('--', 0) : F.deg(Math.abs(lean) < 1.5 ? 0 : lean);
+    $('side').textContent = Math.abs(lean) < 1.5 ? '·' : (lean < 0 ? 'L' : 'R');
+    $('cf').textContent = low ? '≈' : '';
+    wedge.setAttribute('fill', low ? 'none' : 'var(--fg)');
+    wedgeG.setAttribute('transform', 'rotate(' + lean + ' ' + cx + ' ' + cy + ')');
+    maxLm.setAttribute('d', marker(-maxL)); maxRm.setAttribute('d', marker(maxR));
+    var a = Math.abs(lean), rising = Math.cos(s * 0.48) * Math.sign(lean) > 0;
+    var ph = a < 5 ? 0 : (a > 24 ? 2 : (rising ? 1 : 3));
+    for (var i = 0; i < 4; i++) phaseEls[i].className = i === ph ? 'on' : '';
+    $('brake').style.opacity = (ph === 1 && rising) ? 1 : 0;
+    if (!reduce) requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+  setInterval(function () { mov += 1; dist += 0.02; $('mov').innerHTML = F.hm(mov); $('dist').innerHTML = F.dist(dist); $('batt').innerHTML = F.int2(62); }, 1000);
+  $('mov').innerHTML = F.hm(mov); $('dist').innerHTML = F.dist(dist); $('batt').innerHTML = F.int2(62);
+
+  // ---------- ride complete reveal ----------
+  var title = 'Sunday dawn · Nandi Hills', timers = [];
+  function reveal() {
+    timers.forEach(clearTimeout); timers = [];
+    var route = $('routeDraw'), card = $('card3d'), chips = document.querySelectorAll('.chip');
+    route.style.transition = 'none'; route.style.strokeDashoffset = 100; $('endDot').setAttribute('opacity', 0);
+    card.classList.remove('in'); chips.forEach(function (c) { c.classList.remove('in'); }); $('typed').textContent = '';
+    if (reduce) { route.style.strokeDashoffset = 0; $('endDot').setAttribute('opacity', 1); $('typed').textContent = title; card.classList.add('in'); chips.forEach(function (c) { c.classList.add('in'); }); return; }
+    timers.push(setTimeout(function () { route.style.transition = 'stroke-dashoffset 1.4s cubic-bezier(.4,0,.2,1)'; route.style.strokeDashoffset = 0; }, 150));
+    timers.push(setTimeout(function () { $('endDot').setAttribute('opacity', 1); }, 1550));
+    for (var i = 1; i <= title.length; i++) (function (k) { timers.push(setTimeout(function () { $('typed').textContent = title.slice(0, k); }, 1600 + k * 32)); })(i);
+    timers.push(setTimeout(function () { card.classList.add('in'); }, 2500));
+    chips.forEach(function (c, j) { timers.push(setTimeout(function () { c.classList.add('in'); }, 3200 + j * 260)); });
+  }
+  $('replayBtn').addEventListener('click', reveal);
+  reveal();
+
+  // ---------- atlas (canvas) ----------
+  var cv = $('atlas'), g = cv.getContext('2d'), W = cv.width, H = cv.height;
+  var seed = 5; function rnd() { seed = (seed * 9301 + 49297) % 233280; return seed / 233280; }
+  g.fillStyle = '#0e0e10'; g.fillRect(0, 0, W, H);
+  var roads = [];
+  for (var r = 0; r < 26; r++) {
+    var x = rnd() * W, y = rnd() * H, ang = rnd() * Math.PI * 2, pts = [[x, y]];
+    for (var k = 0; k < 18; k++) { ang += (rnd() - .5) * .9; x += Math.cos(ang) * 34; y += Math.sin(ang) * 34; pts.push([x, y]); }
+    roads.push(pts);
+  }
+  // highways
+  roads.push([[0, 420], [140, 400], [280, 360], [420, 300], [568, 250]]);
+  roads.push([[260, 0], [270, 160], [280, 360], [300, 540], [330, 720]]);
+  function stroke(pts, w, c) { g.beginPath(); g.moveTo(pts[0][0], pts[0][1]); for (var i = 1; i < pts.length; i++) g.lineTo(pts[i][0], pts[i][1]); g.lineWidth = w; g.strokeStyle = c; g.lineJoin = 'round'; g.lineCap = 'round'; g.stroke(); }
+  roads.forEach(function (p, i) { stroke(p, i >= 26 ? 3 : 1.6, '#232327'); });
+  var ridden = [roads[26], roads[27].slice(0, 3), roads[3], roads[11], roads[17]];
+  // fog: hex grid, clear near ridden roads
+  var hexR = 16, hh = Math.sqrt(3) * hexR;
+  function nearRidden(x, y) { var best = 1e9; ridden.forEach(function (p) { p.forEach(function (q) { var d = (q[0] - x) * (q[0] - x) + (q[1] - y) * (q[1] - y); if (d < best) best = d; }); }); return Math.sqrt(best); }
+  for (var row = 0; row * hh * 0.5 < H + hh; row++) {
+    for (var col = 0; col * hexR * 3 < W + hexR * 3; col++) {
+      var hx = col * hexR * 3 + (row % 2 ? hexR * 1.5 : 0), hy = row * hh * 0.5;
+      var dd = nearRidden(hx, hy), a = dd < 40 ? 0 : Math.min(.82, (dd - 40) / 90 * .82);
+      if (a <= 0) continue;
+      g.beginPath();
+      for (var s2 = 0; s2 < 6; s2++) { var an = Math.PI / 3 * s2; var px = hx + hexR * Math.cos(an), py = hy + hexR * Math.sin(an); s2 ? g.lineTo(px, py) : g.moveTo(px, py); }
+      g.closePath(); g.fillStyle = 'rgba(18,18,20,' + a.toFixed(2) + ')'; g.fill(); g.strokeStyle = 'rgba(52,52,58,' + (a * .5).toFixed(2) + ')'; g.lineWidth = 1; g.stroke();
+    }
+  }
+  ridden.forEach(function (p) { g.shadowColor = 'rgba(226,162,59,.6)'; g.shadowBlur = 10; stroke(p, 3.2, '#e2a23b'); g.shadowBlur = 0; });
+  [[420, 300, 'NANDI HILLS'], [140, 400, 'BENGALURU']].forEach(function (m) { g.fillStyle = '#f2f1ed'; g.beginPath(); g.arc(m[0], m[1], 5, 0, 7); g.fill(); g.font = '14px Michroma, sans-serif'; g.fillStyle = '#a6a49f'; g.fillText(m[2], m[0] + 10, m[1] - 8); });
+  document.fonts && document.fonts.ready.then(function () { /* labels already drawn; fine with fallback */ });
+})();
+</script>
