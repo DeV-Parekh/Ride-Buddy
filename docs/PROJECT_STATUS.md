@@ -113,6 +113,7 @@ Exit criteria per phase are in ARCHITECTURE §9.
 | CI findings fixed | ✅ | (1) **Pause crashed below Android 15**: core bound `ArrayList.addLast` to the JDK 21 API → core and engine now compile with `-Xjdk-release=17`. (2) Runner **out of disk** in the native build → free-disk step, no local build cache |
 | Audit + fix (engine, app, CI) | ⏳ Not started | — |
 | On a phone | ⏳ Not started | Field protocol PHASE2_PLAN §5.2 |
+| UI redesign | ⏳ Design round 5 awaiting founder's theme pick | `docs/design/README.md` (rounds 1–5; round 5 = `prototype-round5.html`, five themes + motion). Implement in `app/` after approval |
 
 ### To resume (any Claude session/account)
 1. Read `CLAUDE.md`, this file, `docs/PHASE2_PLAN.md`, `docs/BUILD.md`.
@@ -120,7 +121,8 @@ Exit criteria per phase are in ARCHITECTURE §9.
    MCP `get_job_logs`, or `gh api …/check-runs/<job>/annotations` when a runner died). Keep `android.yml` green.
 3. Adversarial audit of engine, app and CI → fix → regression tests (CLAUDE.md working rules).
 4. Founder installs the APK (docs/INSTALL_ANDROID.md) and runs F0 (self-check) and F1 (30-min pocket ride); send debug bundles.
-5. Update this file (§4, §5, §5b, §6, §10) and commit.
+5. UI redesign: get the founder's pick on round 5 (`docs/design/`), then implement it across all app screens.
+6. Update this file (§4, §5, §5b, §6, §10) and commit.
 
 Cloud-session notes: Maven Central sometimes answers HTTP 429 to this environment's IP; a container-only Gradle init script
 (`~/.gradle/init.d/`) that prefers Google's Maven Central mirror (`maven-central.storage-download.googleapis.com/maven2/`) fixes it. System
@@ -175,6 +177,7 @@ Gradle 8.14 is at `/opt/gradle`.
 | 2026-10-05 | Core audit fixes finished. Integration review: cross-module fixture (core → DB RPCs), Worker raw-upload consent gate, contracts v1.6, ARCHITECTURE budget/testing refreshed. Phase 1 done. |
 | 2026-10-05 | Phase 2 started: plan + research done, engine ~80 % and app ~60 % built, CI not started. **Paused** (credits). Core tests re-verified green at pause. See §5b. |
 | 2026-10-12 | First APK: all six workflows green; fixed a pause crash on Android < 15 (JDK 21 API in core) and runner disk exhaustion. `internal-latest` 0.2.3 published (111 MB, ≈ 39 min build ≈ 40 of the 2,000 free minutes/month). |
+| 2026-10-12 | UI redesign rounds 1–5 (`docs/design/`): Mechanical fonts chosen, fixed-cell layout rule, expert-led structure (Garage/Journal/Atlas/Rider), round 5 prototype with five themes and energetic motion. Awaiting founder approval before app implementation. |
 | 2026-10-12 | Resumed on `claude/lucid-pasteur-2ybaz7`. Found the engine Kotlin sources were never committed (gitignore) → rule fixed, engine rebuilt and tested (31 JVM tests, Android/Expo typecheck). App lint fixed (126 Jest tests green). CI workflows, internal signing key + plugin, BUILD/INSTALL docs added and pushed. |
 
 ---
