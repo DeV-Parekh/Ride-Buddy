@@ -7,6 +7,7 @@ import app.ridebuddy.core.model.BrakingPattern
 import app.ridebuddy.core.model.Confidence
 import app.ridebuddy.core.model.Corner
 import app.ridebuddy.core.model.LatLon
+import app.ridebuddy.core.model.LeanMethod
 import app.ridebuddy.core.model.MeasuredValue
 import app.ridebuddy.core.model.RideSummary
 import app.ridebuddy.core.model.TurnDirection
@@ -175,13 +176,21 @@ object SameRoad {
     private const val CELL_M = 60.0
 
     /** One ride as the matcher needs it: its simplified route (`extras.route` or the decoded `summary.route`) and corners. */
-    data class Ride(val rideId: String, val startedAt: String?, val route: List<LatLon>, val corners: List<Corner>)
+    data class Ride(
+        val rideId: String,
+        val startedAt: String?,
+        val route: List<LatLon>,
+        val corners: List<Corner>,
+        /** `summary.lean.method`: effective lean (`maxLeanRad`) is only comparable between rides with the same method. */
+        val leanMethod: LeanMethod? = null,
+    )
 
     /** A ride from its summary (route decoded from `summary.route.polyline`) and its corners. */
     fun rideOf(summary: RideSummary, corners: List<Corner>): Ride = Ride(
         summary.rideId, summary.startedAt,
         summary.route?.polyline?.let { PolylineEncoder.decode(it).map { p -> LatLon(p.first, p.second) } } ?: emptyList(),
         corners,
+        summary.lean.method,
     )
 
     fun compare(current: Ride, previous: List<Ride>): SameRoadResult {
@@ -505,10 +514,14 @@ object SameRoad {
         }
         val leanShift = commonShift { it.maxLeanRad }
         val bikeShift = commonShift { it.maxBikeLeanRad }
-        return chosen.map { (ci, pi, d) -> compareCorner(current.corners[ci], other.corners[pi], d, leanShift, bikeShift) }.sortedBy { it.cornerIndex }
+        // ATTITUDE lean is the chassis lean, KINEMATIC the bike + rider effective lean (CONTRACTS §3.3), a few degrees
+        // less: a mounted ride whose post-ride fell back to KINEMATIC (a detected placement change) read 3.7° "less" on
+        // every corner. Only bike lean compares across methods.
+        val sameMethod = current.leanMethod == null || other.leanMethod == null || current.leanMethod == other.leanMethod
+        return chosen.map { (ci, pi, d) -> compareCorner(current.corners[ci], other.corners[pi], d, leanShift, bikeShift, sameMethod) }.sortedBy { it.cornerIndex }
     }
 
-    private fun compareCorner(c: Corner, p: Corner, apexDistance: Double, leanShift: Double, bikeShift: Double): SameRoadCorner {
+    private fun compareCorner(c: Corner, p: Corner, apexDistance: Double, leanShift: Double, bikeShift: Double, sameLeanMethod: Boolean): SameRoadCorner {
         // A change can only be claimed between corners whose detection is itself reliable (from a bag, entry and exit
         // timing is coarse and the corner is LOW).
         val ok = c.confidence >= Confidence.MEDIUM && p.confidence >= Confidence.MEDIUM
@@ -522,7 +535,7 @@ object SameRoad {
         val apex = cmp(c.minSpeedMps, p.minSpeedMps, 0.0, 0.0, ok, SPEED_SD_FLOOR)
         val exit = cmp(c.exit.speedMps, p.exit.speedMps, exitPlacementSd(c), exitPlacementSd(p), ok && warm, SPEED_SD_FLOOR)
         val ratio = cmp(ratio(c), ratio(p), ratioPlacementSd(c), ratioPlacementSd(p), ok && warm)
-        val lean = cmp(c.maxLeanRad, p.maxLeanRad, leanShift, 0.0, ok)
+        val lean = cmp(c.maxLeanRad, p.maxLeanRad, leanShift, 0.0, ok && sameLeanMethod)
         val bike = cmp(c.maxBikeLeanRad ?: MeasuredValue.UNAVAILABLE, p.maxBikeLeanRad ?: MeasuredValue.UNAVAILABLE, bikeShift, 0.0, ok)
         // The strongest braking around the corner is only comparable when both runs braked the same way: otherwise a
         // weak event inside one run's 5 s window is compared with the other run's real braking (the pattern change is

@@ -1170,7 +1170,16 @@ internal class MountReference {
     val ready get() = seconds >= 10.0
 
     /** 1σ of the reference direction (rad), from the observed spread and the averaging time. */
-    val sdRad: Double get() = sqrt(spreadSq / maxOf(1.0, seconds / 0.5)).coerceAtLeast(0.003)
+    val sdRad: Double get() = sqrt(spreadSq / maxOf(1.0, seconds / 0.5)).coerceAtLeast(MIN_SD_RAD)
+
+    companion object {
+        /**
+         * The reference averages the filter's down vector over steady straights, but that vector's error (accelerometer
+         * bias, slow tilt drift, road crown) is correlated over minutes, so averaging hardly shrinks it: simulated
+         * reference errors over 21 mounted seeds were 0.2–1.3° (RMS 0.7°) against 0.17° from the spread formula.
+         */
+        const val MIN_SD_RAD = 0.012
+    }
 
     fun add(d: Vec3, dtS: Double) {
         val prev = down

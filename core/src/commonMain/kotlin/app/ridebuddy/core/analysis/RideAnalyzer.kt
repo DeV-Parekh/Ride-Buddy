@@ -81,6 +81,8 @@ internal class AnalysisSeries(
     val moving: BooleanArray,
     val leanConfidence: Array<Confidence?>,
     val speedConfidence: Array<Confidence?>,
+    /** Longitudinal acceleration came from the IMU (forward axis valid) rather than the 1 Hz GNSS speed. */
+    val longFromImu: BooleanArray = BooleanArray(0),
 )
 
 /**
@@ -120,6 +122,7 @@ internal class RideAnalyzer(
     private lateinit var aLatSd: DoubleArray
     private lateinit var longAccel: DoubleArray
     private lateinit var longSd: DoubleArray
+    private lateinit var longFromImu: BooleanArray
     private lateinit var lean: DoubleArray
     private lateinit var leanSd: DoubleArray
     private lateinit var leanKin: DoubleArray
@@ -157,8 +160,8 @@ internal class RideAnalyzer(
         val segments = CornerDetector.detect(v.map { if (it.isNaN()) 0.0 else it }.toDoubleArray(), yaw, aLat, hz)
         val (corners, cornerStats) = buildCorners(segments, braking)
         val accelSummary = AccelSummary(
-            maxBrakingMps2 = withAttenuation(sustainedPeak(longAccel, longSd, sign = -1.0, Plausibility.MAX_LONG_ACCEL_MPS2), braking),
-            maxAccelMps2 = withAttenuation(sustainedPeak(longAccel, longSd, sign = 1.0, Plausibility.MAX_LONG_ACCEL_MPS2), accelEvents),
+            maxBrakingMps2 = withAttenuation(sustainedPeak(longAccel, longSd, sign = -1.0, Plausibility.MAX_LONG_ACCEL_MPS2, braking), braking),
+            maxAccelMps2 = withAttenuation(sustainedPeak(longAccel, longSd, sign = 1.0, Plausibility.MAX_LONG_ACCEL_MPS2, accelEvents), accelEvents),
             maxLatAccelMps2 = sustainedPeak(aLat.map { abs(it) }.toDoubleArray(), aLatSd, sign = 1.0, Plausibility.MAX_LAT_ACCEL_MPS2),
             brakingEventCount = braking.size,
             hardBrakingEventCount = braking.count { it.peakMps2 >= LongitudinalEvents.HARD_BRAKING_MPS2 },
@@ -277,6 +280,7 @@ internal class RideAnalyzer(
             moving = BooleanArray(n) { tr.has(it, TickFlags.MOVING) },
             leanConfidence = Array(n) { leanMv(it).confidence },
             speedConfidence = Array(n) { speedMv(it).confidence },
+            longFromImu = longFromImu,
         )
         return RideResult(summary, corners, style, extras)
     }
@@ -293,6 +297,7 @@ internal class RideAnalyzer(
         vSd = sm.speedSd.copyOf()
         val longRaw = DoubleArray(n)
         longSd = DoubleArray(n)
+        longFromImu = BooleanArray(n) { sm.imuMode[it] && !sm.aImu[it].isNaN() }
         for (i in 0 until n) {
             longRaw[i] = when {
                 v[i].isNaN() -> Double.NaN
@@ -817,7 +822,7 @@ internal class RideAnalyzer(
 
     // ------------------------------------------------------------------ accelerations and events
 
-    private fun sustainedPeak(signal: DoubleArray, sd: DoubleArray, sign: Double, bound: Double): MeasuredValue {
+    private fun sustainedPeak(signal: DoubleArray, sd: DoubleArray, sign: Double, bound: Double, events: List<LongitudinalEvent> = emptyList()): MeasuredValue {
         val half = (0.1 * hz).roundToInt()
         val masked = DoubleArray(n) {
             val x = sign * signal[it]
@@ -827,7 +832,41 @@ internal class RideAnalyzer(
         var best = -1
         for (i in 0 until n) if (sustained[i].isFinite() && sustained[i] > 0 && (best < 0 || sustained[i] > sustained[best])) best = i
         if (best < 0) return MeasuredValue.UNAVAILABLE
+        val e = events.firstOrNull { best in it.startIdx..it.endIdx }
+        if (e != null || !longFromImu[best] && events.isNotEmpty()) {
+            val value = sustained[best]
+            return peakMv(value, sd[best].takeIf { it.isFinite() } ?: 1.0, best, e?.let { unresolvedPeak(it) } ?: true, e != null)
+        }
         return accelMv(sustained[best], sd[best].takeIf { it.isFinite() } ?: 1.0, best)
+    }
+
+    /**
+     * Share of an event's ticks whose longitudinal acceleration came from the 1 Hz GNSS speed (forward axis not yet
+     * learnt, typically the first minute or two of a ride or after a placement change) is above 20 %: the 1 Hz
+     * Doppler, smoothed, cannot resolve a braking peak of a second or two (simulation: 1.4 m/s² measured for 2.7).
+     */
+    private fun unresolvedPeak(e: LongitudinalEvent): Boolean {
+        var gnss = 0
+        for (i in e.startIdx..e.endIdx) if (!longFromImu[i]) gnss++
+        return gnss > UNRESOLVED_SHARE * (e.endIdx - e.startIdx + 1)
+    }
+
+    /**
+     * A braking/acceleration peak with the uncertainty of how it was measured. Every event peak adds
+     * [EVENT_PEAK_REL_SD] of its value: the 3 Hz zero-phase low-pass and the 0.2 s mean round a short peak off and a
+     * trapezoid's corners up (simulation: relative peak error RMS 12 % on the twisty road, mounted and thigh, against a
+     * per-tick sd of 3–8 %). GNSS-only events ([unresolved]) are LOW with ±[UNRESOLVED_PEAK_REL_SD] of the value (the
+     * peak is at least the GNSS value, possibly twice it).
+     */
+    private fun peakMv(value: Double, sd: Double, i: Int, unresolved: Boolean, inEvent: Boolean): MeasuredValue {
+        if (!value.isFinite()) return MeasuredValue.UNAVAILABLE
+        var s2 = sd * sd
+        if (inEvent) s2 += sq(EVENT_PEAK_REL_SD * value)
+        if (unresolved) s2 += sq(UNRESOLVED_PEAK_REL_SD * value)
+        val total = sqrt(s2)
+        var c = ConfidenceRules.acceleration(total).cap(cap(i))
+        if (unresolved) c = c.cap(Confidence.LOW)
+        return MeasuredValue.of(round3(value), c, round3(total))
     }
 
     /**
@@ -871,7 +910,8 @@ internal class RideAnalyzer(
     private val attenuationCache = HashMap<LongitudinalEvent, Boolean>()
 
     private fun eventStat(e: LongitudinalEvent): EventStat {
-        val att = attenuated(e)
+        // GNSS-only longitudinal acceleration: its jerks describe the 1 Hz smoothing, not the rider.
+        val att = attenuated(e) || unresolvedPeak(e)
         return EventStat(
             offsetS = offsetS(e.startIdx),
             movingOffsetS = movingOffset[e.startIdx],
@@ -879,7 +919,7 @@ internal class RideAnalyzer(
             onsetJerk = if (att) Double.NaN else e.onsetJerkMps3,
             releaseJerk = if (att) Double.NaN else e.releaseJerkMps3,
             score = e.score,
-            cap = if (att) capOver(e.startIdx, e.endIdx).cap(Confidence.LOW) else capOver(e.startIdx, e.endIdx),
+            cap = if (att || unresolvedPeak(e)) capOver(e.startIdx, e.endIdx).cap(Confidence.LOW) else capOver(e.startIdx, e.endIdx),
         )
     }
 
@@ -900,8 +940,8 @@ internal class RideAnalyzer(
         startOffsetS = offsetS(e.startIdx),
         endOffsetS = offsetS(e.endIdx),
         peakMps2 = round3(if (attenuated(e)) max(e.peakMps2, gnssPeakAcross(e, if (e.kind == LongitudinalEvent.Kind.BRAKING) -1.0 else 1.0)) else e.peakMps2),
-        onsetJerkMps3 = e.onsetJerkMps3.takeIf { it.isFinite() && !attenuated(e) }?.let(::round3),
-        releaseJerkMps3 = e.releaseJerkMps3.takeIf { it.isFinite() && !attenuated(e) }?.let(::round3),
+        onsetJerkMps3 = e.onsetJerkMps3.takeIf { it.isFinite() && !attenuated(e) && !unresolvedPeak(e) }?.let(::round3),
+        releaseJerkMps3 = e.releaseJerkMps3.takeIf { it.isFinite() && !attenuated(e) && !unresolvedPeak(e) }?.let(::round3),
         inCorner = corners.any { e.endIdx >= it.entryIdx && e.startIdx <= it.exitIdx },
     )
 
@@ -1112,7 +1152,7 @@ internal class RideAnalyzer(
                     LeanModel.bikeLeanSd(lnV, ln.sd ?: 0.05, k, tyreK.second, v[i].takeIf { it.isFinite() } ?: 8.0)
                 val lg = longAccel[i].takeIf { it.isFinite() }
                 var lgConf = if (lg == null || !longSd[i].isFinite()) null else ConfidenceRules.acceleration(longSd[i]).cap(cap(i))
-                if (lgConf != null && attenuatedSpans.any { (x, y) -> i in x..y }) lgConf = Confidence.LOW
+                if (lgConf != null && (attenuatedSpans.any { (x, y) -> i in x..y } || !longFromImu[i])) lgConf = Confidence.LOW
                 val lt = aLat[i].takeIf { it.isFinite() }
                 val ltConf = latConfidence(i)
                 speedL.add(sp.value?.let(::round2))
@@ -1281,7 +1321,7 @@ internal class RideAnalyzer(
         return CornerBraking(
             pattern = pattern,
             brakedInCorner = braked,
-            maxDecelMps2 = maxDecel?.let { accelMv(it.peakMps2, it.peakSd.takeIf(Double::isFinite) ?: 1.0, it.peakIdx) }
+            maxDecelMps2 = maxDecel?.let { peakMv(it.peakMps2, it.peakSd.takeIf(Double::isFinite) ?: 1.0, it.peakIdx, unresolvedPeak(it), inEvent = true) }
                 ?: MeasuredValue.UNAVAILABLE,
             decelAtEntryMps2 = if (pattern == BrakingPattern.NONE) null else decelAtEntry?.let(::round3),
             brakeReleaseOffsetS = defining?.let { offsetS(it.endIdx) },
@@ -1351,6 +1391,10 @@ internal class RideAnalyzer(
 
     companion object {
         const val MOUNT_MODEL_SD = 0.01
+        /** An event with more than this share of GNSS-sourced longitudinal ticks has an unresolved peak. */
+        const val UNRESOLVED_SHARE = 0.2
+        const val UNRESOLVED_PEAK_REL_SD = 0.5
+        const val EVENT_PEAK_REL_SD = 0.10
         const val MAX_INTERPOLATED_BODY_YAW_S = 2.5
         const val DISTANCE_SCALE_SD = 0.003 // Doppler scale/latency/grade residual (research §4.3, estimate)
         /** Share of the Doppler σ that can remain as a bias through a crawl after the fold correction (simulation). */
