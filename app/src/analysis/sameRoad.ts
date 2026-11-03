@@ -37,11 +37,12 @@ const pct = (v: number): Formatted => ({ value: formatNumber(v * 100, 0), unit: 
 
 export const METRICS: readonly MetricDef[] = [
   { key: 'entrySpeedMps', label: 'Entry speed', format: (v, u) => formatSpeed(v, u), formatDelta: speedDelta },
-  { key: 'apexSpeedMps', label: 'Apex speed', format: (v, u) => formatSpeed(v, u), formatDelta: speedDelta },
+  // CONTRACTS v1.9.1: `apexSpeedMps` compares the corners' slowest speed (a long arc has no single apex point).
+  { key: 'apexSpeedMps', label: 'Lowest speed in the corner', format: (v, u) => formatSpeed(v, u), formatDelta: speedDelta },
   { key: 'exitSpeedMps', label: 'Exit speed', format: (v, u) => formatSpeed(v, u), formatDelta: speedDelta },
   {
     key: 'apexToEntrySpeedRatio',
-    label: 'Apex speed as % of entry',
+    label: 'Lowest speed as % of entry',
     format: pct,
     formatDelta: (d) => ({ value: formatNumber(Math.abs(d) * 100, 0), unit: '%-pts' }),
   },

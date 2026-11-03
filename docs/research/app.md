@@ -696,3 +696,77 @@ Manifest effects (library manifests): CAMERA, RECEIVE_BOOT_COMPLETED; firebase-m
 `['expo-image-picker', { cameraPermission: false }]` to `app.config.ts` and drop "Take photo".
 `npx expo prebuild --platform android --no-install` (scratch copy) succeeds and autolinking resolves both modules; the Gradle APK
 build was not run here (no Android SDK) — CI is the check.
+
+## 15. v1.9 views: day/night (A8), climbs (A7), corner replay + g-g (A4), same road (A3) (2026-11-03)
+
+App side of core 0.3.0 / CONTRACTS v1.9 (§5.1 `light`/`climbs`, §5.5 corner trace, §5.6 same road), following the
+integrator's notes in `docs/research/engine.md` §13 and the presentation rules of PHASE2_PLAN §3.4.
+
+**Types.** `src/engine/types.ts` re-exports the v1.9 types (`LightSummary`, `ClimbSummary`, `GradeSegment`, `CornerTrace`,
+`AnalysisNote`, `SameRoad*`) type-only from the engine package's zod contracts, so they cannot drift; `RideSummary.light`/
+`.climbs` are optional+nullable (absent from older cores); `RideExtras` carries `cornerTraces`, `cornerTracesTruncated`,
+`analysisNotes`; `StoredRideExtras` is the extras without traces; `RideEngineApi.compareSameRoad(current, previous[])`.
+
+**Storage (migration 3, `src/data/migrations/003_corner_traces.ts`).**
+- `ride_corner_traces (ride_id → rides cascade, corner_index, schema_version, trace, sample_count, bytes, pruned_at,
+  created_at)`, PK `(ride_id, corner_index)`: one row per corner, so the replay reads ≈ 2.4–4.8 KB for the corner on screen
+  instead of the whole ride's ≤ 1.5 MB (engine.md §13.1: the traces were in `rides.extras` and came back with every
+  `getRide`). The migration moves traces an older build may have stored in `rides.extras` and removes the key (tested).
+- `saveRideResult` writes `rides.extras` without traces and replaces the ride's trace rows in the **same transaction**
+  (a re-analysis replaces them; a failing save leaves the previous ones: tested). Rows are inserted 100 per statement.
+- **Retention (chosen): newest 50 rides by start time keep traces, and the kept total stays ≤ 32 MB, newest first; the ride
+  just saved or re-analysed always keeps its own** (so at most 51 for a moment). Why both: 50 × the 1.5 MB budget would be
+  75 MB in the worst case; 32 MB ≈ 13 three-hour rides or ≈ 50 typical 1 h rides (≈ 0.4 MB each). A pruned corner keeps its
+  row with `trace = NULL`, so the replay says "no longer kept — re-analyse to bring it back" rather than "not recorded".
+  Runs inside every save; also `pruneCornerTraces()`.
+- Delete ride: hard delete cascades; a synced tombstone deletes its traces explicitly (local-only data). Delete-all wipes the
+  table. **Export lists traces as metadata only** (no samples; `EXPORT_NOTES` in the file and on the Privacy screen).
+- `getCornerTrace(rideId, index)` → `ok | pruned | missing`; `getCornerTraces(rideId)` for tools. Only the replay reads it.
+
+**Same road.** `rideService.compareSameRoad(rideId)`: `getSameRoadInputs` builds `{"summary":…,"corners":[…]}` **in SQL by
+string concatenation of the stored JSON columns** (no `JSON.parse`/`stringify` in JS, engine.md §13), for the current ride
+and for earlier own rides (`started_at <` current) whose route bbox overlaps the current bbox grown by 60 m (matching pairs
+points within 30 m), self-checks and deleted rides excluded, newest first, `LIMIT 50`. Nothing is sent when no candidate
+exists. It never runs on the stop path: the summary's `SameRoadCard` starts it after mount through react-query (cached
+under `rides/sameRoad/<id>`, invalidated by any ride change), and the engine runs it on its background thread.
+
+**Presentation (pure, unit-tested in `src/analysis/v19.test.ts`).**
+- `analysis/light.ts`: day / civil twilight / night time + distance with ± and confidence (units per settings), share bar,
+  transitions ("night from 3:06:40 into the ride, ± about 1 min"), unclassified time, "the Sun's position only — not street
+  lighting". A measured 0 with sd 0 shows no "± 0 s". null → "Not available: no GPS position or GPS time"; absent → re-analyse.
+- `analysis/climbs.ts`: per climb/descent length ±, signed height ±, mean and steepest grade ± in %-points, confidence;
+  GNSS-only says "no barometer … never high confidence" and the thresholds in the rider's units; empty/truncated explained.
+- `analysis/cornerTrace.ts`: replay model (time from entry, speed in units, bike lean labelled "≈ bike lean (est.)" with ±
+  when ESTIMATED and effective lean drawn beside it, long/lat g, braking spans, entry/apex/exit, peak "acceleration used");
+  SVG path builders that put **low-confidence segments in a separate faded, dashed path** and **break the line at missing
+  data** (never interpolated); g-g scale (0.25 g steps, ≥ 0.5 g, ≤ 1.25 g; rings are scale marks, "not a grip limit").
+- `analysis/sameRoad.ts`: HIGHER/LOWER named only where core flagged them, with "by 7 km/h (± 1 km/h)"; NO_CLEAR_CHANGE →
+  "no clear change"; **NOT_COMPARABLE → "can't compare" + reason, never "no change"**; earlier runs newest first by date,
+  corners in this ride's order, dates only (no clock times, no durations, no ranking words: tested on the engine fixture).
+  Braking change only with core's `changed`; bike lean omitted when neither run has it.
+- When `extras.analysisNotes` holds `LIGHT_FAILED` / `CLIMBS_FAILED` / `CORNER_TRACES_FAILED`, the section says the analysis
+  wasn't available instead of drawing an empty section.
+
+**Screens.** Summary: `SameRoadCard`, `LightCard`, `ClimbsCard` (`features/summary/RideFeatureCards.tsx`). Corner detail:
+`ReplayCard` → `features/analysis/CornerReplay.tsx` (Skia: three time charts with braking shading and markers, g-g plot with
+the peak marked, scrub + Replay button, readout). New route `ride/[rideId]/same-road` (`features/sameRoad/SameRoadScreen.tsx`).
+
+**Smoothness (audit-app rules).** Paths are built once per trace and width (`useMemo`, memoised chart components). The
+cursor is a Reanimated shared value moved by a Pan/Tap gesture on the UI thread and drawn through `useDerivedValue`; React
+re-renders only when the rider lets go or the replay ends (readout). Perf test (`cornerReplay.perf.test.tsx`, React Compiler
+on): mount builds 5 series paths + 1 g-g path; **60 scrub frames → 1 commit, 0 path rebuilds** (`{"readoutAt":1,"commit":1}`);
+Replay → 1 commit.
+
+**Flags** (`src/data/flags.ts`): `daylight_stats`, `climbs`, `corner_replay` default **on** for the internal APK,
+`matched_runs` **off** (engine.md §13: a false "lower" on an unchanged simulated run; core's fix is CONTRACTS v1.9.1, which
+landed during this work — `apexSpeedMps` is now the corner's slowest speed, so the app labels it "Lowest speed in the corner"
+and the ratio "Lowest speed as % of entry" (no superlative that could read as a ranking); the committed engine fixture still holds the pre-fix reply, so app tests inject their
+flagged change instead of relying on it). Turn it on after the engine fixture is regenerated and a two-run field check. All four are `RIDER_TOGGLES`: switchable on the
+phone in Settings → Feature flags without developer mode (local override, survives restarts).
+
+**Not verified here:** rendering and gesture feel on the POCO X5 Pro (Jest only); Hermes cost of the SQL string build +
+JSI transfer for 50 long rides (expected a few MB; measure before turning `matched_runs` on).
+
+Commands (in `app/`): `npm run typecheck` → exit 0; `npm run lint` → exit 0; `npx jest --ci` → 30 suites, 271 tests passed
+(baseline before this work: 26 suites, 237 tests).
+

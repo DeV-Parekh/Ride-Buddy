@@ -236,13 +236,15 @@ describe('same road (A3)', () => {
 
   it('the engine fixture: every metric of every corner gets a status word, with no ranking words or times', () => {
     const { sameRoad } = engineFixture();
+    // Inject one flagged change, so the test does not depend on what the (regenerated) fixture happens to flag.
+    const c3x = sameRoad.runs[0]!.corners.find((c) => c.cornerIndex === 3)!;
+    c3x.apexSpeedMps = { ...c3x.apexSpeedMps, delta: -2.03, deltaSd: 0.38, change: 'LOWER' };
     const v = sameRoadView(sameRoad, 'Asia/Kolkata', 'metric');
     expect(v.headline).toBe('Same road as 1 earlier ride');
     expect(v.runs[0]?.title).toBe('Earlier run · 5 Oct 2025');
     expect(v.runs[0]?.corners).toHaveLength(9);
     const words = new Set(v.runs.flatMap((r) => r.corners.flatMap((c) => c.all.map((m) => m.word))));
     for (const w of words) expect(['higher', 'lower', 'no clear change', NOT_COMPARABLE_TEXT]).toContain(w);
-    // engine.md §13: corner 3 is flagged LOWER for apex speed in the simulation.
     const c3 = v.runs[0]?.corners.find((c) => c.cornerIndex === 3);
     expect(c3?.flagged.map((m) => m.key)).toContain('apexSpeedMps');
     const text = JSON.stringify(v);

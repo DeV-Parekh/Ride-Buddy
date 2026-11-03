@@ -13,9 +13,8 @@ import { fireGestureHandler, getByGestureTestId } from 'react-native-gesture-han
 
 import { formatRelTime } from '@/analysis/cornerTrace';
 import { CornerReplay } from '@/features/analysis/CornerReplay';
-import { collectText } from '@/test/renderHelpers';
 import { engineFixture } from '@/test/fixtures';
-import { createTestApp } from '@/test/renderHelpers';
+import { collectText, createTestApp } from '@/test/renderHelpers';
 
 const counts = new Map<string, number>();
 const bump = (k: string) => {

@@ -79,7 +79,7 @@ describe('ride summary: day/night and climbs', () => {
     await renderRouter(routes(app), { initialUrl: `/ride/${CURRENT}` });
     expect(collectText(await screen.findByTestId('light-unavailable'))).toMatch(/wasn’t available/);
     expect(collectText(screen.getByTestId('climbs-unavailable'))).toMatch(/wasn’t available/);
-    screen.unmount();
+    await screen.unmount();
 
     await app.services.flags.setLocalOverride('daylight_stats', false);
     await app.services.flags.setLocalOverride('climbs', false);
@@ -99,6 +99,8 @@ describe('same road (flag matched_runs)', () => {
     const reply = engineFixture().sameRoad;
     const c0 = reply.runs[0]!.corners[0]!;
     c0.apexSpeedMps = { ...c0.apexSpeedMps, previous: { value: null, confidence: null, sd: null }, delta: null, deltaSd: null, change: 'NOT_COMPARABLE' };
+    const c3 = reply.runs[0]!.corners.find((c) => c.cornerIndex === 3)!;
+    c3.apexSpeedMps = { ...c3.apexSpeedMps, delta: -2.03, deltaSd: 0.38, change: 'LOWER' };
     app.engine.sameRoad = reply;
 
     await renderRouter(routes(app), { initialUrl: `/ride/${CURRENT}` });
@@ -116,11 +118,10 @@ describe('same road (flag matched_runs)', () => {
     await fireEvent.press(screen.getByTestId('same-road-card'));
     expect(await screen.findByTestId('same-road')).toBeTruthy();
     expect(collectText(screen.getByTestId(`same-road-run-${EARLIER}`))).toMatch(/Earlier run · 5 Oct 2025/);
-    // engine.md §13: the simulated corner 3 is flagged LOWER for apex speed.
-    expect(collectText(screen.getByTestId('same-road-corner-3'))).toMatch(/Apex speed\s*:\s*lower\s+by \d+ km\/h \(± \d+ km\/h\)/);
+    expect(collectText(screen.getByTestId('same-road-corner-3'))).toMatch(/Lowest speed in the corner\s*:\s*lower\s+by \d+ km\/h \(± \d+ km\/h\)/);
     await fireEvent.press(screen.getByTestId('same-road-details-0'));
     const apex0 = collectText(screen.getByTestId('same-road-corner-0'));
-    expect(apex0).toMatch(/Apex speed\s+can’t compare/);
+    expect(apex0).toMatch(/Lowest speed in the corner\s+can’t compare/);
     expect(apex0).toMatch(/a value or its ± is missing/);
     expect(allText()).not.toMatch(/no change(?! *[a-z])/i);
     expect(allText()).not.toMatch(RANKING_WORDS);
@@ -145,9 +146,7 @@ describe('corner replay (flag corner_replay)', () => {
     await renderRouter(routes(app), { initialUrl: `/ride/${CURRENT}/corner/0` });
     expect(await screen.findByTestId('corner-detail')).toBeTruthy();
     await eventually(() => expect(screen.getByTestId('corner-replay')).toBeTruthy());
-    await act(async () => {
-      fireEvent(screen.getByTestId('replay-layout'), 'layout', { nativeEvent: { layout: { x: 0, y: 0, width: 340, height: 400 } } });
-    });
+    await fireEvent(screen.getByTestId('replay-layout'), 'layout', { nativeEvent: { layout: { x: 0, y: 0, width: 340, height: 400 } } });
     expect(screen.getByTestId('replay-chart-speed')).toBeTruthy();
     expect(screen.getByTestId('replay-chart-lean')).toBeTruthy();
     expect(screen.getByTestId('replay-gg')).toBeTruthy();
@@ -168,7 +167,7 @@ describe('corner replay (flag corner_replay)', () => {
     await app.db.run("UPDATE ride_corner_traces SET trace = NULL, pruned_at = 'x' WHERE ride_id = ?", [CURRENT]);
     await renderRouter(routes(app), { initialUrl: `/ride/${CURRENT}/corner/1` });
     await eventually(() => expect(collectText(screen.getByTestId('corner-replay-unavailable'))).toMatch(/no longer kept.*Re-analyse/s));
-    screen.unmount();
+    await screen.unmount();
 
     await app.services.flags.setLocalOverride('corner_replay', false);
     await renderRouter(routes(app), { initialUrl: `/ride/${CURRENT}/corner/1` });

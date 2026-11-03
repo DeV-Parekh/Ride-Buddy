@@ -1126,3 +1126,7 @@ WebSocket-only codes:
   `deltaSd` includes corner-placement terms (speed floor, entry/exit timing, braking-peak spread, ride-level lean offset); no
   change is claimed between corners below medium, for IMU metrics in a ride's first 120 s, or for unclear braking patterns;
   corner score sd 6 → 10. Matching tolerates GNSS detours on either route and places corners in time order.
+- **v1.10.1 (2026-11-03, app)**: App UI for v1.9 (docs/research/app.md §15). No wire change. §11: for the internal APK the app
+  defaults `daylight_stats`, `climbs`, `corner_replay` to `true` and keeps `matched_runs` `false`; the rider may switch all four
+  locally. App-local SQLite migration 3 adds `ride_corner_traces` (one row per corner, device-only, never synced, retention
+  newest 50 rides / ≤ 32 MB); `rides.extras` no longer holds `cornerTraces`.
