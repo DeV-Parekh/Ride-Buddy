@@ -1,7 +1,11 @@
 package app.ridebuddy.core.analysis
 
+import app.ridebuddy.core.AnalysisNote
 import app.ridebuddy.core.CORE_VERSION
+import app.ridebuddy.core.CornerTrace
 import app.ridebuddy.core.EventInfo
+import app.ridebuddy.core.TraceSd
+import app.ridebuddy.core.TraceSpan
 import app.ridebuddy.core.RideConfig
 import app.ridebuddy.core.RideExtras
 import app.ridebuddy.core.RideResult
@@ -185,6 +189,23 @@ internal class RideAnalyzer(
         )
 
         val route = route()
+        // v1.9 analyses (A8 light, A7 climbs, A4 corner traces): each is isolated, so a failure leaves it out (null or
+        // empty, with an AnalysisNote) and never breaks or changes the rest of the result.
+        val analysisNotes = ArrayList<AnalysisNote>()
+        val light = isolated(AnalysisNote.LIGHT_FAILED, analysisNotes) {
+            check(failForTest != AnalysisNote.LIGHT_FAILED) { "test failure" }
+            LightAnalyzer.analyze(tr, movingPost, v, positions, bootToUtc, startNs, distance, p.mockSeen)
+        }
+        val climbs = isolated(AnalysisNote.CLIMBS_FAILED, analysisNotes) {
+            check(failForTest != AnalysisNote.CLIMBS_FAILED) { "test failure" }
+            elevation.profile?.let { prof ->
+                ClimbDetector.detect(prof, elevation.source, p.mockSeen, { bootS -> (bootS * 1e9 - startNs) / 1e9 }, ::positionAt)
+            }
+        }
+        val traces = isolated(AnalysisNote.CORNER_TRACES_FAILED, analysisNotes) {
+            check(failForTest != AnalysisNote.CORNER_TRACES_FAILED) { "test failure" }
+            cornerTraces(segments, braking)
+        }
         val overall = minOf(
             distance.confidence ?: Confidence.LOW,
             speedSummary.movingAvgMps.confidence ?: Confidence.LOW,
@@ -233,6 +254,8 @@ internal class RideAnalyzer(
             events = RideEvents(p.crash.confirmedCount, sosSent),
             obd = obdSummary(),
             rawSegments = RawSegments(rawSegmentCount, RbrFormat.FORMAT_VERSION),
+            light = light,
+            climbs = climbs,
         )
         val extras = RideExtras(
             leanHistogramLeftS = histogram(left = true),
@@ -243,6 +266,9 @@ internal class RideAnalyzer(
             route = route?.second ?: emptyList(),
             gnssSpeedLagS = round3(p.lag.lagS),
             crashRejections = p.crash.rejections.size,
+            cornerTraces = traces?.first ?: emptyList(),
+            cornerTracesTruncated = traces?.second ?: false,
+            analysisNotes = analysisNotes,
         )
         series = AnalysisSeries(
             tNs = LongArray(n) { tr.tNs[it] }, speed = v, speedSd = vSd, yawRate = yaw, latAccel = aLat,
@@ -986,6 +1012,176 @@ internal class RideAnalyzer(
         return Pair(corners, stats)
     }
 
+    /** Runs an optional analysis; any failure is recorded as [note] and yields null (the ride result never breaks). */
+    private inline fun <T> isolated(note: AnalysisNote, notes: MutableList<AnalysisNote>, block: () -> T?): T? {
+        val mark = kotlin.time.TimeSource.Monotonic.markNow()
+        return try {
+            block()
+        } catch (t: Throwable) {
+            notes.add(note)
+            null
+        } finally {
+            featureTimingsNs[note] = mark.elapsedNow().inWholeNanoseconds
+        }
+    }
+
+    /** Wall time of each optional analysis (keyed by its failure note), for the compute-budget test. */
+    val featureTimingsNs = LinkedHashMap<AnalysisNote, Long>()
+
+    /** Test seam: makes the named optional analysis throw, to check the isolation. */
+    internal var failForTest: AnalysisNote? = null
+
+    // ------------------------------------------------------------------ corner traces (v1.9, A4)
+
+    /** Sustained (0.3 s) combined acceleration √(a_long² + a_lat²) per tick, −∞ where not measured. */
+    private val sustainedCombined: DoubleArray by lazy {
+        val c = DoubleArray(n) {
+            val a = longAccel[it]
+            val b = aLat[it]
+            if (a.isFinite() && b.isFinite() && tr.has(it, TickFlags.MOVING)) sqrt(a * a + b * b) else Double.NEGATIVE_INFINITY
+        }
+        slidingMin(c, (0.15 * hz).roundToInt())
+    }
+
+    /** Lateral acceleration is v·ψ̇: from a bag or during a head check the yaw is not the bike's (as for lean, audit H6). */
+    private fun latConfidence(i: Int): Confidence? {
+        val sd = aLatSd[i]
+        if (!aLat[i].isFinite() || !sd.isFinite()) return null
+        var c = ConfidenceRules.acceleration(sd).cap(cap(i))
+        if (bodyYawSpan[i] && leanMethod == LeanMethod.KINEMATIC) c = c.cap(Confidence.LOW)
+        if (placementPost(i) == Placement.BAG || dominantIsBag) c = c.cap(Confidence.LOW)
+        return c
+    }
+
+    /**
+     * One [CornerTrace] per corner (feature A4): 10 Hz from 3 s before entry to 3 s after exit, at most
+     * [TRACE_MAX_PER_CORNER] samples per corner (longer corners at 5 Hz or less) and [TRACE_MAX_SAMPLES] per ride (all
+     * corners at 5 Hz when 10 Hz would exceed it; beyond that the remaining corners get no trace and the flag is set).
+     */
+    private fun cornerTraces(segments: List<CornerSegment>, braking: List<LongitudinalEvent>): Pair<List<CornerTrace>, Boolean> {
+        if (segments.isEmpty() || n == 0) return Pair(emptyList(), false)
+        val pad = (TRACE_PAD_S * hz).roundToInt()
+        val base = max(1, (hz / TRACE_RATE_HZ).roundToInt())
+        fun range(s: CornerSegment) = max(0, s.entryIdx - pad) to min(n - 1, s.exitIdx + pad)
+        fun strideFor(s: CornerSegment, start: Int): Int {
+            val (a, b) = range(s)
+            var st = start
+            while ((b - a) / st + 1 > TRACE_MAX_PER_CORNER) st *= 2
+            return st
+        }
+        fun count(s: CornerSegment, st: Int) = range(s).let { (a, b) -> (b - a) / st + 1 }
+        val stride0 = if (segments.sumOf { count(it, strideFor(it, base)) } > TRACE_MAX_SAMPLES) base * 2 else base
+        val attenuatedSpans = braking.filter { attenuated(it) }.map { it.startIdx to it.endIdx }
+        val k = tyreK.first
+        val out = ArrayList<CornerTrace>()
+        var total = 0
+        var truncated = false
+        for ((index, s) in segments.withIndex()) {
+            val st = strideFor(s, stride0)
+            val m = count(s, st)
+            if (total + m > TRACE_MAX_SAMPLES) { truncated = true; break }
+            total += m
+            val (a, _) = range(s)
+            val speedL = ArrayList<Double?>(m)
+            val leanL = ArrayList<Double?>(m)
+            val bikeL = ArrayList<Double?>(m)
+            val longL = ArrayList<Double?>(m)
+            val latL = ArrayList<Double?>(m)
+            val conf = StringBuilder(m)
+            val sds = Array(5) { ArrayList<Double>() }
+            var overall: Confidence? = null
+            for (j in 0 until m) {
+                val i = a + j * st
+                val sp = speedMv(i)
+                val ln = leanMv(i)
+                val lnV = ln.value
+                val bike = when {
+                    lnV == null -> null
+                    leanMethod == LeanMethod.ATTITUDE -> lnV
+                    else -> LeanModel.bikeFromEffective(lnV, k)
+                }
+                val bikeSd = if (lnV == null) null else if (leanMethod == LeanMethod.ATTITUDE) ln.sd else
+                    LeanModel.bikeLeanSd(lnV, ln.sd ?: 0.05, k, tyreK.second, v[i].takeIf { it.isFinite() } ?: 8.0)
+                val lg = longAccel[i].takeIf { it.isFinite() }
+                var lgConf = if (lg == null || !longSd[i].isFinite()) null else ConfidenceRules.acceleration(longSd[i]).cap(cap(i))
+                if (lgConf != null && attenuatedSpans.any { (x, y) -> i in x..y }) lgConf = Confidence.LOW
+                val lt = aLat[i].takeIf { it.isFinite() }
+                val ltConf = latConfidence(i)
+                speedL.add(sp.value?.let(::round2))
+                leanL.add(lnV?.let(::round3))
+                bikeL.add(bike?.let(::round3))
+                longL.add(lg?.let(::round2))
+                latL.add(lt?.let(::round2))
+                val c = minConfidenceOf(sp.confidence, ln.confidence, lgConf, ltConf)
+                conf.append(
+                    when (c) {
+                        Confidence.HIGH -> 'h'
+                        Confidence.MEDIUM -> 'm'
+                        Confidence.LOW -> 'l'
+                        null -> '-'
+                    },
+                )
+                if (c != null) overall = overall?.cap(c) ?: c
+                sp.sd?.let { sds[0].add(it) }
+                ln.sd?.let { sds[1].add(it) }
+                bikeSd?.let { sds[2].add(it) }
+                if (lg != null && longSd[i].isFinite()) sds[3].add(longSd[i])
+                if (lt != null && aLatSd[i].isFinite()) sds[4].add(aLatSd[i])
+            }
+            // Peak combined acceleration inside the corner (entry..exit), sustained 0.3 s.
+            var best = -1
+            for (i in s.entryIdx..min(s.exitIdx, n - 1)) {
+                val c = sustainedCombined[i]
+                if (c.isFinite() && c > 0 && c <= Plausibility.MAX_LAT_ACCEL_MPS2 * 1.1 && (best < 0 || c > sustainedCombined[best])) best = i
+            }
+            val peak = if (best < 0) MeasuredValue.UNAVAILABLE else {
+                val c = sustainedCombined[best]
+                val la = longAccel[best]
+                val lt = aLat[best]
+                val cNow = sqrt(la * la + lt * lt).coerceAtLeast(1e-6)
+                val sd = sqrt(sq(la * (longSd[best].takeIf { it.isFinite() } ?: 1.0)) + sq(lt * (aLatSd[best].takeIf { it.isFinite() } ?: 1.0))) / cNow
+                var pc = ConfidenceRules.acceleration(sd).cap(cap(best))
+                latConfidence(best)?.let { pc = pc.cap(it) }
+                if (attenuatedSpans.any { (x, y) -> best in x..y }) pc = Confidence.LOW
+                MeasuredValue.of(round3(c), pc, round3(sd))
+            }
+            out.add(
+                CornerTrace(
+                    cornerIndex = index,
+                    startOffsetS = offsetS(a),
+                    sampleIntervalS = round3(st / hz),
+                    speedMps = speedL,
+                    leanRad = leanL,
+                    bikeLeanRad = bikeL,
+                    longAccelMps2 = longL,
+                    latAccelMps2 = latL,
+                    confidence = conf.toString(),
+                    braking = braking.filter { it.endIdx >= a && it.startIdx <= a + (m - 1) * st }
+                        .map { TraceSpan(offsetS(it.startIdx), offsetS(it.endIdx)) },
+                    sd = TraceSd(
+                        speedMps = median(sds[0])?.let(::round3),
+                        leanRad = median(sds[1])?.let(::round4),
+                        bikeLeanRad = median(sds[2])?.let(::round4),
+                        longAccelMps2 = median(sds[3])?.let(::round3),
+                        latAccelMps2 = median(sds[4])?.let(::round3),
+                    ),
+                    peakCombinedAccelMps2 = peak,
+                    peakCombinedOffsetS = if (best < 0) null else offsetS(best),
+                    confidenceOverall = overall,
+                ),
+            )
+        }
+        return Pair(out, truncated)
+    }
+
+    private fun minConfidenceOf(vararg c: Confidence?): Confidence? = c.filterNotNull().minOrNull()
+
+    private fun median(xs: ArrayList<Double>): Double? {
+        if (xs.isEmpty()) return null
+        xs.sort()
+        return xs[xs.size / 2]
+    }
+
     /**
      * Lean at the apex. KINEMATIC lean is computed from the same yaw rate that located the apex, so it is averaged
      * over the apex region ([regionLean]); ATTITUDE lean comes from the tilt, whose errors do not select the apex,
@@ -1168,8 +1364,14 @@ internal class RideAnalyzer(
         const val RADIUS_MODEL_REL_SD = 0.02
         const val LEAN_SUSTAIN_HALF_S = 0.35 // ± 7 ticks at 20 Hz: a 0.75 s window
         const val HIST_BIN_DEG = 5.0
+        /** Corner trace (v1.9, A4): padding before entry and after exit, rate and size budget. */
+        const val TRACE_PAD_S = 3.0
+        const val TRACE_RATE_HZ = 10.0
+        const val TRACE_MAX_PER_CORNER = 200
+        const val TRACE_MAX_SAMPLES = 40_000
         const val HIST_BINS = 13
         fun round1(x: Double) = kotlin.math.round(x * 10) / 10
+        fun round2(x: Double) = kotlin.math.round(x * 100) / 100
         fun round3(x: Double) = kotlin.math.round(x * 1000) / 1000
         fun round4(x: Double) = kotlin.math.round(x * 10000) / 10000
         fun round7(x: Double) = kotlin.math.round(x * 1e7) / 1e7

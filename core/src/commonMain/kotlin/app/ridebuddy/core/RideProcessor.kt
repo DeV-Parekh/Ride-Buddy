@@ -68,6 +68,10 @@ class RideProcessor(val config: RideConfig) {
 
     /** Post-ride per-tick series of the last [finish] (test and diagnostic seam). */
     internal var analysisSeries: app.ridebuddy.core.analysis.AnalysisSeries? = null
+    /** Wall time (ns) of each v1.9 optional analysis in the last [finish] (diagnostics/tests). */
+    internal var featureTimingsNs: Map<AnalysisNote, Long> = emptyMap()
+    /** Test seam: the named optional analysis throws during [finish] (isolation test). */
+    internal var failAnalysisForTest: AnalysisNote? = null
         private set
     private var paused = false
     private var serviceRestarts = 0
@@ -375,8 +379,10 @@ class RideProcessor(val config: RideConfig) {
             config, pipeline, end, serviceRestarts, merger.lateDropped, merger.futureDropped,
             rawSegmentCount = rawSegmentCount, sosSent = sosSent,
         )
+        analyzer.failForTest = failAnalysisForTest
         val r = analyzer.analyze()
         analysisSeries = analyzer.series
+        featureTimingsNs = analyzer.featureTimingsNs
         result = r
         return r
     }

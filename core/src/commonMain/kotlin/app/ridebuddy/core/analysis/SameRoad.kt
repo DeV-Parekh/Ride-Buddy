@@ -1,0 +1,476 @@
+package app.ridebuddy.core.analysis
+
+import app.ridebuddy.core.math.PolylineEncoder
+import app.ridebuddy.core.math.Wgs84
+import app.ridebuddy.core.math.wrapPi
+import app.ridebuddy.core.model.BrakingPattern
+import app.ridebuddy.core.model.Confidence
+import app.ridebuddy.core.model.Corner
+import app.ridebuddy.core.model.LatLon
+import app.ridebuddy.core.model.MeasuredValue
+import app.ridebuddy.core.model.RideSummary
+import app.ridebuddy.core.model.TurnDirection
+import kotlinx.serialization.Serializable
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.floor
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
+
+// ---------------------------------------------------------------------------------------------- output (CONTRACTS §5.6)
+
+/** How a metric compares with the previous run. */
+@Serializable
+enum class SameRoadChange {
+    /** Current − previous > 2·√(sd₁² + sd₂²), both values at least MEDIUM. */
+    HIGHER,
+    LOWER,
+    /** The difference is within 2σ of the combined uncertainty. */
+    NO_CLEAR_CHANGE,
+    /** A value, its sd or its confidence (≥ MEDIUM) is missing on either side. */
+    NOT_COMPARABLE,
+}
+
+/** One metric of a matched corner on this run and on the previous run (rider's own comparison only). */
+@Serializable
+data class SameRoadComparison(
+    val current: MeasuredValue,
+    val previous: MeasuredValue,
+    /** current − previous, in the unit of the field name; null when either value is missing. */
+    val delta: Double?,
+    /** 1σ of [delta]: √(sd₁² + sd₂²) (errors of the same phone on the same road are not negatively correlated). */
+    val deltaSd: Double?,
+    val change: SameRoadChange,
+)
+
+@Serializable
+data class SameRoadBraking(
+    val current: BrakingPattern,
+    val previous: BrakingPattern,
+    val currentBrakedInCorner: Boolean,
+    val previousBrakedInCorner: Boolean,
+    /** The pattern differs (both corners at least MEDIUM confidence). */
+    val changed: Boolean,
+)
+
+/** A corner of this ride matched to a corner of a previous ride (same direction, apexes ≤ 25 m, on a matched stretch). */
+@Serializable
+data class SameRoadCorner(
+    val cornerIndex: Int,
+    val previousCornerIndex: Int,
+    val direction: TurnDirection,
+    val apexDistanceM: Double,
+    /** The lower of the two corners' confidences. */
+    val confidence: Confidence,
+    val entrySpeedMps: SameRoadComparison,
+    val apexSpeedMps: SameRoadComparison,
+    val exitSpeedMps: SameRoadComparison,
+    /** Apex speed / entry speed: how much speed the corner took, independent of the speed level. */
+    val apexToEntrySpeedRatio: SameRoadComparison,
+    val maxLeanRad: SameRoadComparison,
+    val maxBikeLeanRad: SameRoadComparison,
+    val maxDecelMps2: SameRoadComparison,
+    val exitAccelMps2: SameRoadComparison,
+    val smoothnessScore: SameRoadComparison,
+    val braking: SameRoadBraking,
+    /** Any comparison above is HIGHER/LOWER or the braking pattern changed. */
+    val changed: Boolean,
+)
+
+/** A stretch of road both rides covered in the same direction (distances along each ride's simplified route). */
+@Serializable
+data class SameRoadStretch(
+    val startM: Double,
+    val endM: Double,
+    val lengthM: Double,
+    val previousStartM: Double,
+    val previousEndM: Double,
+    /** Largest distance between the two paths over the stretch (an upper bound of their Fréchet distance + 10 m). */
+    val maxDeviationM: Double,
+)
+
+@Serializable
+data class SameRoadRun(
+    val previousRideId: String,
+    val previousStartedAt: String?,
+    val stretches: List<SameRoadStretch>,
+    val matchedLengthM: Double,
+    val corners: List<SameRoadCorner>,
+    val changedCornerCount: Int,
+)
+
+/**
+ * Result of [SameRoad.compare] (CONTRACTS §5.6, v1.9). Previous rides appear newest first (time order, never a
+ * ranking); rides without a matched stretch are left out. There are no run times and no "fastest" anything.
+ */
+@Serializable
+data class SameRoadResult(
+    val schemaVersion: Int = 1,
+    val rideId: String,
+    val runs: List<SameRoadRun>,
+    /** Previous rides considered (after the cap of [SameRoad.MAX_PREVIOUS], newest first). */
+    val comparedRideCount: Int,
+)
+
+/**
+ * Same road vs your own past runs (feature A3, docs/research/features.md §3.5, docs/research/core.md §15.4). Pure:
+ * the app passes this ride and the rider's previous rides from local storage.
+ *
+ * **Road matching.** This ride's simplified route is resampled every [STEP_M]. Each point is matched to the nearest
+ * point of the previous route within [MATCH_TOLERANCE_M] whose direction differs by ≤ [MAX_HEADING_DIFF_RAD]
+ * (direction-aware: the same road ridden the other way does not match), preferring the candidate that continues
+ * the previous match (monotone progress along both routes, so loops and out-and-back roads pair correctly). Runs of
+ * matched points with non-decreasing progress, allowing [MAX_GAP_POINTS] unmatched points, form a stretch; a stretch
+ * counts from [MIN_STRETCH_M]. The pairing is a monotone coupling of the two paths with every pair within the
+ * tolerance, so the stretches' Fréchet distance is at most [MATCH_TOLERANCE_M] plus the resampling step.
+ *
+ * **Corner matching.** Same direction, apexes ≤ [APEX_TOLERANCE_M] apart (CONTRACTS §5.3 repeat rule), the current
+ * apex on a matched stretch; one-to-one, nearest first.
+ *
+ * **Changes.** A metric is HIGHER/LOWER only when |Δ| > 2·√(sd₁² + sd₂²) and both values are at least MEDIUM; the
+ * corner score has no per-corner sd, so [CORNER_SCORE_SD] (the simulated repeat-run spread) is used for both sides.
+ */
+object SameRoad {
+    const val STEP_M = 20.0
+    const val MATCH_TOLERANCE_M = 30.0
+    const val MAX_HEADING_DIFF_RAD = PI / 3
+    const val MIN_STRETCH_M = 2000.0
+    const val MAX_GAP_POINTS = 2
+    const val APEX_TOLERANCE_M = 25.0
+    const val MAX_PREVIOUS = 50
+    /** 1σ of one corner's smoothness score between repeat runs of the same corner (simulation, core.md §15.4). */
+    const val CORNER_SCORE_SD = 6.0
+    private const val CELL_M = 60.0
+
+    /** One ride as the matcher needs it: its simplified route (`extras.route` or the decoded `summary.route`) and corners. */
+    data class Ride(val rideId: String, val startedAt: String?, val route: List<LatLon>, val corners: List<Corner>)
+
+    /** A ride from its summary (route decoded from `summary.route.polyline`) and its corners. */
+    fun rideOf(summary: RideSummary, corners: List<Corner>): Ride = Ride(
+        summary.rideId, summary.startedAt,
+        summary.route?.polyline?.let { PolylineEncoder.decode(it).map { p -> LatLon(p.first, p.second) } } ?: emptyList(),
+        corners,
+    )
+
+    fun compare(current: Ride, previous: List<Ride>): SameRoadResult {
+        val prev = previous.filter { it.rideId != current.rideId }.sortedByDescending { it.startedAt ?: "" }.take(MAX_PREVIOUS)
+        if (current.route.size < 2) return SameRoadResult(rideId = current.rideId, runs = emptyList(), comparedRideCount = prev.size)
+        val origin = current.route.first()
+        val proj = Projection(origin.lat, origin.lon)
+        val cur = Path.of(current.route.map { proj.xy(it) })
+        val dense = cur.resample(STEP_M)
+        val denseGrid = Grid<Int>().apply { dense.forEachIndexed { i, p -> add(p.x, p.y, p.x, p.y, i) } }
+        val runs = ArrayList<SameRoadRun>()
+        for (other in prev) {
+            if (other.route.size < 2) continue
+            val path = Path.of(other.route.map { proj.xy(it) })
+            if (!bboxNear(cur, path)) continue
+            val stretches = stretches(dense, path)
+            if (stretches.isEmpty()) continue
+            val corners = matchCorners(current, other, proj, dense, denseGrid, stretches, path)
+            runs.add(
+                SameRoadRun(
+                    previousRideId = other.rideId,
+                    previousStartedAt = other.startedAt,
+                    stretches = stretches.map { it.out },
+                    matchedLengthM = round1(stretches.sumOf { it.out.lengthM }),
+                    corners = corners,
+                    changedCornerCount = corners.count { it.changed },
+                ),
+            )
+        }
+        return SameRoadResult(rideId = current.rideId, runs = runs, comparedRideCount = prev.size)
+    }
+
+    // ------------------------------------------------------------------------------------------ geometry
+
+    private class Xy(val x: Double, val y: Double)
+
+    /** Local tangent-plane projection at the origin (WGS84 radii); error < 0.5 % within 100 km. */
+    private class Projection(private val lat0: Double, private val lon0: Double) {
+        private val kN = Wgs84.meridianRadius(lat0 * PI / 180) * PI / 180
+        private val kE = Wgs84.primeVerticalRadius(lat0 * PI / 180) * kotlin.math.cos(lat0 * PI / 180) * PI / 180
+        fun xy(p: LatLon) = Xy((p.lon - lon0) * kE, (p.lat - lat0) * kN)
+        fun xy(lat: Double, lon: Double) = Xy((lon - lon0) * kE, (lat - lat0) * kN)
+    }
+
+    /** A polyline with cumulative distance and segment headings (atan2(dy, dx)). */
+    private class Path(val pts: List<Xy>, val cum: DoubleArray, val heading: DoubleArray) {
+        val minX = pts.minOf { it.x }
+        val maxX = pts.maxOf { it.x }
+        val minY = pts.minOf { it.y }
+        val maxY = pts.maxOf { it.y }
+        val grid: Grid<Int> by lazy {
+            Grid<Int>().apply {
+                for (j in 0 until pts.size - 1) add(min(pts[j].x, pts[j + 1].x), min(pts[j].y, pts[j + 1].y), max(pts[j].x, pts[j + 1].x), max(pts[j].y, pts[j + 1].y), j)
+            }
+        }
+
+        fun resample(step: Double): List<Dense> {
+            val out = ArrayList<Dense>()
+            val total = cum.last()
+            var s = 0.0
+            var j = 0
+            while (s <= total) {
+                while (j < pts.size - 2 && cum[j + 1] < s) j++
+                val segLen = cum[j + 1] - cum[j]
+                val f = if (segLen > 0) ((s - cum[j]) / segLen).coerceIn(0.0, 1.0) else 0.0
+                out.add(Dense(pts[j].x + (pts[j + 1].x - pts[j].x) * f, pts[j].y + (pts[j + 1].y - pts[j].y) * f, s, heading[j]))
+                s += step
+            }
+            return out
+        }
+
+        companion object {
+            fun of(raw: List<Xy>): Path {
+                // Drop repeated points (zero-length segments have no heading).
+                val pts = ArrayList<Xy>()
+                for (p in raw) if (pts.isEmpty() || hypot(p.x - pts.last().x, p.y - pts.last().y) > 0.01) pts.add(p)
+                if (pts.size < 2) pts.add(Xy(pts[0].x + 0.01, pts[0].y))
+                val cum = DoubleArray(pts.size)
+                val heading = DoubleArray(pts.size - 1)
+                for (j in 1 until pts.size) {
+                    cum[j] = cum[j - 1] + hypot(pts[j].x - pts[j - 1].x, pts[j].y - pts[j - 1].y)
+                    heading[j - 1] = atan2(pts[j].y - pts[j - 1].y, pts[j].x - pts[j - 1].x)
+                }
+                return Path(pts, cum, heading)
+            }
+        }
+    }
+
+    private class Dense(val x: Double, val y: Double, val s: Double, val heading: Double)
+
+    /** Uniform grid of axis-aligned boxes (cell [CELL_M]). */
+    private class Grid<T> {
+        private val cells = HashMap<Long, MutableList<T>>()
+        private fun key(ix: Int, iy: Int): Long = (ix.toLong() shl 32) xor (iy.toLong() and 0xffffffffL)
+        private fun ix(x: Double) = floor(x / CELL_M).toInt()
+        fun add(x0: Double, y0: Double, x1: Double, y1: Double, item: T) {
+            for (i in ix(x0)..ix(x1)) for (j in ix(y0)..ix(y1)) cells.getOrPut(key(i, j)) { ArrayList(2) }.add(item)
+        }
+        fun near(x: Double, y: Double, r: Double, out: MutableSet<T>) {
+            out.clear()
+            for (i in ix(x - r)..ix(x + r)) for (j in ix(y - r)..ix(y + r)) cells[key(i, j)]?.let { out.addAll(it) }
+        }
+    }
+
+    private fun bboxNear(a: Path, b: Path): Boolean {
+        val m = MATCH_TOLERANCE_M
+        return a.minX - m <= b.maxX && b.minX - m <= a.maxX && a.minY - m <= b.maxY && b.minY - m <= a.maxY
+    }
+
+    /** Closest point of segment j of [p] to (x, y): distance and arc-length parameter along [p]. */
+    private fun project(p: Path, j: Int, x: Double, y: Double): Pair<Double, Double> {
+        val a = p.pts[j]
+        val b = p.pts[j + 1]
+        val dx = b.x - a.x
+        val dy = b.y - a.y
+        val l2 = dx * dx + dy * dy
+        val f = if (l2 > 0) (((x - a.x) * dx + (y - a.y) * dy) / l2).coerceIn(0.0, 1.0) else 0.0
+        val px = a.x + dx * f
+        val py = a.y + dy * f
+        return Pair(hypot(x - px, y - py), p.cum[j] + f * sqrt(l2))
+    }
+
+    private class Stretch(val out: SameRoadStretch, val fromK: Int, val toK: Int)
+
+    private fun stretches(dense: List<Dense>, path: Path): List<Stretch> {
+        val m = dense.size
+        val u = DoubleArray(m) { Double.NaN }
+        val dev = DoubleArray(m) { Double.NaN }
+        val cand = HashSet<Int>()
+        var lastU = Double.NaN
+        var lastK = -1
+        for (k in 0 until m) {
+            val d = dense[k]
+            path.grid.near(d.x, d.y, MATCH_TOLERANCE_M, cand)
+            var bestU = Double.NaN
+            var bestScore = Double.POSITIVE_INFINITY
+            var bestDist = Double.NaN
+            for (j in cand) {
+                if (abs(wrapPi(path.heading[j] - d.heading)) > MAX_HEADING_DIFF_RAD) continue
+                val (dist, uj) = project(path, j, d.x, d.y)
+                if (dist > MATCH_TOLERANCE_M) continue
+                // Continue the previous pairing when there is one (expected progress ≈ the step), else the nearest.
+                val score = if (!lastU.isNaN() && k - lastK <= MAX_GAP_POINTS + 1) abs(uj - (lastU + (k - lastK) * STEP_M)) + dist else dist
+                if (score < bestScore) { bestScore = score; bestU = uj; bestDist = dist }
+            }
+            if (!bestU.isNaN()) {
+                u[k] = bestU
+                dev[k] = bestDist
+                lastU = bestU
+                lastK = k
+            }
+        }
+        // Runs with monotone progress.
+        val out = ArrayList<Stretch>()
+        var k = 0
+        while (k < m) {
+            if (u[k].isNaN()) { k++; continue }
+            val start = k
+            var end = k
+            var maxDev = dev[k]
+            var j = k + 1
+            var gap = 0
+            while (j < m) {
+                if (u[j].isNaN()) {
+                    gap++
+                    if (gap > MAX_GAP_POINTS) break
+                    j++
+                    continue
+                }
+                val steps = j - end
+                val du = u[j] - u[end]
+                if (du < -10.0 || du > steps * STEP_M * 1.5 + MATCH_TOLERANCE_M) break
+                end = j
+                gap = 0
+                maxDev = max(maxDev, dev[j])
+                j++
+            }
+            val len = dense[end].s - dense[start].s
+            if (len >= MIN_STRETCH_M) {
+                out.add(
+                    Stretch(
+                        SameRoadStretch(
+                            round1(dense[start].s), round1(dense[end].s), round1(len), round1(u[start]), round1(u[end]), round1(maxDev),
+                        ),
+                        start, end,
+                    ),
+                )
+            }
+            k = end + 1
+        }
+        return out
+    }
+
+    // ------------------------------------------------------------------------------------------ corners
+
+    private fun matchCorners(
+        current: Ride, other: Ride, proj: Projection, dense: List<Dense>, denseGrid: Grid<Int>,
+        stretches: List<Stretch>, path: Path,
+    ): List<SameRoadCorner> {
+        val prevApex = other.corners.mapNotNull { c -> apexXy(c, proj)?.let { c to it } }
+        val prevGrid = Grid<Int>().apply { prevApex.forEachIndexed { i, (_, p) -> add(p.x, p.y, p.x, p.y, i) } }
+        val pairs = ArrayList<Triple<Double, Int, Int>>() // distance, current corner list index, previous list index
+        val tmp = HashSet<Int>()
+        val tmp2 = HashSet<Int>()
+        for ((ci, c) in current.corners.withIndex()) {
+            val a = apexXy(c, proj) ?: continue
+            // The apex must lie on a matched stretch of this ride.
+            denseGrid.near(a.x, a.y, MATCH_TOLERANCE_M, tmp)
+            val k = tmp.minByOrNull { hypot(dense[it].x - a.x, dense[it].y - a.y) } ?: continue
+            if (hypot(dense[k].x - a.x, dense[k].y - a.y) > MATCH_TOLERANCE_M + STEP_M) continue
+            val st = stretches.firstOrNull { k in it.fromK..it.toK } ?: continue
+            prevGrid.near(a.x, a.y, APEX_TOLERANCE_M, tmp)
+            for (pi in tmp) {
+                val (pc, pa) = prevApex[pi]
+                if (pc.direction != c.direction) continue
+                val d = hypot(pa.x - a.x, pa.y - a.y)
+                if (d > APEX_TOLERANCE_M) continue
+                // ... and the previous apex on the matching part of the previous route.
+                path.grid.near(pa.x, pa.y, MATCH_TOLERANCE_M, tmp2)
+                val onStretch = tmp2.any { j ->
+                    val (dist, uj) = project(path, j, pa.x, pa.y)
+                    dist <= MATCH_TOLERANCE_M && uj >= st.out.previousStartM - 50 && uj <= st.out.previousEndM + 50
+                }
+                if (onStretch) pairs.add(Triple(d, ci, pi))
+            }
+        }
+        pairs.sortWith(compareBy({ it.first }, { it.second }, { it.third }))
+        val usedC = HashSet<Int>()
+        val usedP = HashSet<Int>()
+        val out = ArrayList<SameRoadCorner>()
+        for ((d, ci, pi) in pairs) {
+            if (ci in usedC || pi in usedP) continue
+            usedC.add(ci)
+            usedP.add(pi)
+            out.add(compareCorner(current.corners[ci], prevApex[pi].first, d))
+        }
+        return out.sortedBy { it.cornerIndex }
+    }
+
+    private fun apexXy(c: Corner, proj: Projection): Xy? {
+        val lat = c.apex.lat ?: return null
+        val lon = c.apex.lon ?: return null
+        return proj.xy(lat, lon)
+    }
+
+    private fun compareCorner(c: Corner, p: Corner, apexDistance: Double): SameRoadCorner {
+        val entry = cmp(c.entry.speedMps, p.entry.speedMps)
+        val apex = cmp(c.apex.speedMps, p.apex.speedMps)
+        val exit = cmp(c.exit.speedMps, p.exit.speedMps)
+        val ratio = cmp(ratio(c), ratio(p))
+        val lean = cmp(c.maxLeanRad, p.maxLeanRad)
+        val bike = cmp(c.maxBikeLeanRad ?: MeasuredValue.UNAVAILABLE, p.maxBikeLeanRad ?: MeasuredValue.UNAVAILABLE)
+        val decel = cmp(c.braking.maxDecelMps2, p.braking.maxDecelMps2)
+        val exitAccel = cmp(c.exitAccelMps2, p.exitAccelMps2)
+        val score = cmp(scoreMv(c), scoreMv(p))
+        val bothMedium = c.confidence >= Confidence.MEDIUM && p.confidence >= Confidence.MEDIUM
+        val braking = SameRoadBraking(
+            c.braking.pattern, p.braking.pattern, c.braking.brakedInCorner, p.braking.brakedInCorner,
+            changed = bothMedium && c.braking.pattern != p.braking.pattern,
+        )
+        val all = listOf(entry, apex, exit, ratio, lean, bike, decel, exitAccel, score)
+        return SameRoadCorner(
+            cornerIndex = c.index,
+            previousCornerIndex = p.index,
+            direction = c.direction,
+            apexDistanceM = round1(apexDistance),
+            confidence = minOf(c.confidence, p.confidence),
+            entrySpeedMps = entry,
+            apexSpeedMps = apex,
+            exitSpeedMps = exit,
+            apexToEntrySpeedRatio = ratio,
+            maxLeanRad = lean,
+            maxBikeLeanRad = bike,
+            maxDecelMps2 = decel,
+            exitAccelMps2 = exitAccel,
+            smoothnessScore = score,
+            braking = braking,
+            changed = braking.changed || all.any { it.change == SameRoadChange.HIGHER || it.change == SameRoadChange.LOWER },
+        )
+    }
+
+    /** Apex/entry speed ratio with first-order propagated sd; the lower confidence of the two speeds. */
+    private fun ratio(c: Corner): MeasuredValue {
+        val e = c.entry.speedMps
+        val a = c.apex.speedMps
+        val ev = e.value ?: return MeasuredValue.UNAVAILABLE
+        val av = a.value ?: return MeasuredValue.UNAVAILABLE
+        if (ev < 1.0) return MeasuredValue.UNAVAILABLE
+        val r = av / ev
+        val sd = if (e.sd == null || a.sd == null) null else r * sqrt(sq(a.sd / max(av, 0.5)) + sq(e.sd / ev))
+        return MeasuredValue.of(round4(r), minOf(e.confidence!!, a.confidence!!), sd?.let(::round4))
+    }
+
+    private fun scoreMv(c: Corner): MeasuredValue {
+        val s = c.smoothness.score ?: return MeasuredValue.UNAVAILABLE
+        return MeasuredValue.of(s.toDouble(), c.confidence, CORNER_SCORE_SD)
+    }
+
+    private fun cmp(cur: MeasuredValue, prev: MeasuredValue): SameRoadComparison {
+        val a = cur.value
+        val b = prev.value
+        if (a == null || b == null) return SameRoadComparison(cur, prev, null, null, SameRoadChange.NOT_COMPARABLE)
+        val delta = round4(a - b)
+        val sdA = cur.sd
+        val sdB = prev.sd
+        if (sdA == null || sdB == null) return SameRoadComparison(cur, prev, delta, null, SameRoadChange.NOT_COMPARABLE)
+        val sd = sqrt(sdA * sdA + sdB * sdB)
+        val ok = (cur.confidence ?: Confidence.LOW) >= Confidence.MEDIUM && (prev.confidence ?: Confidence.LOW) >= Confidence.MEDIUM
+        val change = when {
+            !ok -> SameRoadChange.NOT_COMPARABLE
+            delta > 2 * sd -> SameRoadChange.HIGHER
+            delta < -2 * sd -> SameRoadChange.LOWER
+            else -> SameRoadChange.NO_CLEAR_CHANGE
+        }
+        return SameRoadComparison(cur, prev, delta, round4(sd), change)
+    }
+
+    private fun sq(x: Double) = x * x
+    private fun round1(x: Double) = kotlin.math.round(x * 10) / 10
+    private fun round4(x: Double) = kotlin.math.round(x * 10000) / 10000
+}

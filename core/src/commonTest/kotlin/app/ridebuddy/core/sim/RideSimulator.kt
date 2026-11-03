@@ -79,7 +79,7 @@ class RideSimulator(private val route: Route, private val o: SimOptions, seed: L
         val total = route.durationS + o.extraTailS
         var t = 0.0
         var v = 0.0
-        var psi = rGnss.uniform(0.0, 2 * PI)
+        var psi = rGnss.uniform(0.0, 2 * PI).let { drawn -> o.initialHeadingRad ?: drawn } // the draw keeps other seeds' streams
         var posN = 0.0
         var posE = 0.0
         var alt = o.startAltM

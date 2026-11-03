@@ -47,6 +47,8 @@ data class SimOptions(
     /** Per-ride fixed phone orientation; null = drawn at random (pocket) or typical mount. */
     val phoneOrientation: Quaternion? = null,
     val extraTailS: Double = 5.0,
+    /** Initial heading (rad from north); null = drawn per seed. Fixed, the same program rides the same road. */
+    val initialHeadingRad: Double? = null,
 )
 
 /** Sensor imperfections for one simulated ride (research note §11). */

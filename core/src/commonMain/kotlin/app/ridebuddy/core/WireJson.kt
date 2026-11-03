@@ -1,5 +1,7 @@
 package app.ridebuddy.core
 
+import app.ridebuddy.core.analysis.SameRoad
+import app.ridebuddy.core.analysis.SameRoadResult
 import app.ridebuddy.core.model.Corner
 import app.ridebuddy.core.model.LiveMetrics
 import app.ridebuddy.core.model.RideJson
@@ -9,6 +11,7 @@ import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 
 /**
@@ -38,6 +41,25 @@ object WireJson {
 
     /** Parses a `RidingStyleProfile` (unknown fields ignored); throws `SerializationException`/`IllegalArgumentException` when invalid. */
     fun decodeProfile(json: String): RidingStyleProfile = RideJson.decodeFromString(RidingStyleProfile.serializer(), json)
+
+    /**
+     * Same road vs own past runs (v1.9, CONTRACTS §5.6): [currentJson] and each of [previousJsons] is an object with
+     * `summary` (RideSummary) and `corners` (Corner[]), e.g. the engine envelope or `{summary, corners}` from local
+     * storage (other keys are ignored). Returns the [app.ridebuddy.core.analysis.SameRoadResult] JSON. A previous ride
+     * that cannot be parsed is skipped; throws only when [currentJson] cannot be parsed.
+     */
+    fun compareSameRoad(currentJson: String, previousJsons: List<String>): String {
+        val current = parseRide(currentJson)
+        val previous = previousJsons.mapNotNull { runCatching { parseRide(it) }.getOrNull() }
+        return RideJson.encodeToString(SameRoadResult.serializer(), SameRoad.compare(current, previous))
+    }
+
+    private fun parseRide(json: String): SameRoad.Ride {
+        val o = Json.parseToJsonElement(json).jsonObject
+        val summary = RideJson.decodeFromJsonElement(RideSummary.serializer(), o.getValue("summary"))
+        val corners = o["corners"]?.let { RideJson.decodeFromJsonElement(ListSerializer(Corner.serializer()), it) } ?: emptyList()
+        return SameRoad.rideOf(summary, corners)
+    }
 
     const val RIDE_RESULT_SCHEMA_VERSION = 1
 }
