@@ -7,7 +7,48 @@
  * unit-testable on its own. `src/engine/engine.ts` binds the real module at runtime, and
  * `src/engine/engineContract.test.ts` checks the shapes against `docs/fixtures/core-payloads.v1.json`.
  */
+import type {
+  AnalysisNote,
+  ClimbSummary,
+  CornerTrace,
+  GradeKind,
+  GradePoint,
+  GradeSegment,
+  LightBucket,
+  LightSummary,
+  SameRoadChange,
+  SameRoadComparison,
+  SameRoadCorner,
+  SameRoadResult,
+  SameRoadRun,
+  SameRoadStretch,
+  SunState,
+} from '@ride-engine';
+
 import type { ConfidenceLevel } from '@/format/confidence';
+
+/**
+ * v1.9 (CONTRACTS §5.1 light/climbs, §5.5 corner trace, §5.6 same road): re-exported from the engine package's zod
+ * contracts (`modules/ride-engine/src/contracts`), so the app never drifts from what the engine parses. Type-only:
+ * nothing from the native module is loaded by this import.
+ */
+export type {
+  AnalysisNote,
+  ClimbSummary,
+  CornerTrace,
+  GradeKind,
+  GradePoint,
+  GradeSegment,
+  LightBucket,
+  LightSummary,
+  SameRoadChange,
+  SameRoadComparison,
+  SameRoadCorner,
+  SameRoadResult,
+  SameRoadRun,
+  SameRoadStretch,
+  SunState,
+};
 
 export type Confidence = ConfidenceLevel;
 
@@ -197,6 +238,10 @@ export interface RideSummary {
   events: { crashCandidates: number; sosSent: boolean };
   obd: { signalsRecorded: string[]; coolantMaxC: number | null; batteryMinV: number | null; dtcsSeen: string[] } | null;
   rawSegments: { count: number; formatVersion: string };
+  /** v1.9: day / civil twilight / night split; null when not computable, absent from older cores. */
+  light?: LightSummary | null | undefined;
+  /** v1.9: sustained climbs and descents; null when not computable, absent from older cores. */
+  climbs?: ClimbSummary | null | undefined;
 }
 
 // ---------------------------------------------------------------------------------------------- Corner (§5.2)
@@ -332,7 +377,22 @@ export interface RideExtras {
   route: LatLon[];
   gnssSpeedLagS: number;
   crashRejections: number;
+  /** v1.9 (CONTRACTS §5.5): one trace per corner, local only. The app stores them in `ride_corner_traces`, not here. */
+  cornerTraces: CornerTrace[];
+  /** v1.9: the trace budget stopped before the last corner. */
+  cornerTracesTruncated: boolean;
+  /** v1.9: analyses that failed and were left out (the rest of the result is unaffected). */
+  analysisNotes: AnalysisNote[];
 }
+
+/**
+ * `RideExtras` as stored in `rides.extras` (migration 3): the traces live in `ride_corner_traces` and are read only by
+ * the replay view. Rides saved by older cores have none of the v1.9 keys.
+ */
+export type StoredRideExtras = Omit<RideExtras, 'cornerTraces' | 'cornerTracesTruncated' | 'analysisNotes'> & {
+  cornerTracesTruncated?: boolean | undefined;
+  analysisNotes?: AnalysisNote[] | undefined;
+};
 
 export interface RouteGeoJson {
   type: 'LineString';
@@ -423,6 +483,9 @@ export interface StartRideOptions {
   /** v1.8: the bike's tyre widths and class for bike lean; null when unknown. */
   bike?: BikeGeometry | null;
 }
+
+/** A ride for `compareSameRoad`: `{summary, corners}` as one JSON string, or as objects. Extras are never sent. */
+export type SameRoadRideInput = string | { summary: RideSummary; corners: Corner[] };
 
 export interface ActiveRide {
   rideId: string;
@@ -558,6 +621,13 @@ export interface RideEngineApi {
     entries: { endedAtUtcMs: number; profileJson: string }[],
     nowUtcMs: number,
   ): Promise<{ rolling30d: RidingStyleProfile | null; allTime: RidingStyleProfile | null }>;
+
+  /**
+   * v1.9 same road vs the rider's own earlier runs (CONTRACTS §5.6), on an engine background thread. Each input is a
+   * `{"summary":…,"corners":[…]}` JSON string (cheapest: concatenated from the stored SQLite columns, no parse) or the
+   * objects. Previous rides newest first, at most 50. No rankings, no run times.
+   */
+  compareSameRoad(current: SameRoadRideInput, previous: SameRoadRideInput[]): Promise<SameRoadResult>;
 
   listRawRides(): Promise<RawRideInfo[]>;
   exportDebugBundle(rideId: string, opts: { notes: string; includeRaw: boolean }): Promise<{ sizeBytes: number }>;

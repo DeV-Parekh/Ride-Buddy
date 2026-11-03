@@ -2,8 +2,8 @@ import type { Db } from './db';
 import { bool, nowIso } from './db';
 
 /**
- * Feature flags (CONTRACTS §11, ARCHITECTURE §8, PHASE2_PLAN §2.2). Resolution: `local_override` (developer mode,
- * `obd_bike_health` only) > `remote` (Phase 3) > compiled default. `crash_detection` cannot be overridden in Phase 2;
+ * Feature flags (CONTRACTS §11, ARCHITECTURE §8, PHASE2_PLAN §2.2). Resolution: `local_override` (developer mode for
+ * `obd_bike_health`; always for the app-only `RIDER_TOGGLES`) > `remote` (Phase 3) > compiled default. `crash_detection` cannot be overridden in Phase 2;
  * `group_rides` and `raw_upload` are Phase 3 features and have no effect yet.
  */
 export type FlagKey =
@@ -15,7 +15,11 @@ export type FlagKey =
   | 'sentry'
   | 'fuel_log'
   | 'garage_reminders'
-  | 'journal_share';
+  | 'journal_share'
+  | 'daylight_stats'
+  | 'climbs'
+  | 'corner_replay'
+  | 'matched_runs';
 export type FlagSource = 'default' | 'local_override' | 'remote';
 
 export const FLAG_DEFAULTS: Record<FlagKey, boolean> = {
@@ -30,6 +34,13 @@ export const FLAG_DEFAULTS: Record<FlagKey, boolean> = {
   fuel_log: true,
   garage_reminders: true,
   journal_share: true,
+  // A8, A7, A4, A3 (CONTRACTS §11 v1.9, features.md §5): app UI over core 0.3.0 output. On for the internal APK, except
+  // the same-road comparison, which waits for a core accuracy fix (long-arc apex values, engine.md §13); the rider can
+  // switch each one in Settings → Feature flags.
+  daylight_stats: true,
+  climbs: true,
+  corner_replay: true,
+  matched_runs: false,
 };
 
 export const FLAG_KEYS = Object.keys(FLAG_DEFAULTS) as FlagKey[];
@@ -44,9 +55,17 @@ export const FLAG_INFO: Record<FlagKey, { title: string; description: string; ph
   fuel_log: { title: 'Fuel log & mileage', description: 'Fill-ups, real-world km/L with ±, cost per km and odometer calibration. On this phone only.', phase2: 'active' },
   garage_reminders: { title: 'Service & document reminders', description: 'Maintenance by km and time, insurance/PUC/RC/licence expiry, local notifications.', phase2: 'active' },
   journal_share: { title: 'Ride journal & share card', description: 'Notes, tags and photos on a ride, and a privacy-trimmed share image without speed.', phase2: 'active' },
+  daylight_stats: { title: 'Day, twilight & night', description: 'How much of a ride was in daylight, civil twilight and at night, from the Sun’s position. Describes the Sun only, not street lighting.', phase2: 'active' },
+  climbs: { title: 'Climbs & gradient', description: 'Sustained climbs and descents on the ride summary with length, height and grade ±.', phase2: 'active' },
+  corner_replay: { title: 'Corner replay & g-g view', description: 'Replay of speed, lean and g through each corner, and the acceleration you used (never a grip percentage).', phase2: 'active' },
+  matched_runs: { title: 'Same road, your earlier runs', description: 'Compares corners with your own earlier rides on the same road, only where a change is clear. Early: an accuracy fix is in progress.', phase2: 'active' },
 };
 
+/** Developer-mode overrides (engine features). */
 export const OVERRIDABLE: readonly FlagKey[] = ['obd_bike_health'];
+/** App-only UI flags the rider may switch on this phone without developer mode (they never touch recording). */
+export const RIDER_TOGGLES: readonly FlagKey[] = ['daylight_stats', 'climbs', 'corner_replay', 'matched_runs'];
+export type RiderToggle = 'daylight_stats' | 'climbs' | 'corner_replay' | 'matched_runs';
 
 export interface FlagState {
   key: FlagKey;
@@ -67,7 +86,7 @@ export function resolveFlags(rows: readonly Row[], developerMode: boolean): Flag
     const forKey = rows.filter((r) => r.key === key);
     const override = forKey.find((r) => r.source === 'local_override');
     const remote = forKey.find((r) => r.source === 'remote');
-    if (override && developerMode && OVERRIDABLE.includes(key)) {
+    if (override && ((developerMode && OVERRIDABLE.includes(key)) || RIDER_TOGGLES.includes(key))) {
       return { key, enabled: override.enabled === 1, source: 'local_override', defaultValue: FLAG_DEFAULTS[key] };
     }
     if (remote && key !== 'crash_detection') {
@@ -82,7 +101,8 @@ export interface FeatureFlagService {
   list(): FlagState[];
   /** Reloads from SQLite; call at start and after developer-mode changes. */
   load(developerMode: boolean): Promise<void>;
-  setLocalOverride(k: 'obd_bike_health', v: boolean | null): Promise<void>;
+  /** `obd_bike_health` (developer mode) or a rider toggle; null returns to the default. */
+  setLocalOverride(k: 'obd_bike_health' | RiderToggle, v: boolean | null): Promise<void>;
 }
 
 /**
@@ -110,7 +130,7 @@ export function createFeatureFlagService(db: Db): FeatureFlagService {
       states = resolveFlags(rows, devMode);
     },
     async setLocalOverride(k, v) {
-      if (!OVERRIDABLE.includes(k)) throw new Error(`${k} cannot be overridden`);
+      if (!OVERRIDABLE.includes(k) && !RIDER_TOGGLES.includes(k)) throw new Error(`${k} cannot be overridden`);
       const now = nowIso();
       if (v === null) {
         await db.run("UPDATE feature_flags SET enabled = ?, source = 'default', updated_at = ? WHERE key = ?", [bool(FLAG_DEFAULTS[k]), now, k]);

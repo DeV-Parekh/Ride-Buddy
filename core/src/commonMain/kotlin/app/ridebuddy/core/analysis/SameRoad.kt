@@ -140,12 +140,14 @@ object SameRoad {
     const val MAX_HEADING_DIFF_RAD = PI / 3
     const val MIN_STRETCH_M = 2000.0
     const val MAX_GAP_POINTS = 7
+    const val MAX_SKIP_M = 150.0
     const val APEX_TOLERANCE_M = 25.0
     const val MAX_PREVIOUS = 50
     /** 1σ of one corner's smoothness score between repeat runs of the same corner (simulation, core.md §15.4). */
-    const val CORNER_SCORE_SD = 6.0
+    const val CORNER_SCORE_SD = 10.0
+    /** 1σ of where the corner detector places entry and exit in time (simulation: RMS ≤ 0.5 s, core README §4). */
+    const val TIMING_SD_S = 0.5
     private const val CELL_M = 60.0
-    internal var debug: ((String) -> Unit)? = null
 
     /** One ride as the matcher needs it: its simplified route (`extras.route` or the decoded `summary.route`) and corners. */
     data class Ride(val rideId: String, val startedAt: String?, val route: List<LatLon>, val corners: List<Corner>)
@@ -307,7 +309,6 @@ object SameRoad {
                 lastK = k
             }
         }
-        debug?.invoke((0 until m).joinToString(" ") { "${dense[it].s.toInt()}:${if (u[it].isNaN()) "-" else u[it].toInt().toString()}" })
         // Runs with monotone progress.
         val out = ArrayList<Stretch>()
         var k = 0
@@ -327,7 +328,9 @@ object SameRoad {
                 }
                 val steps = j - end
                 val du = u[j] - u[end]
-                if (du < -10.0 || du > steps * STEP_M * 1.5 + MATCH_TOLERANCE_M) break
+                // Forward jumps up to MAX_SKIP_M: a GNSS detour or spike on the other route (it is longer there); a lap
+                // of a loop is longer than that, so a loop never pairs with its own second pass.
+                if (du < -10.0 || du > steps * STEP_M * 1.5 + MAX_SKIP_M) break
                 end = j
                 gap = 0
                 maxDev = max(maxDev, dev[j])
@@ -417,19 +420,27 @@ object SameRoad {
     }
 
     private fun compareCorner(c: Corner, p: Corner, apexDistance: Double): SameRoadCorner {
-        val entry = cmp(c.entry.speedMps, p.entry.speedMps)
-        val apex = cmp(c.apex.speedMps, p.apex.speedMps)
-        val exit = cmp(c.exit.speedMps, p.exit.speedMps)
-        val ratio = cmp(ratio(c), ratio(p))
-        val lean = cmp(c.maxLeanRad, p.maxLeanRad)
-        val bike = cmp(c.maxBikeLeanRad ?: MeasuredValue.UNAVAILABLE, p.maxBikeLeanRad ?: MeasuredValue.UNAVAILABLE)
-        val decel = cmp(c.braking.maxDecelMps2, p.braking.maxDecelMps2)
-        val exitAccel = cmp(c.exitAccelMps2, p.exitAccelMps2)
-        val score = cmp(scoreMv(c), scoreMv(p))
-        val bothMedium = c.confidence >= Confidence.MEDIUM && p.confidence >= Confidence.MEDIUM
+        // A change can only be claimed between corners whose detection is itself reliable (from a bag, entry and exit
+        // timing is coarse and the corner is LOW).
+        val ok = c.confidence >= Confidence.MEDIUM && p.confidence >= Confidence.MEDIUM
+        val entry = cmp(c.entry.speedMps, p.entry.speedMps, entryPlacementSd(c), entryPlacementSd(p), ok)
+        // "Apex" speed is compared as the corner's slowest speed: on a long arc the apex can be placed anywhere on it
+        // (CONTRACTS §5.2), and two runs placed it up to 55 m apart, 2 m/s apart in speed while braking.
+        val apex = cmp(c.minSpeedMps, p.minSpeedMps, 0.0, 0.0, ok)
+        val exit = cmp(c.exit.speedMps, p.exit.speedMps, exitPlacementSd(c), exitPlacementSd(p), ok)
+        val ratio = cmp(ratio(c), ratio(p), ratioPlacementSd(c), ratioPlacementSd(p), ok)
+        val lean = cmp(c.maxLeanRad, p.maxLeanRad, 0.0, 0.0, ok)
+        val bike = cmp(c.maxBikeLeanRad ?: MeasuredValue.UNAVAILABLE, p.maxBikeLeanRad ?: MeasuredValue.UNAVAILABLE, 0.0, 0.0, ok)
+        // The strongest braking around the corner is only comparable when both runs braked the same way: otherwise a
+        // weak event inside one run's 5 s window is compared with the other run's real braking (the pattern change is
+        // reported in `braking`).
+        val samePattern = c.braking.pattern == p.braking.pattern && c.braking.pattern != BrakingPattern.NONE
+        val decel = cmp(c.braking.maxDecelMps2, p.braking.maxDecelMps2, 0.0, 0.0, ok && samePattern)
+        val exitAccel = cmp(c.exitAccelMps2, p.exitAccelMps2, 0.0, 0.0, ok)
+        val score = cmp(scoreMv(c), scoreMv(p), 0.0, 0.0, ok)
         val braking = SameRoadBraking(
             c.braking.pattern, p.braking.pattern, c.braking.brakedInCorner, p.braking.brakedInCorner,
-            changed = bothMedium && c.braking.pattern != p.braking.pattern,
+            changed = ok && c.braking.pattern != p.braking.pattern,
         )
         val all = listOf(entry, apex, exit, ratio, lean, bike, decel, exitAccel, score)
         return SameRoadCorner(
@@ -452,10 +463,37 @@ object SameRoad {
         )
     }
 
-    /** Apex/entry speed ratio with first-order propagated sd; the lower confidence of the two speeds. */
+    /**
+     * Speed error from where the corner's entry was detected: the detector's timing is uncertain by ≈ [TIMING_SD_S]
+     * (simulation: entry/exit RMS ≤ 0.5 s), and while the rider brakes into the corner the speed changes by the local
+     * deceleration in that time. The deceleration is the larger of the braking at entry and the mean slope to the apex.
+     */
+    private fun entryPlacementSd(c: Corner): Double {
+        val v = c.entry.speedMps.value ?: return 0.0
+        val vMin = c.minSpeedMps.value ?: c.apex.speedMps.value ?: return 0.0
+        val dt = max(c.apex.offsetS - c.entry.offsetS, 0.5)
+        return TIMING_SD_S * max(c.braking.decelAtEntryMps2 ?: 0.0, abs(v - vMin) / dt)
+    }
+
+    /** As [entryPlacementSd] for the exit: the larger of the exit acceleration and the mean slope from the apex. */
+    private fun exitPlacementSd(c: Corner): Double {
+        val v = c.exit.speedMps.value ?: return 0.0
+        val vMin = c.minSpeedMps.value ?: c.apex.speedMps.value ?: return 0.0
+        val dt = max(c.exit.offsetS - c.apex.offsetS, 0.5)
+        return TIMING_SD_S * max(abs(c.exitAccelMps2.value ?: 0.0), abs(v - vMin) / dt)
+    }
+
+    private fun ratioPlacementSd(c: Corner): Double {
+        val e = c.entry.speedMps.value ?: return 0.0
+        val m = c.minSpeedMps.value ?: return 0.0
+        if (e < 1.0) return 0.0
+        return m / e * entryPlacementSd(c) / e
+    }
+
+    /** Slowest / entry speed with first-order propagated sd; the lower confidence of the two speeds. */
     private fun ratio(c: Corner): MeasuredValue {
         val e = c.entry.speedMps
-        val a = c.apex.speedMps
+        val a = c.minSpeedMps
         val ev = e.value ?: return MeasuredValue.UNAVAILABLE
         val av = a.value ?: return MeasuredValue.UNAVAILABLE
         if (ev < 1.0) return MeasuredValue.UNAVAILABLE
@@ -469,7 +507,11 @@ object SameRoad {
         return MeasuredValue.of(s.toDouble(), c.confidence, CORNER_SCORE_SD)
     }
 
-    private fun cmp(cur: MeasuredValue, prev: MeasuredValue): SameRoadComparison {
+    /**
+     * [extraCur]/[extraPrev]: placement sd added to each side's own sd in quadrature (the reported MeasuredValues stay
+     * the corners' own). [comparable] false gives NOT_COMPARABLE.
+     */
+    private fun cmp(cur: MeasuredValue, prev: MeasuredValue, extraCur: Double, extraPrev: Double, comparable: Boolean): SameRoadComparison {
         val a = cur.value
         val b = prev.value
         if (a == null || b == null) return SameRoadComparison(cur, prev, null, null, SameRoadChange.NOT_COMPARABLE)
@@ -477,8 +519,8 @@ object SameRoad {
         val sdA = cur.sd
         val sdB = prev.sd
         if (sdA == null || sdB == null) return SameRoadComparison(cur, prev, delta, null, SameRoadChange.NOT_COMPARABLE)
-        val sd = sqrt(sdA * sdA + sdB * sdB)
-        val ok = (cur.confidence ?: Confidence.LOW) >= Confidence.MEDIUM && (prev.confidence ?: Confidence.LOW) >= Confidence.MEDIUM
+        val sd = sqrt(sdA * sdA + sdB * sdB + extraCur * extraCur + extraPrev * extraPrev)
+        val ok = comparable && (cur.confidence ?: Confidence.LOW) >= Confidence.MEDIUM && (prev.confidence ?: Confidence.LOW) >= Confidence.MEDIUM
         val change = when {
             !ok -> SameRoadChange.NOT_COMPARABLE
             delta > 2 * sd -> SameRoadChange.HIGHER
