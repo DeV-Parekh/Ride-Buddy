@@ -212,12 +212,14 @@ class SensorHub(private val context: Context, private val handler: Handler, priv
         if (registered) return true
         registered = true
         val s = sm
-        if (s != null) {
-            accel?.let { s.registerListener(imuListener, it, 5_000, 200_000, handler) }
-            gyro?.let { s.registerListener(imuListener, it, 5_000, 200_000, handler) }
-            rotation?.let { s.registerListener(imuListener, it, 20_000, 200_000, handler) }
-            baro?.let { s.registerListener(imuListener, it, 100_000, 500_000, handler) }
-        }
+        // registerListener returns false when the OS refuses a sensor: logged per sensor (a never-delivering stream is
+        // also reported as an imu_gap by SensorHealth once armed).
+        fun reg(sensor: Sensor?, periodUs: Int, latencyUs: Int): Boolean? =
+            if (s == null || sensor == null) null else s.registerListener(imuListener, sensor, periodUs, latencyUs, handler)
+        val accelOk = reg(accel, 5_000, 200_000)
+        val gyroOk = reg(gyro, 5_000, 200_000)
+        val rotationOk = reg(rotation, 20_000, 200_000)
+        val baroOk = reg(baro, 100_000, 500_000)
         val gnssOk = try {
             val m = lm ?: throw IllegalStateException("no LocationManager")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -247,7 +249,14 @@ class SensorHub(private val context: Context, private val handler: Handler, priv
             sink.log("gnss_register_failed", mapOf("error" to e.javaClass.simpleName))
             false
         }
-        sink.log("sensors_registered", mapOf("accel" to (accel != null), "gyro" to (gyro != null), "baro" to (baro != null), "gnss" to gnssOk))
+        sink.log(
+            "sensors_registered",
+            mapOf(
+                "accel" to accelOk, "gyro" to gyroOk, "gameRotation" to rotationOk, "baro" to baroOk, "gnss" to gnssOk,
+                "accelFifoMax" to accel?.fifoMaxEventCount, "gyroFifoMax" to gyro?.fifoMaxEventCount,
+                "accelWakeUp" to accel?.isWakeUpSensor, "accelMinDelayUs" to accel?.minDelay,
+            ),
+        )
         return gnssOk
     }
 

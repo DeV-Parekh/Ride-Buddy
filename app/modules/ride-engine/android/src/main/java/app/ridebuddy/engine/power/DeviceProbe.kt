@@ -17,6 +17,9 @@ import app.ridebuddy.core.CORE_VERSION
 import app.ridebuddy.core.model.DeviceInfo
 import app.ridebuddy.core.rbr.RbrDevice
 import app.ridebuddy.engine.logic.ENGINE_VERSION
+import app.ridebuddy.engine.logic.EngineException
+import app.ridebuddy.engine.logic.ErrorCode
+import app.ridebuddy.engine.logic.StorageBudget
 import app.ridebuddy.engine.logic.J
 import app.ridebuddy.engine.logic.RomDetector
 import app.ridebuddy.engine.logic.RomInfo
@@ -142,6 +145,31 @@ object DeviceProbe {
     fun locationEnabled(context: Context): Boolean {
         val lm = context.getSystemService(LocationManager::class.java) ?: return false
         return lm.isLocationEnabled && lm.isProviderEnabled(LocationManager.GPS_PROVIDER)
+    }
+
+    /** Free bytes on the storage holding the ride folders (`Long.MAX_VALUE` when unknown). */
+    fun freeBytes(context: Context): Long = try {
+        android.os.StatFs(context.filesDir.path).availableBytes
+    } catch (e: IllegalArgumentException) {
+        Long.MAX_VALUE
+    }
+
+    /**
+     * Why a ride cannot start right now, or null. The UI module runs it **before** `startForegroundService` (audit-engine
+     * E5): a service started that way that stops again without calling `startForeground` is crashed by the system
+     * ("did not then call Service.startForeground()"). The service runs it again as a backstop.
+     */
+    fun preflight(context: Context): EngineException? {
+        if (!hasFineLocation(context)) {
+            return EngineException(ErrorCode.PERMISSION_DENIED, "precise location is not granted", mapOf("permission" to "location"))
+        }
+        if (!locationEnabled(context)) return EngineException(ErrorCode.LOCATION_DISABLED, "location (GPS) is switched off")
+        val sm = context.getSystemService(SensorManager::class.java)
+        if (sm?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) == null || sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE) == null) {
+            return EngineException(ErrorCode.SENSOR_UNAVAILABLE, "this phone has no accelerometer or gyroscope")
+        }
+        if (freeBytes(context) < StorageBudget.CRITICAL_FREE_BYTES) return EngineException(ErrorCode.STORAGE_LOW, "less than 100 MB free")
+        return null
     }
 
     /** Permission + power snapshot stored in the journal at ride start (for the debug bundle). */

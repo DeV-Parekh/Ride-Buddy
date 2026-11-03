@@ -139,6 +139,7 @@ class RideNotification(private val context: Context) {
         const val ID_INTERRUPTED = 4202
         const val ID_BATTERY = 4203
         const val ID_STORAGE = 4204
+        const val ID_GPS_RESTORE = 4205
     }
 }
 

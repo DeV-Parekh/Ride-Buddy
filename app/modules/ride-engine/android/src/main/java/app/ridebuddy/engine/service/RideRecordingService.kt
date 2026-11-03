@@ -25,6 +25,7 @@ import app.ridebuddy.core.sensor.GyroSample
 import app.ridebuddy.core.sensor.SensorAccuracyEvent
 import app.ridebuddy.engine.ipc.Ipc
 import app.ridebuddy.engine.logic.EngineException
+import app.ridebuddy.engine.logic.EngineGuard
 import app.ridebuddy.engine.logic.EngineState
 import app.ridebuddy.engine.logic.ErrorCode
 import app.ridebuddy.engine.logic.FeatureFlags
@@ -54,6 +55,7 @@ import java.util.TimeZone
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 /**
  * The ride recorder: a `location` foreground service in the `:engine` process (PHASE2_PLAN D1, §1.5–§1.7). The UI
@@ -71,6 +73,14 @@ class RideRecordingService : Service() {
     private lateinit var wake: WakeLockHolder
     private val finalizer: ExecutorService = Executors.newSingleThreadExecutor { r -> Thread(r, "rb-finalize") }
     private val background: ExecutorService = Executors.newCachedThreadPool { r -> Thread(r, "rb-engine-bg").apply { isDaemon = true } }
+
+    /** Diagnostics lines are appended here, never on `rb-engine` (file IO there would stall sample delivery). */
+    private val diagExecutor: ExecutorService = Executors.newSingleThreadExecutor { r -> Thread(r, "rb-diag").apply { isDaemon = true } }
+
+    /** Catches exceptions on `rb-engine` (an uncaught one kills the process mid-ride; audit-engine E2). */
+    private val guard = EngineGuard { where, n, e ->
+        diag("engine_exception", activeRideId, mapOf("where" to where, "count" to n, "error" to e.toString(), "at" to e.stackTrace.take(8).joinToString(" < ")))
+    }
     private val main = Handler(Looper.getMainLooper())
     private lateinit var messenger: Messenger
     private val clients = CopyOnWriteArraySet<Messenger>()
@@ -82,6 +92,13 @@ class RideRecordingService : Service() {
     private var loopsRunning = false
     private var tickCount = 0L
     private var batteryAlertedFor: String? = null
+
+    /** Stop requests waiting for the ride being stopped (a second tap must not orphan the first promise); engine thread. */
+    private var stopWaiters: MutableList<Int>? = null
+
+    /** Boot time the current session began, and whether its "GPS paused after a restart" alert was posted; engine thread. */
+    private var sessionBeganNs = 0L
+    private var gpsRestoreAlerted = false
 
     @Volatile
     private var activeRideId: String? = null
@@ -127,8 +144,8 @@ class RideRecordingService : Service() {
             Ipc.ACTION_START -> handleStart(intent)
             Ipc.ACTION_RESUME_UNFINISHED -> handleResumeUnfinished(intent)
             Ipc.ACTION_REFRESH -> if (activeRideId != null) startFg() else stopSelfIfIdle()
-            Ipc.ACTION_NOTIF_PAUSE -> engine.post { session?.pause() }
-            Ipc.ACTION_NOTIF_RESUME -> engine.post { session?.resume() }
+            Ipc.ACTION_NOTIF_PAUSE -> engine.post { guard.run("notif_pause") { session?.pause() } }
+            Ipc.ACTION_NOTIF_RESUME -> engine.post { guard.run("notif_resume") { session?.resume() } }
             null -> stickyRestart()
             else -> stopSelfIfIdle()
         }
@@ -149,7 +166,7 @@ class RideRecordingService : Service() {
     /** API 35 FGS timeout: `location` has none today; a future type change must not crash the ride. */
     override fun onTimeout(startId: Int, fgsType: Int) {
         diag("fgs_timeout", activeRideId, mapOf("type" to fgsType))
-        engine.post { stopRide(-1) }
+        engine.post { stopRideGuarded(-1) }
     }
 
     override fun onDestroy() {
@@ -161,6 +178,7 @@ class RideRecordingService : Service() {
             session = null
             obd?.shutdown()
             io.shutdown()
+            diagExecutor.shutdown() // queued lines are still written
         }
         engineThread.quitSafely()
         wake.release()
@@ -171,18 +189,8 @@ class RideRecordingService : Service() {
 
     // ------------------------------------------------------------------------------------------------ start / recovery
 
-    private fun preflight(): EngineException? {
-        if (!DeviceProbe.hasFineLocation(this)) {
-            return EngineException(ErrorCode.PERMISSION_DENIED, "precise location is not granted", mapOf("permission" to "location"))
-        }
-        if (!DeviceProbe.locationEnabled(this)) return EngineException(ErrorCode.LOCATION_DISABLED, "location (GPS) is switched off")
-        val sm = getSystemService(android.hardware.SensorManager::class.java)
-        if (sm?.getDefaultSensor(android.hardware.Sensor.TYPE_ACCELEROMETER) == null || sm.getDefaultSensor(android.hardware.Sensor.TYPE_GYROSCOPE) == null) {
-            return EngineException(ErrorCode.SENSOR_UNAVAILABLE, "this phone has no accelerometer or gyroscope")
-        }
-        if (freeBytes() < StorageBudget.CRITICAL_FREE_BYTES) return EngineException(ErrorCode.STORAGE_LOW, "less than 100 MB free")
-        return null
-    }
+    /** The same checks the UI module runs before `startForegroundService` (DeviceProbe.preflight); kept as a backstop. */
+    private fun preflight(): EngineException? = DeviceProbe.preflight(this)
 
     private fun handleStart(intent: Intent) {
         val reqId = intent.getIntExtra(Ipc.EXTRA_REQUEST_ID, -1)
@@ -235,6 +243,8 @@ class RideRecordingService : Service() {
 
     /** Common tail of start and recovery (engine thread): wake lock, sensors, timers, process summary. */
     private fun began(s: RideSession, h: SensorHub) {
+        sessionBeganNs = SystemClock.elapsedRealtimeNanos()
+        gpsRestoreAlerted = false
         wake.acquire(System.currentTimeMillis())
         if (!h.start()) s.condition(WarningCode.LOCATION_DISABLED, Severity.WARN, mapOf("reason" to "gnss_register_failed"))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -333,9 +343,12 @@ class RideRecordingService : Service() {
                     val restored = RideRecovery.restore(store, s.journal, s.recoveryBeforeIndex)
                     engine.post {
                         if (session !== s) return@post
-                        s.completeRecovery(restored)
-                        diag("recovery_done", s.rideId, mapOf("ms" to SystemClock.elapsedRealtime() - t0, "path" to path))
-                        replyOk(reqId, null)
+                        if (guard.run("complete_recovery") { s.completeRecovery(restored) }) {
+                            diag("recovery_done", s.rideId, mapOf("ms" to SystemClock.elapsedRealtime() - t0, "path" to path))
+                            replyOk(reqId, null)
+                        } else {
+                            replyError(reqId, EngineException(ErrorCode.INTERNAL, "could not restore the ride"))
+                        }
                     }
                 } catch (e: Throwable) {
                     diag("recovery_failed", s.rideId, mapOf("error" to e.toString()))
@@ -363,17 +376,46 @@ class RideRecordingService : Service() {
 
     // ------------------------------------------------------------------------------------------------ stop
 
-    /** Engine thread: flush sensors → close the last segment → analyse on `rb-finalize` → result.json → reply. */
+    /** [stopRide] that answers instead of crashing the process when something in the stop path throws. */
+    private fun stopRideGuarded(reqId: Int) {
+        if (!guard.run("stop") { stopRide(reqId) }) {
+            replyStop(EngineException(ErrorCode.INTERNAL, "the ride could not be stopped cleanly; it is kept as an unfinished ride"), reqId)
+        }
+    }
+
+    /** Answers every stop request waiting for the current stop (plus [extra]), with [error] or the ride id. */
+    private fun replyStop(error: EngineException?, extra: Int = -1, rideId: String? = null) {
+        val ids = (stopWaiters.orEmpty() + extra).filter { it >= 0 }.distinct()
+        stopWaiters = null
+        for (id in ids) if (error != null) replyError(id, error) else replyOk(id, J.obj("rideId" to rideId).toString())
+    }
+
+    /**
+     * Engine thread: flush sensors → close the last segment → analyse on `rb-finalize` → result.json → reply. A stop that
+     * arrives while one is already flushing or finalizing joins it and gets the same answer (no orphaned promise, no
+     * second flush that would replace the first one's continuation).
+     */
     private fun stopRide(reqId: Int) {
+        stopWaiters?.let {
+            it.add(reqId)
+            return
+        }
         val s = session
         if (s == null || (s.state != EngineState.RECORDING && s.state != EngineState.PAUSED)) {
             replyError(reqId, EngineException(ErrorCode.NOT_RECORDING, if (s?.state == EngineState.RECOVERING) "the ride is still resuming" else "no ride is being recorded"))
             return
         }
+        stopWaiters = mutableListOf(reqId)
         val h = hub
         val finishUp = finish@{
-            val stopped = s.stop() ?: run {
-                replyError(reqId, EngineException(ErrorCode.NOT_RECORDING, "no ride is being recorded"))
+            logHealth(s, "ride_health_at_stop")
+            val stopped = try {
+                s.stop()
+            } catch (e: Exception) {
+                guard.caught("stop_close", e)
+                null
+            } ?: run {
+                replyStop(EngineException(ErrorCode.NOT_RECORDING, "no ride is being recorded"))
                 return@finish
             }
             stopLoops()
@@ -382,17 +424,18 @@ class RideRecordingService : Service() {
             updateNotification(EngineState.FINALIZING)
             finalizer.execute {
                 val t0 = SystemClock.elapsedRealtime()
+                var error: EngineException? = null
                 try {
                     val f = RideRecovery.finish(stopped, store) { System.currentTimeMillis() }
                     diag("finish_done", f.rideId, mapOf("ms" to SystemClock.elapsedRealtime() - t0, "corners" to f.result.corners.size, "heapMb" to usedHeapMb()))
                     if (!stopped.selfTest) files.writeGnssLagPrior(f.result.extras.gnssSpeedLagS, f.rideId)
                     broadcast(Ipc.EVENT_FINISHED, J.obj("rideId" to f.rideId))
-                    replyOk(reqId, J.obj("rideId" to f.rideId).toString())
                 } catch (e: Throwable) {
                     diag("finish_failed", stopped.rideId, mapOf("error" to e.toString()))
-                    replyError(reqId, EngineException(ErrorCode.INTERNAL, "the ride was saved but could not be analysed: ${e.message}"))
+                    error = EngineException(ErrorCode.INTERNAL, "the ride was saved but could not be analysed: ${e.message}")
                 }
                 engine.post {
+                    replyStop(error, rideId = stopped.rideId)
                     activeRideId = null
                     host.emitState(RideStateEvent(stopped.rideId, EngineState.IDLE, EngineState.FINALIZING, StateReason.USER, System.currentTimeMillis()))
                     leaveForeground()
@@ -404,7 +447,12 @@ class RideRecordingService : Service() {
                 }
             }
         }
-        if (h != null) h.stop(500) { finishUp() } else finishUp()
+        val guardedFinish = {
+            if (!guard.run("stop_finish") { finishUp() }) {
+                replyStop(EngineException(ErrorCode.INTERNAL, "the ride could not be stopped cleanly; it is kept as an unfinished ride"))
+            }
+        }
+        if (h != null) h.stop(500) { guardedFinish() } else guardedFinish()
     }
 
     // ------------------------------------------------------------------------------------------------ foreground
@@ -452,7 +500,7 @@ class RideRecordingService : Service() {
     private val pollRunnable = object : Runnable {
         override fun run() {
             if (!loopsRunning) return
-            session?.poll(emit = liveClients.isNotEmpty())
+            guard.run("poll") { session?.poll(emit = liveClients.isNotEmpty()) }
             engine.postDelayed(this, 100)
         }
     }
@@ -462,11 +510,13 @@ class RideRecordingService : Service() {
             if (!loopsRunning) return
             tickCount++
             val s = session
-            s?.tick()
-            if (tickCount % 5 == 0L) updateNotification()
-            if (tickCount % 10 == 0L && s != null) checkEnvironment(s)
+            // Each step is guarded on its own: one failing step must neither kill the process nor skip the others.
+            guard.run("tick") { s?.tick() }
+            if (tickCount % 5 == 0L) guard.run("notification") { updateNotification() }
+            if (tickCount % 10 == 0L && s != null) guard.run("environment") { checkEnvironment(s) }
+            if (tickCount % 60 == 0L && s != null) guard.run("health_log") { logHealth(s, "sensor_health") }
             if (tickCount % 600 == 0L) diag("heap", s?.rideId, mapOf("usedMb" to usedHeapMb(), "maxMb" to Runtime.getRuntime().maxMemory() / MB))
-            wake.renewIfDue(System.currentTimeMillis())
+            guard.run("wakelock") { wake.renewIfDue(System.currentTimeMillis()) }
             engine.postDelayed(this, 1_000)
         }
     }
@@ -511,6 +561,45 @@ class RideRecordingService : Service() {
         val used = (rt.totalMemory() - rt.freeMemory()).toDouble() / rt.maxMemory()
         val mem = mapOf("usedMb" to usedHeapMb(), "maxMb" to rt.maxMemory() / MB)
         s.condition(WarningCode.LOW_MEMORY, if (used > 0.85) Severity.CRITICAL else if (used > 0.70) Severity.WARN else null, mem)
+        checkGnssAfterRestart(s)
+    }
+
+    /**
+     * After a sticky restart from the background, Android 14+ may run the FGS without location access (while-in-use
+     * rule, PHASE2_PLAN §6.1): the ride keeps recording motion, but no fix arrives and nothing on screen says why while
+     * the phone is in a pocket. If no fix came within [GPS_RESTORE_AFTER_NS] of such a restart, post one alert; tapping
+     * it opens the app, whose foreground REFRESH restarts the FGS with location (§1.9).
+     */
+    private fun checkGnssAfterRestart(s: RideSession) {
+        if (gpsRestoreAlerted || s.startPath != "STICKY" || s.state != EngineState.RECORDING) return
+        if (s.lastGnssFixTNs != null || SystemClock.elapsedRealtimeNanos() - sessionBeganNs < GPS_RESTORE_AFTER_NS) return
+        gpsRestoreAlerted = true
+        diag("gnss_missing_after_restart", s.rideId, mapOf("backgroundLocation" to hasBackgroundLocation()))
+        notif.alert(RideNotification.ID_GPS_RESTORE, "GPS paused after a restart", "Tap to open Ride Buddy and restore GPS. Motion is still being recorded.", "ride/live")
+    }
+
+    private fun hasBackgroundLocation(): Boolean =
+        checkSelfPermission(android.Manifest.permission.ACCESS_BACKGROUND_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    /**
+     * One `sensor_health` line per minute in `engine.log` (and one at stop): delivered IMU rates, lag, gaps, drops,
+     * battery and thermal state, so a field ride's debug bundle shows rate, latency and drain over time (PHASE2_PLAN §5.2–§5.3).
+     */
+    private fun logHealth(s: RideSession, event: String) {
+        try {
+            val (pct, charging) = DeviceProbe.batteryState(this)
+            val pm = getSystemService(PowerManager::class.java)
+            diag(
+                event, s.rideId,
+                s.healthSnapshot() + mapOf(
+                    "state" to s.state.name, "batteryPct" to pct, "charging" to charging, "thermal" to (pm?.currentThermalStatus ?: -1),
+                    "powerSave" to (pm?.isPowerSaveMode ?: false), "interactive" to (pm?.isInteractive ?: true), "liveClients" to liveClients.size,
+                    "heapMb" to usedHeapMb(), "exceptions" to guard.total, "wakeLockHeld" to wake.held,
+                ),
+            )
+        } catch (e: Exception) {
+            // diagnostics only
+        }
     }
 
     private fun usedHeapMb(): Long = Runtime.getRuntime().let { (it.totalMemory() - it.freeMemory()) / MB }
@@ -525,35 +614,35 @@ class RideRecordingService : Service() {
 
     private val sink = object : SensorHub.Sink {
         override fun onAccel(s: AccelSample) {
-            session?.onAccel(s)
+            guard.run("accel") { session?.onAccel(s) }
         }
 
         override fun onGyro(s: GyroSample) {
-            session?.onGyro(s)
+            guard.run("gyro") { session?.onGyro(s) }
         }
 
         override fun onGnss(f: GnssFix) {
-            session?.onGnss(f)
+            guard.run("gnss") { session?.onGnss(f) }
         }
 
         override fun onBaro(s: BaroSample) {
-            session?.onBaro(s)
+            guard.run("baro") { session?.onBaro(s) }
         }
 
         override fun onAttitude(s: AttitudeSample) {
-            session?.onAttitude(s)
+            guard.run("attitude") { session?.onAttitude(s) }
         }
 
         override fun onAccuracy(e: SensorAccuracyEvent) {
-            session?.onAccuracy(e)
+            guard.run("accuracy") { session?.onAccuracy(e) }
         }
 
         override fun onGnssStatus(fields: Map<String, Any?>) {
-            session?.event("gnss_status", fields)
+            guard.run("gnss_status") { session?.event("gnss_status", fields) }
         }
 
         override fun onProviderEnabled(enabled: Boolean) {
-            session?.condition(WarningCode.LOCATION_DISABLED, if (enabled) null else Severity.WARN)
+            guard.run("provider") { session?.condition(WarningCode.LOCATION_DISABLED, if (enabled) null else Severity.WARN) }
         }
 
         override fun log(event: String, fields: Map<String, Any?>) = diag(event, activeRideId, fields)
@@ -580,15 +669,31 @@ class RideRecordingService : Service() {
         override fun log(rideId: String?, event: String, fields: Map<String, Any?>) = diag(event, rideId, fields)
     }
 
+    /**
+     * One diagnostics line: built on the caller's thread (exact time), appended on `rb-diag` (file appends, and the 1 MB
+     * trim of `diagnostics.log`, must not stall `rb-engine`). Never throws.
+     */
     private fun diag(event: String, rideId: String?, fields: Map<String, Any?>) {
-        val line = EngineFiles.line(System.currentTimeMillis(), "engine", event, rideId, fields)
-        files.appendDiagnostic(line)
-        if (rideId != null && rideId != PENDING_ID && Uuid7.isValid(rideId)) store.appendLog(rideId, line)
+        val line = try {
+            EngineFiles.line(System.currentTimeMillis(), "engine", event, rideId, fields)
+        } catch (e: Exception) {
+            EngineFiles.line(System.currentTimeMillis(), "engine", event, rideId, mapOf("diagError" to e.toString()))
+        }
+        val perRide = rideId != null && rideId != PENDING_ID && Uuid7.isValid(rideId)
+        val write = Runnable {
+            files.appendDiagnostic(line)
+            if (perRide) store.appendLog(rideId!!, line)
+        }
+        try {
+            diagExecutor.execute(write)
+        } catch (e: RejectedExecutionException) {
+            write.run() // service shutting down: write in place
+        }
     }
 
     private fun onIoError(what: String, t: Throwable) {
         diag("io_error", activeRideId, mapOf("what" to what, "error" to t.toString()))
-        engine.post { session?.warnOnce(WarningCode.WRITE_FAILED, Severity.CRITICAL, mapOf("error" to (t.message ?: t.javaClass.simpleName))) }
+        engine.post { guard.run("io_error") { session?.warnOnce(WarningCode.WRITE_FAILED, Severity.CRITICAL, mapOf("error" to (t.message ?: t.javaClass.simpleName))) } }
     }
 
     private fun logExitReasons() {
@@ -701,7 +806,7 @@ class RideRecordingService : Service() {
 
     private fun obdManager(): ObdManager = obd ?: ObdManager(
         this, { files.obdEnabled() },
-        onSample = { sample -> engine.post { session?.onObd(sample) } },
+        onSample = { sample -> engine.post { guard.run("obd") { session?.onObd(sample) } } },
         onStatus = { status -> broadcast(Ipc.EVENT_OBD, status) },
         log = { m -> diag("obd", activeRideId, mapOf("message" to m)) },
     ).also { obd = it }
@@ -716,7 +821,7 @@ class RideRecordingService : Service() {
                 if (session?.resume() != true) throw EngineException(ErrorCode.NOT_RECORDING, "no paused ride")
                 null
             }
-            Ipc.OP_STOP -> engine.post { stopRide(id) }
+            Ipc.OP_STOP -> engine.post { stopRideGuarded(id) }
             Ipc.OP_ACTIVE -> answer(id, onEngine) { session?.takeIf { it.isActive }?.activeRideJson()?.toString() }
             Ipc.OP_STATE -> replyOk(id, engineState.name)
             Ipc.OP_LIVE_RATE -> answer(id, onEngine) {
@@ -791,7 +896,7 @@ class RideRecordingService : Service() {
             Ipc.OP_OBD_STATUS -> answer(id, onBackground) { obdManager().status().toString() }
             Ipc.OP_OBD_DTCS -> answer(id, onBackground) {
                 val (stored, pending) = obdManager().readDtcs()
-                engine.post { session?.onDtcs(stored) }
+                engine.post { guard.run("dtcs") { session?.onDtcs(stored) } }
                 J.obj("stored" to stored, "pending" to pending).toString()
             }
             else -> replyError(id, EngineException(ErrorCode.INVALID_ARGUMENT, "unknown operation $op"))
@@ -803,5 +908,8 @@ class RideRecordingService : Service() {
 
         /** Marks "a start is being processed" between the intent and the session (blocks a second start). */
         private const val PENDING_ID = "pending"
+
+        /** No fix this long after a sticky restart → the "GPS paused after a restart" alert. */
+        private const val GPS_RESTORE_AFTER_NS = 30_000_000_000L
     }
 }

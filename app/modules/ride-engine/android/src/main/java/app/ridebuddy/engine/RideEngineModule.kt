@@ -30,6 +30,7 @@ import app.ridebuddy.engine.record.AtomicFile
 import app.ridebuddy.engine.record.EngineFiles
 import app.ridebuddy.engine.record.JournalState
 import app.ridebuddy.engine.record.RideStore
+import app.ridebuddy.engine.session.RideRecovery
 import expo.modules.interfaces.permissions.PermissionsResponse
 import expo.modules.interfaces.permissions.PermissionsStatus
 import expo.modules.kotlin.exception.CodedException
@@ -163,7 +164,24 @@ class RideEngineModule : Module() {
         // Back in the foreground during a ride: restart the FGS from the visible app (restores while-in-use location
         // after a sticky restart from the background, PHASE2_PLAN §1.9).
         OnActivityEntersForeground {
-            if (client?.isConnected == true) client?.startIntent(Ipc.ACTION_REFRESH)
+            val c = client
+            if (c?.isConnected == true) {
+                c.startIntent(Ipc.ACTION_REFRESH)
+            } else {
+                // Not bound (e.g. the UI process was started by tapping "GPS paused after a restart"): an open journal
+                // means the engine may be recording from a background restart without location, and only a start from
+                // the visible app restores it. Checked off the main thread (it reads the ride journals).
+                val ctx = appContext.reactContext?.applicationContext
+                if (ctx != null) {
+                    Thread({
+                        try {
+                            if (mayBeActive()) ctx.startService(Intent(ctx, app.ridebuddy.engine.service.RideRecordingService::class.java).setAction(Ipc.ACTION_REFRESH))
+                        } catch (e: Exception) {
+                            // background start not allowed or no context: nothing to refresh
+                        }
+                    }, "rb-refresh").start()
+                }
+            }
         }
 
         AsyncFunction("getCapabilities") Coroutine { -> guard { DeviceProbe.capabilities(context).toString() } }
@@ -196,6 +214,7 @@ class RideEngineModule : Module() {
             guard {
                 StartRideOptions.fromJson(optionsJson) // fail fast on bad input
                 requireVisible()
+                DeviceProbe.preflight(context)?.let { throw it } // before startForegroundService (audit-engine E5)
                 client().startAndAwait(Ipc.ACTION_START, Bundle().apply { putString(Ipc.EXTRA_OPTIONS, optionsJson) })
                     ?: throw EngineException(ErrorCode.INTERNAL, "the engine did not return a ride id")
             }
@@ -253,6 +272,12 @@ class RideEngineModule : Module() {
         AsyncFunction("resumeUnfinishedRide") Coroutine { id: String ->
             guard {
                 requireVisible()
+                DeviceProbe.preflight(context)?.let { throw it } // before startForegroundService (audit-engine E5)
+                val j = store.readJournal(rideId(id))?.takeIf { it.isOpen } ?: throw EngineException(ErrorCode.NOT_FOUND, "no unfinished ride $id")
+                val u = RideRecovery.unfinished(j, store, DeviceProbe.bootCount(context), System.currentTimeMillis())
+                if (u["canResume"]?.toString() != "true") {
+                    throw EngineException(ErrorCode.INVALID_ARGUMENT, "this ride can no longer be resumed; finish it instead")
+                }
                 client().startAndAwait(Ipc.ACTION_RESUME_UNFINISHED, Bundle().apply { putString(Ipc.EXTRA_RIDE_ID, rideId(id)) }, Ipc.LONG_TIMEOUT_MS)
                 Unit
             }
