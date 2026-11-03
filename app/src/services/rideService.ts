@@ -5,7 +5,7 @@ import type { RideRepository } from '@/data/repositories/rideRepository';
 import type { StyleProfileRepository } from '@/data/repositories/styleProfileRepository';
 import type { FeatureFlagService } from '@/data/flags';
 import type { SettingsRepository } from '@/data/settings';
-import { engineErrorCode, type RideEngineApi, type RideResult, type StartRideOptions } from '@/engine/types';
+import { engineErrorCode, type RideEngineApi, type RideResult, type SameRoadResult, type StartRideOptions } from '@/engine/types';
 
 import type { SyncService } from './seams';
 
@@ -34,6 +34,13 @@ export interface RideService {
   reanalyze(rideId: string): Promise<void>;
   deleteRide(rideId: string): Promise<void>;
   recomputeRolling(): Promise<void>;
+  /**
+   * v1.9 same road (CONTRACTS §5.6) against the rider's own earlier rides whose route bbox overlaps, newest first,
+   * at most 50, self-checks excluded. Never on the stop path: the summary asks for it lazily. The stored JSON is
+   * handed to the engine as text (no parse in JS). null when there is nothing to compare (no route, self-check, or no
+   * earlier ride nearby).
+   */
+  compareSameRoad(rideId: string): Promise<SameRoadResult | null>;
   /**
    * Recomputes the rolling profiles when they were last computed on an earlier local day, so "last 30 days" never
    * describes rides that have aged out of the window (audit M7). Returns true when it recomputed.
@@ -228,6 +235,12 @@ export function createRideService(deps: {
       else await deps.profiles.clearRolling('ROLLING_30D');
       if (allTime) await deps.profiles.saveRolling(allTime);
       else await deps.profiles.clearRolling('ALL_TIME');
+    },
+
+    async compareSameRoad(rideId) {
+      const inputs = await deps.rides.getSameRoadInputs(rideId);
+      if (!inputs || inputs.previous.length === 0) return null;
+      return deps.engine().compareSameRoad(inputs.current, inputs.previous);
     },
 
     async refreshRollingIfStale() {

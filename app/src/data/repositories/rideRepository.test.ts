@@ -25,7 +25,9 @@ describe('RideRepository', () => {
     expect(await count(db, 'riding_style_profiles')).toBe(1);
     const back = await rides.getRide(r.summary.rideId);
     expect(back?.summary).toEqual(r.summary);
-    expect(back?.extras).toEqual(r.extras);
+    // Traces live in ride_corner_traces (migration 3), never in rides.extras.
+    const { cornerTraces: _traces, ...storedExtras } = r.extras;
+    expect(back?.extras).toEqual(storedExtras);
     expect(back?.routeGeoJson).toEqual(r.routeGeoJson);
     expect(await rides.getCorners(r.summary.rideId)).toEqual(r.corners);
     expect(await profiles.getRideProfile(r.summary.rideId)).toEqual(r.style);

@@ -10,6 +10,8 @@ import type {
   RideEngineEvents,
   RideResult,
   RidingStyleProfile,
+  SameRoadResult,
+  SameRoadRideInput,
   StartRideOptions,
   UnfinishedRide,
 } from '@/engine/types';
@@ -51,6 +53,8 @@ export class FakeRideEngine implements RideEngineApi {
     charging: false,
     rom: { family: 'HYPEROS', name: 'Xiaomi HyperOS', version: 'OS2.0.1' },
   };
+  /** Reply of `compareSameRoad`; null → an empty comparison for the current ride. */
+  sameRoad: SameRoadResult | null = null;
   failNext: Partial<Record<keyof RideEngineApi, EngineErrorCode>> = {};
   private listeners = new Map<string, Set<Listener>>();
 
@@ -203,6 +207,12 @@ export class FakeRideEngine implements RideEngineApi {
   }
   aggregateStyleProfiles(entries: { endedAtUtcMs: number; profileJson: string }[], nowUtcMs: number) {
     return this.call('aggregateStyleProfiles', [entries, nowUtcMs], () => this.rolling);
+  }
+  compareSameRoad(current: SameRoadRideInput, previous: SameRoadRideInput[]) {
+    return this.call('compareSameRoad', [current, previous], () => {
+      const cur = typeof current === 'string' ? (JSON.parse(current) as { summary: { rideId: string } }) : current;
+      return this.sameRoad ?? { schemaVersion: 1 as const, rideId: cur.summary.rideId, comparedRideCount: previous.length, runs: [] };
+    });
   }
   listRawRides() {
     return this.call('listRawRides', [], () => []);

@@ -87,6 +87,29 @@ export function useCorners(id: string | undefined) {
   return useQuery({ queryKey: qk.corners(id ?? ''), queryFn: () => rides.getCorners(id ?? ''), enabled: id !== undefined });
 }
 
+/** One corner's trace for the replay view (the only reader of `ride_corner_traces`). */
+export function useCornerTrace(rideId: string | undefined, cornerIndex: number | undefined, enabled: boolean) {
+  const { rides } = useServices();
+  return useQuery({
+    queryKey: qk.cornerTrace(rideId ?? '', cornerIndex ?? -1),
+    queryFn: () => rides.getCornerTrace(rideId ?? '', cornerIndex ?? -1),
+    enabled: enabled && rideId !== undefined && cornerIndex !== undefined,
+  });
+}
+
+/**
+ * v1.9 same road (CONTRACTS §5.6). Lazy: only when the caller enables it (flag on, the summary has rendered), never
+ * on the stop path; the engine runs it on a background thread. Cached until a ride changes.
+ */
+export function useSameRoad(rideId: string | undefined, enabled: boolean) {
+  const { rideService } = useServices();
+  return useQuery({
+    queryKey: qk.sameRoad(rideId ?? ''),
+    queryFn: () => rideService.compareSameRoad(rideId ?? ''),
+    enabled: enabled && rideId !== undefined,
+  });
+}
+
 export function useRideProfile(id: string | undefined) {
   const { profiles } = useServices();
   return useQuery({ queryKey: qk.rideProfile(id ?? ''), queryFn: () => profiles.getRideProfile(id ?? ''), enabled: id !== undefined });

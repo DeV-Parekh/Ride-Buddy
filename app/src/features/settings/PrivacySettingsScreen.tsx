@@ -116,7 +116,7 @@ export default function PrivacySettingsScreen() {
         </Text>
       </Card>
       <Card title="Export my data">
-        <Text tone="text2">A JSON file with all your rides, analysis, bikes, consents and settings. Raw sensor files are exported per ride (Debug recordings).</Text>
+        <Text tone="text2">A JSON file with all your rides, analysis, bikes, consents and settings. Raw sensor files are exported per ride (Debug recordings). Corner replay traces are left out (re-analysing a ride recreates them).</Text>
         <Button label="Export and share" icon="export-variant" busy={busy} onPress={() => void exportData()} testID="export-data" />
       </Card>
       <Card title="Delete all data">

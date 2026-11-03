@@ -55,6 +55,7 @@ export function RootNavigator() {
           <Stack.Screen name="ride/[rideId]/corners" options={{ title: 'Corners' }} />
           <Stack.Screen name="ride/[rideId]/corner/[index]" options={{ title: 'Corner' }} />
           <Stack.Screen name="ride/[rideId]/map" options={{ title: 'Route' }} />
+          <Stack.Screen name="ride/[rideId]/same-road" options={{ title: 'Same road' }} />
           <Stack.Screen name="ride/[rideId]/journal" options={{ title: 'Journal' }} />
           <Stack.Screen name="ride/[rideId]/share" options={{ title: 'Share card' }} />
           <Stack.Screen name="garage/[bikeId]/fuel" options={{ title: 'Fuel & mileage' }} />

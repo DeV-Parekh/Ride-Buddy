@@ -1,6 +1,7 @@
 import type { Db } from '../db';
 import { up as m001 } from './001_initial';
 import { up as m002 } from './002_garage_journal';
+import { up as m003 } from './003_corner_traces';
 
 export interface Migration {
   version: number;
@@ -12,6 +13,7 @@ export interface Migration {
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, name: 'initial', up: m001 },
   { version: 2, name: 'garage_journal', up: m002 },
+  { version: 3, name: 'corner_traces', up: m003 },
 ];
 
 export const LATEST_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;

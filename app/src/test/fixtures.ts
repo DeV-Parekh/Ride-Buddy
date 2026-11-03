@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import type { Corner, RideExtras, RideResult, RideSummary, RidingStyleProfile, RouteGeoJson } from '@/engine/types';
+import type { Corner, RideExtras, RideResult, RideSummary, RidingStyleProfile, RouteGeoJson, SameRoadResult } from '@/engine/types';
 
 /** `docs/fixtures/core-payloads.v1.json`: real core output (CONTRACTS v1.6), shared by core, DB and app tests. */
 interface FixtureFile {
@@ -47,6 +47,9 @@ function extrasFor(p: FixtureFile['rides'][number]['payload']): RideExtras {
     route,
     gnssSpeedLagS: 0.3,
     crashRejections: 0,
+    cornerTraces: [],
+    cornerTracesTruncated: false,
+    analysisNotes: [],
   };
 }
 
@@ -74,4 +77,26 @@ export function fixtureRolling(scope: 'ROLLING_30D' | 'ALL_TIME'): RidingStylePr
   const p = loadFixture().rollingProfiles.find((x) => x.scope === scope);
   if (!p) throw new Error(`rolling ${scope} not in fixture`);
   return JSON.parse(JSON.stringify(p)) as RidingStyleProfile;
+}
+
+/**
+ * The engine package's fixture (`modules/ride-engine/src/__tests__/fixtures/engine-payloads.json`, core 0.3.0 output
+ * through the engine): a v1.9 `RideResult` with light, climbs and 9 corner traces, and a `compareSameRoad` reply for
+ * two simulated runs of one road. Read-only here; the engine team regenerates it.
+ */
+export const ENGINE_FIXTURE_PATH = path.resolve(__dirname, '../../modules/ride-engine/src/__tests__/fixtures/engine-payloads.json');
+
+interface EngineFixtureFile {
+  rideResult: RideResult & { selfTest?: boolean };
+  sameRoad: SameRoadResult;
+}
+
+let engineCache: EngineFixtureFile | null = null;
+
+/** Deep copies, so tests may mutate them. */
+export function engineFixture(): { rideResult: RideResult; sameRoad: SameRoadResult } {
+  engineCache ??= JSON.parse(fs.readFileSync(ENGINE_FIXTURE_PATH, 'utf8')) as EngineFixtureFile;
+  const copy = JSON.parse(JSON.stringify(engineCache)) as EngineFixtureFile;
+  delete copy.rideResult.selfTest;
+  return { rideResult: copy.rideResult, sameRoad: copy.sameRoad };
 }

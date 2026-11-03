@@ -1,4 +1,4 @@
-import type { Confidence, Corner, MeasuredValue, Placement, RideExtras, RideResult, RideSummary, RouteGeoJson } from '@/engine/types';
+import type { Confidence, Corner, CornerTrace, MeasuredValue, Placement, RideResult, RideSummary, RouteGeoJson, StoredRideExtras } from '@/engine/types';
 import { minConfidence } from '@/format/confidence';
 import { localParts } from '@/format/time';
 
@@ -14,8 +14,37 @@ export interface RideRecord {
   rawState: 'ON_DEVICE' | 'DELETED';
   createdAt: string;
   summary: RideSummary;
-  extras: RideExtras | null;
+  /** Without the corner traces (they live in `ride_corner_traces`, read by the replay only). */
+  extras: StoredRideExtras | null;
   routeGeoJson: RouteGeoJson | null;
+}
+
+/**
+ * Trace retention (migration 3). Traces are the only large local analysis (≈ 2.4 KB per corner, ≤ 1.5 MB per ride,
+ * CONTRACTS §5.5). The newest `TRACE_KEEP_RIDES` rides by start time keep them, and the kept total never exceeds
+ * `TRACE_KEEP_BYTES` (newest first). The ride just saved or re-analysed always keeps its traces. A pruned trace keeps
+ * its row with `trace = NULL`, so the replay can say it is no longer kept (re-analyse brings it back).
+ */
+export const TRACE_KEEP_RIDES = 50;
+export const TRACE_KEEP_BYTES = 32_000_000;
+
+/** One corner's trace as the replay reads it. */
+export type CornerTraceLookup =
+  | { status: 'ok'; trace: CornerTrace }
+  | { status: 'pruned' }
+  /** No trace stored: older core, the trace budget ran out (`extras.cornerTracesTruncated`) or the analysis failed. */
+  | { status: 'missing' };
+
+export interface CornerTraceSet {
+  traces: CornerTrace[];
+  prunedCornerIndexes: number[];
+}
+
+/** Inputs for `compareSameRoad` (CONTRACTS §5.6), built in SQL from the stored JSON columns without parsing them. */
+export interface SameRoadInputs {
+  current: string;
+  /** Earlier own rides whose route bbox overlaps this one, newest first, at most 50; self-checks excluded. */
+  previous: string[];
 }
 
 export interface RideListItem {
@@ -98,6 +127,14 @@ export interface RideRepository {
   getRide(id: string): Promise<RideRecord | null>;
   listRides(q: RideListQuery): Promise<RidePage>;
   getCorners(id: string): Promise<Corner[]>;
+  /** All stored traces of a ride (replay/export tools only; never on the summary path). */
+  getCornerTraces(id: string): Promise<CornerTraceSet>;
+  /** One corner's trace, for the replay view. */
+  getCornerTrace(id: string, cornerIndex: number): Promise<CornerTraceLookup>;
+  /** Prunes traces beyond the retention rule; `keepRideId` always keeps its traces. Returns the rides pruned. */
+  pruneCornerTraces(keepRideId: string | null): Promise<number>;
+  /** null when the ride is unknown, a self-check, or has no route. */
+  getSameRoadInputs(id: string, max?: number): Promise<SameRoadInputs | null>;
   setTitle(id: string, title: string | null): Promise<void>;
   setBike(id: string, bikeId: string | null): Promise<void>;
   setRawState(id: string, state: 'ON_DEVICE' | 'DELETED'): Promise<void>;
@@ -255,7 +292,66 @@ function nextBucket(start: string, bucket: 'week' | 'month'): string {
   return d.toISOString().slice(0, 10);
 }
 
-export function createRideRepository(db: Db): RideRepository {
+/** `compareSameRoad` keeps the newest 50 previous rides (CONTRACTS §5.6). */
+export const SAME_ROAD_MAX_PREVIOUS = 50;
+const SAME_ROAD_BBOX_MARGIN_M = 60;
+/** `{"summary":…,"corners":[…]}` from the stored JSON text, concatenated by SQLite (no JSON parse in JS). */
+const SAME_ROAD_INPUT_SQL = `'{"summary":' || r.summary || ',"corners":' || COALESCE(c.corners, '[]') || '}'`;
+
+/** `rides.extras` without the traces; older results without the v1.9 keys pass through unchanged. */
+function storedExtras<T extends { cornerTraces?: unknown }>(e: T): Omit<T, 'cornerTraces'> {
+  const { cornerTraces: _omit, ...rest } = e;
+  return rest;
+}
+
+const TRACE_ROWS_PER_INSERT = 100;
+
+async function insertTraces(t: Db, rideId: string, traces: readonly CornerTrace[], now: string): Promise<void> {
+  const seen = new Set<number>();
+  const rows: (string | number | null)[][] = [];
+  for (const tr of traces) {
+    if (seen.has(tr.cornerIndex)) continue; // one trace per corner; core never repeats one
+    seen.add(tr.cornerIndex);
+    const json = JSON.stringify(tr);
+    rows.push([rideId, tr.cornerIndex, json, tr.confidence.length, json.length, now]);
+  }
+  for (let i = 0; i < rows.length; i += TRACE_ROWS_PER_INSERT) {
+    const batch = rows.slice(i, i + TRACE_ROWS_PER_INSERT);
+    await t.run(
+      `INSERT INTO ride_corner_traces (ride_id, corner_index, schema_version, trace, sample_count, bytes, pruned_at, created_at) VALUES ${batch.map(() => '(?, ?, 1, ?, ?, ?, NULL, ?)').join(', ')}`,
+      batch.flat(),
+    );
+  }
+}
+
+/** The retention rule (see `TRACE_KEEP_RIDES`). Returns the number of rides whose traces were pruned. */
+async function pruneTraces(t: Db, keepRideId: string | null, now: string, limits: TraceLimits): Promise<number> {
+  const victims = await t.all<{ ride_id: string }>(
+    `WITH per_ride AS (
+       SELECT tr.ride_id, SUM(tr.bytes) AS bytes, r.started_at
+       FROM ride_corner_traces tr JOIN rides r ON r.id = tr.ride_id
+       WHERE tr.trace IS NOT NULL GROUP BY tr.ride_id),
+     ranked AS (
+       SELECT ride_id,
+         ROW_NUMBER() OVER (ORDER BY started_at DESC, ride_id DESC) AS n,
+         SUM(bytes) OVER (ORDER BY started_at DESC, ride_id DESC ROWS UNBOUNDED PRECEDING) AS cum
+       FROM per_ride)
+     SELECT ride_id FROM ranked WHERE (n > ? OR cum > ?) AND ride_id IS NOT ?`,
+    [limits.keepRides, limits.keepBytes, keepRideId],
+  );
+  for (const v of victims) {
+    await t.run('UPDATE ride_corner_traces SET trace = NULL, pruned_at = ? WHERE ride_id = ? AND trace IS NOT NULL', [now, v.ride_id]);
+  }
+  return victims.length;
+}
+
+export interface TraceLimits {
+  keepRides: number;
+  keepBytes: number;
+}
+
+export function createRideRepository(db: Db, opts: { traceLimits?: TraceLimits } = {}): RideRepository {
+  const limits = opts.traceLimits ?? { keepRides: TRACE_KEEP_RIDES, keepBytes: TRACE_KEEP_BYTES };
   const repo: RideRepository = {
     async saveRideResult(r, meta) {
       const s = r.summary;
@@ -270,8 +366,13 @@ export function createRideRepository(db: Db): RideRepository {
            ON CONFLICT(id) DO UPDATE SET summary = excluded.summary, route_geojson = excluded.route_geojson, extras = excluded.extras,
              bike_id = COALESCE(rides.bike_id, excluded.bike_id), updated_at = excluded.updated_at,
              sync_state = CASE WHEN rides.sync_state = 'SYNCED' THEN 'PENDING' ELSE rides.sync_state END`,
-          [s.rideId, bikeId, s.groupRideId, JSON.stringify(s), r.routeGeoJson ? JSON.stringify(r.routeGeoJson) : null, JSON.stringify(r.extras), bool(meta.isSelfTest), now, now],
+          [s.rideId, bikeId, s.groupRideId, JSON.stringify(s), r.routeGeoJson ? JSON.stringify(r.routeGeoJson) : null, JSON.stringify(storedExtras(r.extras)), bool(meta.isSelfTest), now, now],
         );
+        // Same transaction: a re-analysis replaces every trace of the ride, and a failed save leaves none behind.
+        await t.run('DELETE FROM ride_corner_traces WHERE ride_id = ?', [s.rideId]);
+        // Results from engines before v1.9 (tests, an old outbox) have no traces at all.
+        await insertTraces(t, s.rideId, (r.extras as Partial<typeof r.extras>).cornerTraces ?? [], now);
+        await pruneTraces(t, s.rideId, now, limits);
         await t.run(
           `INSERT INTO ride_corners (ride_id, schema_version, corners, corner_count) VALUES (?, 1, ?, ?)
            ON CONFLICT(ride_id) DO UPDATE SET corners = excluded.corners, corner_count = excluded.corner_count, schema_version = excluded.schema_version`,
@@ -299,7 +400,7 @@ export function createRideRepository(db: Db): RideRepository {
         rawState: row.raw_state,
         createdAt: row.created_at,
         summary: JSON.parse(row.summary) as RideSummary,
-        extras: row.extras ? (JSON.parse(row.extras) as RideExtras) : null,
+        extras: row.extras ? storedExtras(JSON.parse(row.extras) as StoredRideExtras & { cornerTraces?: unknown }) : null,
         routeGeoJson: row.route_geojson ? (JSON.parse(row.route_geojson) as RouteGeoJson) : null,
       };
     },
@@ -356,6 +457,55 @@ export function createRideRepository(db: Db): RideRepository {
       return row ? (JSON.parse(row.corners) as Corner[]) : [];
     },
 
+    async getCornerTraces(id) {
+      const rows = await db.all<{ corner_index: number; trace: string | null }>(
+        'SELECT corner_index, trace FROM ride_corner_traces WHERE ride_id = ? ORDER BY corner_index',
+        [id],
+      );
+      const traces: CornerTrace[] = [];
+      const pruned: number[] = [];
+      for (const row of rows) {
+        if (row.trace === null) pruned.push(row.corner_index);
+        else traces.push(JSON.parse(row.trace) as CornerTrace);
+      }
+      return { traces, prunedCornerIndexes: pruned };
+    },
+
+    async getCornerTrace(id, cornerIndex) {
+      const row = await db.first<{ trace: string | null }>('SELECT trace FROM ride_corner_traces WHERE ride_id = ? AND corner_index = ?', [id, cornerIndex]);
+      if (!row) return { status: 'missing' };
+      if (row.trace === null) return { status: 'pruned' };
+      return { status: 'ok', trace: JSON.parse(row.trace) as CornerTrace };
+    },
+
+    pruneCornerTraces(keepRideId) {
+      return db.tx((t) => pruneTraces(t, keepRideId, nowIso(), limits));
+    },
+
+    async getSameRoadInputs(id, max = SAME_ROAD_MAX_PREVIOUS) {
+      const cur = await db.first<{ input: string; started_at: string; is_self_test: number; min_lat: number | null; max_lat: number | null; min_lon: number | null; max_lon: number | null }>(
+        `SELECT ${SAME_ROAD_INPUT_SQL} AS input, r.started_at, r.is_self_test,
+           json_extract(r.summary,'$.route.bbox.minLat') AS min_lat, json_extract(r.summary,'$.route.bbox.maxLat') AS max_lat,
+           json_extract(r.summary,'$.route.bbox.minLon') AS min_lon, json_extract(r.summary,'$.route.bbox.maxLon') AS max_lon
+         FROM rides r LEFT JOIN ride_corners c ON c.ride_id = r.id WHERE r.id = ? AND r.deleted_at IS NULL`,
+        [id],
+      );
+      if (!cur || cur.is_self_test === 1 || cur.min_lat == null || cur.max_lat == null || cur.min_lon == null || cur.max_lon == null) return null;
+      // Road matching pairs points within 30 m (CONTRACTS §5.6), so a bbox grown by ~60 m loses no candidate.
+      const dLat = SAME_ROAD_BBOX_MARGIN_M / 111_320;
+      const dLon = dLat / Math.max(0.1, Math.cos((((cur.min_lat + cur.max_lat) / 2) * Math.PI) / 180));
+      const limit = Math.max(1, Math.min(SAME_ROAD_MAX_PREVIOUS, Math.trunc(max)));
+      const rows = await db.all<{ input: string }>(
+        `SELECT ${SAME_ROAD_INPUT_SQL} AS input FROM rides r LEFT JOIN ride_corners c ON c.ride_id = r.id
+         WHERE r.deleted_at IS NULL AND r.is_self_test = 0 AND r.id <> ? AND r.started_at < ?
+           AND json_extract(r.summary,'$.route.bbox.maxLat') >= ? AND json_extract(r.summary,'$.route.bbox.minLat') <= ?
+           AND json_extract(r.summary,'$.route.bbox.maxLon') >= ? AND json_extract(r.summary,'$.route.bbox.minLon') <= ?
+         ORDER BY r.started_at DESC, r.id DESC LIMIT ?`,
+        [id, cur.started_at, cur.min_lat - dLat, cur.max_lat + dLat, cur.min_lon - dLon, cur.max_lon + dLon, limit],
+      );
+      return { current: cur.input, previous: rows.map((r) => r.input) };
+    },
+
     async setTitle(id, title) {
       const t = title?.trim() ?? '';
       await db.run('UPDATE rides SET title = ?, updated_at = ? WHERE id = ?', [t === '' ? null : t.slice(0, 80), nowIso(), id]);
@@ -380,6 +530,8 @@ export function createRideRepository(db: Db): RideRepository {
           // Phase 3: a synced ride becomes a tombstone until the remote delete succeeds.
           const now = nowIso();
           await t.run("UPDATE rides SET deleted_at = ?, updated_at = ?, sync_state = 'PENDING' WHERE id = ?", [now, now, id]);
+          // Traces are local only and never synced: nothing waits for them.
+          await t.run('DELETE FROM ride_corner_traces WHERE ride_id = ?', [id]);
         }
       });
     },

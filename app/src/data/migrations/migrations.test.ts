@@ -2,6 +2,7 @@ import { createTestDb } from '@/test/betterSqliteDb';
 import { fixtureRideResult } from '@/test/fixtures';
 
 import { createRideRepository } from '../repositories/rideRepository';
+import { insertRideAsOlderBuild } from '@/test/olderBuild';
 import { DowngradeError, getUserVersion, LATEST_VERSION, migrate, MIGRATIONS, type Migration } from './index';
 
 describe('migrations', () => {
@@ -20,6 +21,7 @@ describe('migrations', () => {
       'maintenance_events',
       'maintenance_items',
       'odometer_readings',
+      'ride_corner_traces',
       'ride_corners',
       'ride_journal',
       'ride_photos',
@@ -88,9 +90,9 @@ describe('migrations', () => {
     const v1 = MIGRATIONS.filter((m) => m.version === 1);
     await migrate(db, v1);
     const r = fixtureRideResult('pocket-twisty');
-    await createRideRepository(db).saveRideResult(r, { bikeId: null, isSelfTest: false });
+    await insertRideAsOlderBuild(db, r);
     await db.run("INSERT INTO bikes (id, make, model, is_default, created_at, updated_at) VALUES ('b1', 'RE', 'Guerrilla 450', 1, 'x', 'x')");
-    expect(await migrate(db)).toEqual([2]);
+    expect(await migrate(db, MIGRATIONS.filter((m) => m.version <= 2))).toEqual([2]);
     expect((await db.first<{ n: number }>('SELECT COUNT(*) AS n FROM rides'))?.n).toBe(1);
     await db.run("INSERT INTO fuel_logs (id, bike_id, filled_at, litres, is_full, created_at, updated_at) VALUES ('f1', 'b1', '2026-11-01T00:00:00.000Z', 10, 1, 'x', 'x')");
     await db.run("INSERT INTO ride_journal (ride_id, notes, tags, updated_at) VALUES (?, 'n', '[\"rain\"]', 'x')", [r.summary.rideId]);

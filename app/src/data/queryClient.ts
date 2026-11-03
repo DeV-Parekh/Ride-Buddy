@@ -17,6 +17,10 @@ export const qk = {
   rides: ['rides'] as const,
   ride: (id: string) => ['ride', id] as const,
   corners: (id: string) => ['ride', id, 'corners'] as const,
+  /** Under `ride/<id>`: a re-analysis of that ride invalidates its traces. */
+  cornerTrace: (id: string, cornerIndex: number) => ['ride', id, 'trace', cornerIndex] as const,
+  /** Under `rides`: any saved, re-analysed or deleted ride may change which earlier runs match. */
+  sameRoad: (id: string) => ['rides', 'sameRoad', id] as const,
   rideProfile: (id: string) => ['profiles', 'ride', id] as const,
   rolling: (scope: string) => ['profiles', 'rolling', scope] as const,
   profiles: ['profiles'] as const,

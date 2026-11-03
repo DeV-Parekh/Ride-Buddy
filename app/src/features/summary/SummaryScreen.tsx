@@ -31,6 +31,7 @@ import { RouteView } from '@/features/route/RouteView';
 import { useServices } from '@/services/ServicesProvider';
 
 import { FLIP_AT, FlipIn, RevealFlag, RevealTitle } from './Reveal';
+import { ClimbsCard, LightCard, SameRoadCard } from './RideFeatureCards';
 
 /** Ride summary (research §7.6, plan §3.4): route, key stats with confidence, data quality, full table, actions. */
 export default function SummaryScreen() {
@@ -94,6 +95,9 @@ export default function SummaryScreen() {
       </FlipIn>
 
       <KeyStats ride={r} units={units} />
+      <SameRoadCard ride={r} />
+      <LightCard ride={r} units={units} />
+      <ClimbsCard ride={r} units={units} />
       {r.isSelfTest ? null : <JournalCard rideId={r.id} />}
       <DataQualityCard ride={r} />
       <FullStats ride={r} units={units} />

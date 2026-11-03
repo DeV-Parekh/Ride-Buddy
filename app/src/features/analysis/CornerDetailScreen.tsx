@@ -1,19 +1,56 @@
 import { Stack, useLocalSearchParams } from 'expo-router';
-import { View } from 'react-native';
+import { ActivityIndicator, View } from 'react-native';
 
 import { BRAKING_PATTERN_TEXT, cornerMaxLean, leanMethodLabel } from '@/analysis/dataQuality';
-import { useCorners, useRide, useSettings } from '@/data/hooks';
+import { useCornerTrace, useCorners, useFlag, useRide, useSettings } from '@/data/hooks';
+import type { CornerTraceLookup, RideRecord } from '@/data/repositories/rideRepository';
 import { Card } from '@/design/components/Card';
 import { ConfidenceBadge, ConfidenceValue } from '@/design/components/ConfidenceValue';
 import { EmptyState, Grid } from '@/design/components/Layout';
 import { Screen } from '@/design/components/Screen';
 import { Text } from '@/design/components/Text';
 import { space } from '@/design/tokens';
-import type { CornerPoint, LatLon } from '@/engine/types';
+import type { Corner, CornerPoint, LatLon } from '@/engine/types';
 import { displayMeasured } from '@/format/confidence';
 import { formatClock } from '@/format/time';
 import { formatG, formatLean, formatLeanMagnitude, formatRadius, formatSpeed, toDeg, type Units } from '@/format/units';
 import { RouteSketch } from '@/features/route/RouteSketch';
+
+import { CornerReplay } from './CornerReplay';
+
+/** Why a corner has no replay, in plain words (never an empty chart). */
+export function replayUnavailableText(lookup: CornerTraceLookup | undefined, ride: RideRecord | null | undefined): string | null {
+  const notes = ride?.extras?.analysisNotes;
+  if (notes?.includes('CORNER_TRACES_FAILED') === true) return 'The replay analysis wasn’t available for this ride, so there is no replay. The rest of the ride is unaffected.';
+  if (!lookup || lookup.status === 'ok') return null;
+  if (lookup.status === 'pruned') {
+    return 'Replay no longer kept: only your newest 50 rides keep corner replays, to save space. Re-analyse the ride (Ride → Re-analyse) to bring it back.';
+  }
+  if (ride?.extras?.cornerTracesTruncated === true) return 'No replay for this corner: this long ride used up its replay budget before reaching it.';
+  if (notes === undefined) return 'This ride was analysed before corner replay existed. Re-analyse it (Ride → Re-analyse) to add the replay.';
+  return 'No replay was recorded for this corner.';
+}
+
+function ReplayCard({ rideId, c, ride, units }: { rideId: string; c: Corner; ride: RideRecord | null | undefined; units: Units }) {
+  const on = useFlag('corner_replay');
+  const failed = ride?.extras?.analysisNotes?.includes('CORNER_TRACES_FAILED') === true;
+  const q = useCornerTrace(rideId, c.index, on && !failed);
+  if (!on) return null;
+  const why = replayUnavailableText(q.data, ride);
+  return (
+    <Card title="Replay" testID="corner-replay-card">
+      {why ? (
+        <Text tone="text2" testID="corner-replay-unavailable">
+          {why}
+        </Text>
+      ) : q.data?.status === 'ok' && ride ? (
+        <CornerReplay trace={q.data.trace} corner={c} units={units} leanMethod={ride.summary.lean.method} bikeLeanMethod={ride.summary.lean.bike?.method ?? null} />
+      ) : (
+        <ActivityIndicator />
+      )}
+    </Card>
+  );
+}
 
 function PhaseColumn({ name, p, units }: { name: string; p: CornerPoint; units: Units }) {
   return (
@@ -109,6 +146,7 @@ export default function CornerDetailScreen() {
           ]}
         </Grid>
       </Card>
+      <ReplayCard rideId={rideId} c={c} ride={ride} units={units} />
       <Card title={`Braking: ${pattern.label}`} testID="corner-braking">
         <Text tone="text2">{pattern.explain}</Text>
         {c.braking.pattern !== 'NONE' ? (
