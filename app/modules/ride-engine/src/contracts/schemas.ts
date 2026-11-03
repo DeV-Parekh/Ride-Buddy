@@ -432,7 +432,7 @@ export const eventInfoSchema = z.object({
 /**
  * A trace channel: numbers or null, one per sample. Checked with one plain loop instead of `z.array(z.number()
  * .nullable())`: the same rule, but a 3 h ride holds up to 40,000 samples × 5 channels and zod's per-element parse
- * took ~180 ms on Node for them (this loop: < 1 ms), on the JS thread at stop (docs/research/engine.md §13).
+ * took ~180 ms on Node for them (this loop: < 1 ms), on the JS thread at stop (docs/research/engine.md §13.1).
  */
 function isTraceChannel(v: unknown): v is (number | null)[] {
   if (!Array.isArray(v)) return false;
