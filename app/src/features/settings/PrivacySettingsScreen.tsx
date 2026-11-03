@@ -26,7 +26,7 @@ import { useServices } from '@/services/ServicesProvider';
 /** Privacy (PHASE2_PLAN §2.4): consents with withdrawal, export my data, delete all data. */
 export default function PrivacySettingsScreen() {
   const services = useServices();
-  const { consents, flags, appVersion, db, engine, rides } = services;
+  const { consents, flags, appVersion, db, engine, rides, photos, notifier } = services;
   const current = useConsents().data;
   const qc = useQueryClient();
   const [msg, setMsg] = useState<string | null>(null);
@@ -76,6 +76,12 @@ export default function PrivacySettingsScreen() {
       }
       for (const id of ids) await engine().deleteRawRide(id).catch(() => undefined);
       await wipeAllData(db);
+      try {
+        photos.purgeOrphans(new Set());
+      } catch {
+        // no journal photos folder
+      }
+      await notifier.sync([]).catch(() => undefined);
       await stopCrashReporting();
       useLiveStore.getState().reset();
       // With the settings gone, the onboarding guard applies again.

@@ -3,7 +3,7 @@ import { fixtureRideResult, fixtureRolling } from '@/test/fixtures';
 
 import { sha256Hex } from '../hash';
 import { NOTICE_TEXT, NOTICE_VERSION } from '../consentNotice';
-import { createFeatureFlagService, resolveFlags } from '../flags';
+import { createFeatureFlagService, FLAG_KEYS, resolveFlags } from '../flags';
 import { migrate } from '../migrations';
 import { exportAllData, wipeAllData } from '../privacy';
 import { createSettingsRepository, SETTING_DEFAULTS } from '../settings';
@@ -102,7 +102,7 @@ describe('feature flags', () => {
     await flags.load(false);
     expect(flags.isOn('obd_bike_health')).toBe(false);
     expect(flags.isOn('style_insights')).toBe(true);
-    expect(await db.first<{ n: number }>('SELECT COUNT(*) AS n FROM feature_flags')).toEqual({ n: 6 });
+    expect(await db.first<{ n: number }>('SELECT COUNT(*) AS n FROM feature_flags')).toEqual({ n: FLAG_KEYS.length });
     await flags.load(true);
     await flags.setLocalOverride('obd_bike_health', true);
     expect(flags.isOn('obd_bike_health')).toBe(true);

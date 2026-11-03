@@ -1,13 +1,30 @@
 import type { Db } from './db';
 
 /** Every table, children first, so a wipe never trips a foreign key. */
-const TABLES = ['riding_style_profiles', 'ride_corners', 'rides', 'bikes', 'consents', 'feature_flags', 'settings', 'app_meta'] as const;
+const TABLES = [
+  'ride_photos',
+  'ride_journal',
+  'maintenance_events',
+  'maintenance_items',
+  'documents',
+  'odometer_readings',
+  'fuel_logs',
+  'riding_style_profiles',
+  'ride_corners',
+  'rides',
+  'bikes',
+  'consents',
+  'feature_flags',
+  'settings',
+  'app_meta',
+] as const;
 
 const JSON_COLUMNS: Record<string, readonly string[]> = {
   rides: ['summary', 'route_geojson', 'extras'],
   ride_corners: ['corners'],
   riding_style_profiles: ['profile'],
   settings: ['value_json'],
+  ride_journal: ['tags'],
 };
 
 /**

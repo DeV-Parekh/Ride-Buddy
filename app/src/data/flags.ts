@@ -6,7 +6,16 @@ import { bool, nowIso } from './db';
  * `obd_bike_health` only) > `remote` (Phase 3) > compiled default. `crash_detection` cannot be overridden in Phase 2;
  * `group_rides` and `raw_upload` are Phase 3 features and have no effect yet.
  */
-export type FlagKey = 'obd_bike_health' | 'crash_detection' | 'group_rides' | 'raw_upload' | 'style_insights' | 'sentry';
+export type FlagKey =
+  | 'obd_bike_health'
+  | 'crash_detection'
+  | 'group_rides'
+  | 'raw_upload'
+  | 'style_insights'
+  | 'sentry'
+  | 'fuel_log'
+  | 'garage_reminders'
+  | 'journal_share';
 export type FlagSource = 'default' | 'local_override' | 'remote';
 
 export const FLAG_DEFAULTS: Record<FlagKey, boolean> = {
@@ -16,6 +25,11 @@ export const FLAG_DEFAULTS: Record<FlagKey, boolean> = {
   raw_upload: true,
   style_insights: true,
   sentry: true,
+  // A1/A2/A9 (docs/research/features.md §5, CONTRACTS §11.1): local-only features that never touch recording or the
+  // live screen; on for the internal APK.
+  fuel_log: true,
+  garage_reminders: true,
+  journal_share: true,
 };
 
 export const FLAG_KEYS = Object.keys(FLAG_DEFAULTS) as FlagKey[];
@@ -27,6 +41,9 @@ export const FLAG_INFO: Record<FlagKey, { title: string; description: string; ph
   raw_upload: { title: 'Raw data upload', description: 'Upload raw sensor files to the cloud. Needs an account and your consent (Phase 3).', phase2: 'phase3' },
   style_insights: { title: 'Style insights', description: 'Personal coaching insights in the Bike Riding Analysis.', phase2: 'active' },
   sentry: { title: 'Crash reports', description: 'Anonymous app crash reports, only if you consent and the build includes reporting.', phase2: 'active' },
+  fuel_log: { title: 'Fuel log & mileage', description: 'Fill-ups, real-world km/L with ±, cost per km and odometer calibration. On this phone only.', phase2: 'active' },
+  garage_reminders: { title: 'Service & document reminders', description: 'Maintenance by km and time, insurance/PUC/RC/licence expiry, local notifications.', phase2: 'active' },
+  journal_share: { title: 'Ride journal & share card', description: 'Notes, tags and photos on a ride, and a privacy-trimmed share image without speed.', phase2: 'active' },
 };
 
 export const OVERRIDABLE: readonly FlagKey[] = ['obd_bike_health'];

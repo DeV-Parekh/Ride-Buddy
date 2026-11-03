@@ -26,6 +26,7 @@ import { displayMeasured } from '@/format/confidence';
 import { formatDurationWords, formatRideDateTime } from '@/format/time';
 import { formatDistance, formatElevation, formatSdDistance, formatG, formatLeanMagnitude, formatSpeed, type Units } from '@/format/units';
 import { TextField } from '@/features/bikes/BikePicker';
+import { JournalCard } from '@/features/journal/JournalCard';
 import { RouteView } from '@/features/route/RouteView';
 import { useServices } from '@/services/ServicesProvider';
 
@@ -93,6 +94,7 @@ export default function SummaryScreen() {
       </FlipIn>
 
       <KeyStats ride={r} units={units} />
+      {r.isSelfTest ? null : <JournalCard rideId={r.id} />}
       <DataQualityCard ride={r} />
       <FullStats ride={r} units={units} />
       <RideActions ride={r} />
@@ -245,7 +247,7 @@ function FullStats({ ride, units }: { ride: RideRecord; units: Units }) {
 }
 
 function RideActions({ ride }: { ride: RideRecord }) {
-  const { rides, rideService, engine } = useServices();
+  const { rides, rideService, engine, photos } = useServices();
   const router = useRouter();
   const qc = useQueryClient();
   const bikes = useBikes().data ?? [];
@@ -324,6 +326,12 @@ function RideActions({ ride }: { ride: RideRecord }) {
             onComplete={() =>
               void act(async () => {
                 await rideService.deleteRide(ride.id);
+                // Journal rows cascade with the ride; its photo files are removed here (never on the recording path).
+                try {
+                  photos.removeRide(ride.id);
+                } catch {
+                  // orphaned files are purged on the next Journal visit
+                }
                 router.replace('/history');
               }, null)
             }

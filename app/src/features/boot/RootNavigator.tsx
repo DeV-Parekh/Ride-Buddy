@@ -8,6 +8,8 @@ import { resolveTheme } from '@/design/theme';
 import { fonts, palettes } from '@/design/tokens';
 
 import { AppThemeProvider } from './AppThemeProvider';
+import { ReminderHost } from '@/features/garage/ReminderHost';
+
 import { EngineBridgeHost } from './EngineBridgeHost';
 
 const SETTINGS_SCREENS = ['units', 'theme', 'display', 'placement', 'bikes', 'bike/[id]', 'battery', 'reliability', 'privacy', 'debug', 'flags', 'about'] as const;
@@ -53,6 +55,11 @@ export function RootNavigator() {
           <Stack.Screen name="ride/[rideId]/corners" options={{ title: 'Corners' }} />
           <Stack.Screen name="ride/[rideId]/corner/[index]" options={{ title: 'Corner' }} />
           <Stack.Screen name="ride/[rideId]/map" options={{ title: 'Route' }} />
+          <Stack.Screen name="ride/[rideId]/journal" options={{ title: 'Journal' }} />
+          <Stack.Screen name="ride/[rideId]/share" options={{ title: 'Share card' }} />
+          <Stack.Screen name="garage/[bikeId]/fuel" options={{ title: 'Fuel & mileage' }} />
+          <Stack.Screen name="garage/[bikeId]/care" options={{ title: 'Care & documents' }} />
+          <Stack.Screen name="garage/documents" options={{ title: 'Documents' }} />
           <Stack.Screen name="self-test" options={{ title: 'Battery self-check' }} />
           {SETTINGS_SCREENS.map((name) => (
             <Stack.Screen key={name} name={`settings/${name}`} />
@@ -60,6 +67,7 @@ export function RootNavigator() {
         </Stack.Protected>
       </Stack>
       <EngineBridgeHost enabled={onboarded} />
+      <ReminderHost enabled={onboarded} />
     </AppThemeProvider>
   );
 }

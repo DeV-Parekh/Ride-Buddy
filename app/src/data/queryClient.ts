@@ -26,4 +26,8 @@ export const qk = {
   consents: ['consents'] as const,
   flags: ['flags'] as const,
   engine: ['engine'] as const,
+  garage: ['garage'] as const,
+  bikeGarage: (bikeId: string) => ['garage', 'bike', bikeId] as const,
+  documents: ['garage', 'documents'] as const,
+  journal: (rideId: string) => ['journal', rideId] as const,
 };

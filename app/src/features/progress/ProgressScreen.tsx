@@ -19,6 +19,7 @@ import { formatDistance, formatLeanMagnitude, formatNumber } from '@/format/unit
 import { TraitTrend, type TrendPoint } from '@/features/charts/TraitTrend';
 import { WeeklyBars } from '@/features/charts/WeeklyBars';
 import { rangeBounds, type Range } from '@/analysis/periods';
+import { useServices } from '@/services/ServicesProvider';
 
 import { RiderLicence, ThemeSwatches } from './RiderLicence';
 
@@ -77,6 +78,7 @@ function ProgressDeltas({ rolling }: { rolling: RidingStyleProfile }) {
  */
 export default function ProgressScreen() {
   const router = useRouter();
+  const { flags } = useServices();
   const units = useSettings().data?.units ?? 'metric';
   const [range, setRange] = useState<Range>('4w');
   const [metric, setMetric] = useState<Metric>('distance');
@@ -135,6 +137,11 @@ export default function ProgressScreen() {
       </View>
       <RiderLicence rolling={rolling} />
       <ThemeSwatches />
+      {flags.isOn('garage_reminders') ? (
+        <Card onPress={() => router.push('/garage/documents')} accessibilityLabel="Documents and reminders" testID="rider-documents">
+          <ListRow title="Documents & reminders" subtitle="Licence, insurance, PUC and RC expiry dates" icon="file-document-outline" />
+        </Card>
+      ) : null}
       <Text tone="text2">Only against your own rides — never against anyone else.</Text>
       <Segmented
         options={[

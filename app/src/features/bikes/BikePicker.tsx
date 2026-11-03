@@ -9,7 +9,7 @@ import { Text } from '@/design/components/Text';
 import { useTheme } from '@/design/theme';
 import { fonts, radius, space, touch } from '@/design/tokens';
 
-function Field({ label, value, onChangeText, placeholder, keyboardType, testID, maxLength }: { label: string; value: string; onChangeText: (t: string) => void; placeholder?: string; keyboardType?: 'default' | 'number-pad'; testID?: string; maxLength?: number }) {
+function Field({ label, value, onChangeText, placeholder, keyboardType, testID, maxLength }: { label: string; value: string; onChangeText: (t: string) => void; placeholder?: string; keyboardType?: 'default' | 'number-pad' | 'decimal-pad'; testID?: string; maxLength?: number }) {
   const { colors } = useTheme();
   return (
     <View style={{ gap: space.xxs }}>

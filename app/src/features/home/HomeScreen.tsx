@@ -24,6 +24,7 @@ import { formatClock, formatDurationWords } from '@/format/time';
 import { formatDistance, formatNumber, type Units } from '@/format/units';
 import { RideCard } from '@/features/history/RideCard';
 import { BikeArt } from '@/features/garage/BikeArt';
+import { GarageBikeCards } from '@/features/garage/GarageBikeCards';
 
 function startOfWeekIso(): string {
   const d = new Date();
@@ -207,6 +208,8 @@ export default function HomeScreen() {
           action={<Button label="Open battery guide" kind="secondary" onPress={() => router.push('/settings/battery')} />}
         />
       ) : null}
+
+      {bike && !recording ? <GarageBikeCards bikeId={bike.id} /> : null}
 
       {lastRide ? (
         <View style={{ gap: space.xs }}>

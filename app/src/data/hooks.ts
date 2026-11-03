@@ -1,6 +1,7 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect } from 'react';
 
+import { loadBikeGarage } from '@/services/garageService';
 import { useServices } from '@/services/ServicesProvider';
 
 import { qk } from './queryClient';
@@ -16,6 +17,7 @@ export function useRideChangeInvalidation(): void {
         void qc.invalidateQueries({ queryKey: qk.rides });
         void qc.invalidateQueries({ queryKey: qk.stats });
         void qc.invalidateQueries({ queryKey: qk.profiles });
+        void qc.invalidateQueries({ queryKey: qk.garage });
         if (rideId) void qc.invalidateQueries({ queryKey: qk.ride(rideId) });
       }),
     [rideService, qc],
@@ -123,4 +125,29 @@ export function useBike(id: string | null | undefined) {
 export function useConsents() {
   const { consents } = useServices();
   return useQuery({ queryKey: qk.consents, queryFn: () => consents.current() });
+}
+
+/** A1/A2: one bike's fuel report, calibration, odometer lower bound and due list. */
+export function useBikeGarage(bikeId: string | null | undefined) {
+  const { garage } = useServices();
+  return useQuery({ queryKey: qk.bikeGarage(bikeId ?? 'none'), queryFn: () => loadBikeGarage(garage, bikeId ?? '', new Date()), enabled: bikeId != null });
+}
+
+export function useDocuments() {
+  const { garage } = useServices();
+  return useQuery({ queryKey: qk.documents, queryFn: () => garage.listDocuments() });
+}
+
+/** A9: a ride's notes, tags and photos. */
+export function useJournal(rideId: string | undefined) {
+  const { journal } = useServices();
+  return useQuery({
+    queryKey: qk.journal(rideId ?? ''),
+    queryFn: async () => ({ entry: await journal.get(rideId ?? ''), photos: await journal.listPhotos(rideId ?? '') }),
+    enabled: rideId !== undefined,
+  });
+}
+
+export function useFlag(key: Parameters<ReturnType<typeof useServices>['flags']['isOn']>[0]): boolean {
+  return useServices().flags.isOn(key);
 }

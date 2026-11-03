@@ -1,5 +1,6 @@
 import type { Db } from '../db';
 import { up as m001 } from './001_initial';
+import { up as m002 } from './002_garage_journal';
 
 export interface Migration {
   version: number;
@@ -8,7 +9,10 @@ export interface Migration {
 }
 
 /** Ordered, append-only. `PRAGMA user_version` holds the last applied version. */
-export const MIGRATIONS: readonly Migration[] = [{ version: 1, name: 'initial', up: m001 }];
+export const MIGRATIONS: readonly Migration[] = [
+  { version: 1, name: 'initial', up: m001 },
+  { version: 2, name: 'garage_journal', up: m002 },
+];
 
 export const LATEST_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;
 

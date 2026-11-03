@@ -2,6 +2,8 @@ import type { Db } from '@/data/db';
 import { createFeatureFlagService, type FeatureFlagService } from '@/data/flags';
 import { createBikeRepository, type BikeRepository } from '@/data/repositories/bikeRepository';
 import { createConsentRepository, type ConsentRepository } from '@/data/repositories/consentRepository';
+import { createGarageRepository, type GarageRepository } from '@/data/repositories/garageRepository';
+import { createJournalRepository, type JournalRepository } from '@/data/repositories/journalRepository';
 import { createMetaRepository, type MetaRepository } from '@/data/repositories/metaRepository';
 import { createRideRepository, type RideRepository } from '@/data/repositories/rideRepository';
 import { createStyleProfileRepository, type StyleProfileRepository } from '@/data/repositories/styleProfileRepository';
@@ -10,6 +12,9 @@ import { createEngineBridge, type EngineBridge } from '@/engine/bridge';
 import { useLiveStore } from '@/engine/liveStore';
 import type { RideEngineApi } from '@/engine/types';
 
+import type { Notifier } from './garageService';
+import { createLocalNotifier } from './localNotifications';
+import { createPhotoStore, type PhotoStore } from './photoStore';
 import { createRideService, type RideService } from './rideService';
 import { LocalOnlyAuth, NoopSyncService, type AuthService, type SyncService } from './seams';
 
@@ -29,9 +34,15 @@ export interface Services {
   auth: AuthService;
   sync: SyncService;
   appVersion: string;
+  /** A1/A2 fuel, odometer, maintenance and documents. */
+  garage: GarageRepository;
+  /** A9 ride notes, tags and photos. */
+  journal: JournalRepository;
+  notifier: Notifier;
+  photos: PhotoStore;
 }
 
-export function createServices(input: { db: Db; engine: () => RideEngineApi; appVersion: string }): Services {
+export function createServices(input: { db: Db; engine: () => RideEngineApi; appVersion: string; notifier?: Notifier; photos?: PhotoStore }): Services {
   const { db, engine, appVersion } = input;
   const meta = createMetaRepository(db);
   const rides = createRideRepository(db);
@@ -57,5 +68,9 @@ export function createServices(input: { db: Db; engine: () => RideEngineApi; app
     auth: LocalOnlyAuth,
     sync,
     appVersion,
+    garage: createGarageRepository(db),
+    journal: createJournalRepository(db),
+    notifier: input.notifier ?? createLocalNotifier(),
+    photos: input.photos ?? createPhotoStore(),
   };
 }
