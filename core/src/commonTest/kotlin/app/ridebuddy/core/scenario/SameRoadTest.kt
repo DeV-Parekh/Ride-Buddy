@@ -27,7 +27,7 @@ class SameRoadTest {
      * every run. [slowCorner] takes that corner at 80 % of its speed; the braking and acceleration around it are
      * longer, and the straight before it is shortened by the same distance, so the road itself is unchanged.
      */
-    private fun road(routeSeed: Long, slowCorner: Int? = null): Route {
+    private fun road(routeSeed: Long, slowCorner: Int? = null, factor: Double = 0.8): Route {
         val r = DeterministicRandom(routeSeed)
         val cruise = 14.0
         val b = RouteBuilder().pullAway(cruise).straight(20.0)
@@ -37,7 +37,7 @@ class SameRoadTest {
             val right = r.nextDouble() < 0.5
             val straightM = cruise * r.uniform(8.0, 14.0)
             var vc = sqrt(3.5 * radius).coerceIn(8.0, 13.0)
-            if (i == slowCorner) vc *= 0.8
+            if (i == slowCorner) vc *= factor
             val dDec = (cruise + vc) / 2 * ((cruise - vc) / 2.5 + 0.5)
             val dAcc = (cruise + vc) / 2 * ((cruise - vc) / 1.5 + 0.6)
             b.straight((straightM - dDec - dAcc) / cruise).speedTo(vc, 2.5, 0.5).corner(radius, angle, right, 1.0).speedTo(cruise, 1.5, 0.6)
@@ -47,8 +47,22 @@ class SameRoadTest {
 
     private val options = SimOptions(placement = SimPlacement.THIGH, initialHeadingRad = 0.9)
     private val cache = HashMap<String, RideResult>()
-    private fun ride(routeSeed: Long, simSeed: Long, slowCorner: Int? = null): RideResult = cache.getOrPut("$routeSeed/$simSeed/$slowCorner") {
-        SimHarness.run(road(routeSeed, slowCorner), options, simSeed).result
+    private fun ride(routeSeed: Long, simSeed: Long, slowCorner: Int? = null, factor: Double = 0.8, placement: SimPlacement = SimPlacement.THIGH): RideResult =
+        cache.getOrPut("$routeSeed/$simSeed/$slowCorner/$factor/$placement") {
+            SimHarness.run(road(routeSeed, slowCorner, factor), options.copy(placement = placement), simSeed).result
+        }
+
+    @Test
+    fun aTenPercentSlowerCornerIsDetectedInEveryPocketAndOnTheMount() {
+        for (p in listOf(SimPlacement.MOUNTED, SimPlacement.THIGH, SimPlacement.JACKET)) for ((x, y) in listOf(61L to 63L, 64L to 66L)) {
+            val before = ride(77, x, placement = p)
+            val after = ride(77, y, slowCorner = 10, factor = 0.9, placement = p)
+            val run = SameRoad.compare(sr(after), listOf(sr(before))).runs.single()
+            val target = run.corners.single { it.cornerIndex == 10 }
+            assertEquals(SameRoadChange.LOWER, target.apexSpeedMps.change, "$p $x/$y slowest speed ${target.apexSpeedMps}")
+            val others = run.corners.filter { it.cornerIndex != 10 && it.changed }
+            assertTrue(others.isEmpty(), "$p $x/$y unchanged corners flagged: ${others.map { it.cornerIndex }}")
+        }
     }
 
     private fun sr(r: RideResult) = SameRoad.rideOf(r.summary, r.corners)
@@ -80,7 +94,9 @@ class SameRoadTest {
         assertEquals(matchable(c, a), slowed.corners.size, "every placeable corner matched with the slowed corner")
         val target = slowed.corners.single { it.cornerIndex == 6 }
         assertEquals(SameRoadChange.LOWER, target.apexSpeedMps.change, "slowed corner apex speed ${target.apexSpeedMps}")
-        assertEquals(SameRoadChange.LOWER, target.entrySpeedMps.change, "slowed corner entry speed ${target.entrySpeedMps}")
+        // Entry speed is measured while braking into the corner, so where the detector puts the entry adds up to
+        // 0.5 s × the deceleration to its sd; it may or may not clear 2σ.
+        assertTrue(target.entrySpeedMps.change in setOf(SameRoadChange.LOWER, SameRoadChange.NO_CLEAR_CHANGE), "slowed corner entry speed ${target.entrySpeedMps}")
         assertTrue(target.changed)
         val others = slowed.corners.filter { it.cornerIndex != 6 }
         val falseSlowed = others.count { speedChanged(it) }

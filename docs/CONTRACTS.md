@@ -517,16 +517,33 @@ own earlier rides from local storage. Each input is an object with `summary` and
 (`{}` abbreviates a MeasuredValue.) Rules:
 - **Road matching.** This ride's simplified route is resampled every 20 m; each point pairs with the nearest point of
   the previous route within 30 m whose direction differs by ≤ 60°, preferring the pairing that continues the
-  previous one. Runs with non-decreasing progress along both routes (gaps of ≤ 7 points) form a stretch, which counts
-  from 2 km. The pairing is a monotone coupling, so a stretch's Fréchet distance is ≤ 30 m plus the resampling step.
+  previous one. Runs with non-decreasing progress along both routes (gaps of ≤ 7 points, forward skips ≤ 150 m and
+  steps back ≤ 30 m for a GNSS detour on either route) form a stretch, which counts from 2 km. Every pair is within
+  30 m, so a stretch's Fréchet distance is ≤ 30 m plus the resampling step (≤ 60 m across a detour).
   Direction-aware: the same road ridden the other way never matches. A ride is never compared with itself.
-- **Corners** match when they have the same direction, lie on the same stretch, and have apexes ≤ 25 m apart (§5.3)
+- **Corners** are placed on their own ride's route in time order (a road passed twice keeps its passes apart); the
+  previous ride's corners reach this route through the stretch's pairing. They match when they have the same
+  direction, lie on the same stretch, and have apexes ≤ 25 m apart (§5.3)
   or entry–exit spans along the road overlapping by at least half the shorter span (on a long arc every point is an
   apex, §5.2). One-to-one, nearest apex first.
-- **Change rule.** `delta` = current − previous, `deltaSd` = √(sd₁² + sd₂²). `change` is `HIGHER`/`LOWER` only when
-  |delta| > 2·deltaSd and both values are ≥ medium; `NO_CLEAR_CHANGE` otherwise; `NOT_COMPARABLE` when a value, its sd
-  or the confidence is missing. The corner score has no per-corner sd, so 6 points (above the simulated repeat-run
-  spread of 3.4) is used for each side. `braking.changed` needs both corners ≥ medium.
+- **Change rule.** `delta` = current − previous. `change` is `HIGHER`/`LOWER` only when |delta| > 2·`deltaSd` and both
+  values **and both corners** are ≥ medium; `NO_CLEAR_CHANGE` otherwise; `NOT_COMPARABLE` when a value, its sd or a
+  confidence is missing. `deltaSd` = √(sd₁² + sd₂² + placement terms), the reported `current`/`previous` stay the
+  corners' own values (v1.9.1):
+  - `apexSpeedMps` compares the corners' **slowest speed** (`Corner.minSpeedMps`): on a long arc the apex can fall
+    anywhere (§5.2) and two runs placed it up to 55 m apart. `apexToEntrySpeedRatio` is slowest / entry speed.
+  - Speeds: each side's sd is at least 0.25 m/s (post-ride speed RMS); entry and exit add 0.5 s (corner timing 1σ)
+    × the local speed change (entry: the larger of the deceleration at entry, the braking peak and the slope to the
+    apex; exit: the larger of the exit acceleration, the slope from the apex and 1 m/s²).
+  - `maxDecelMps2` adds 25 % of each peak and is compared only when both corners have the same braking pattern
+    (≠ `NONE`); `braking.changed` needs both patterns clear (release ≥ 1 s from entry for `BEFORE_TURN_IN` vs
+    `TRAIL_BRAKING`, braking peak ≥ 2 m/s²).
+  - Lean adds the median lean difference over the run's matched corners (≥ 5), a ride-level offset such as a mount
+    calibration that no single corner explains.
+  - Corners entered within a ride's first 120 s (forward axis still learning) compare only lean, slowest speed and
+    score. The corner score uses 10 points per side (simulated repeat spread 3.4, tail to 19).
+  - Simulation: 0 false changes over 160 seed pairs across all four placements (2,990 matched corners); a 10 % slower
+    corner is `LOWER` in slowest speed on the mount and in thigh and jacket pockets.
 - **No rankings, no times.** Previous runs are listed newest first; corners in this ride's order. There are no run
   times, no stretch durations and no "fastest" anything. Speeds are compared only with the rider's own earlier run of
   the same corner. At most 50 previous rides are considered (the newest).
@@ -1104,3 +1121,8 @@ WebSocket-only codes:
   - §10.1: tables `fuel_logs`, `odometer_readings`, `maintenance_items`, `maintenance_events`, `documents`, `ride_journal` (sync in
     Phase 3) and `ride_photos` (device-only), built locally in app migration 2.
   - §11.1: flags `fuel_log`, `garage_reminders`, `journal_share` (default on; app-only).
+- **v1.9.1 (2026-11-03)**: Same-road comparison semantics (§5.6), from the engine integration (a false `LOWER` on an unchanged
+  simulated run). No field added or removed. `apexSpeedMps` now compares the corners' slowest speed and the ratio is slowest/entry;
+  `deltaSd` includes corner-placement terms (speed floor, entry/exit timing, braking-peak spread, ride-level lean offset); no
+  change is claimed between corners below medium, for IMU metrics in a ride's first 120 s, or for unclear braking patterns;
+  corner score sd 6 → 10. Matching tolerates GNSS detours on either route and places corners in time order.

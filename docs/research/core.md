@@ -681,10 +681,33 @@ Every number below is from the seeded simulator (`core/src/commonTest/.../scenar
 - **Corners.** Same direction, same stretch, apexes ≤ 25 m (CONTRACTS §5.3) **or** entry–exit spans overlapping ≥ half
   the shorter. The span rule was needed: on a long constant-radius arc every point is an apex (CONTRACTS §5.2) and two
   runs put it up to 55 m apart (simulation).
-- **Change rule.** 2·√(sd₁² + sd₂²), both ≥ MEDIUM (features.md §3.5). Corner score sd: 6 points per side, above the
-  measured repeat-run spread of 3.4 points (44 corner pairs, three seeds). Errors of one phone on one road are positively
-  correlated, so √(sd₁² + sd₂²) is conservative.
-- **Results.** The same 4.4 km road ridden by three simulated sensors/riders: 14/14 placeable corners matched (two corners
+- **Change rule.** 2·σ, both values and both corners ≥ MEDIUM (features.md §3.5). Errors of one phone on one road are
+  positively correlated, so √(sd₁² + sd₂²) is conservative for random errors, but the first version (v1.9) still
+  flagged unchanged riding. Survey of consecutive seed pairs of `twisty(61, 8)` in all four placements (80 pairs,
+  683 corners) gave 22 false changes, from five causes, each fixed in v1.9.1:
+  1. *Apex placement on a long arc*: apex speed 21.2 vs 23.1 m/s on the same corner (the apex is anywhere on the arc,
+     braking moves the speed along it) → compare the corner's slowest speed (`minSpeedMps`).
+  2. *Entry/exit timing*: the corner detector's timing is ≈ 0.5 s (1σ); while braking at 3 m/s² that is 1.5 m/s of entry
+     speed → 0.5 s × the local speed change added to σ (entry: max of decel at entry, braking peak, slope to apex; exit:
+     max of exit accel, slope, 1 m/s²), and a 0.25 m/s per-side speed floor (post-ride speed RMS).
+  3. *Ride start*: before the forward axis converges (first ≈ 1–2 min) longitudinal acceleration comes from 1 Hz GNSS and
+     under-reads short braking (1.3 vs 2.9 m/s² on the same braking, sd 0.37 claimed — an existing core sd that is too
+     small there; reported to the coordinator) → IMU-dependent comparisons skip corners entered before 120 s.
+  4. *Mount calibration offset*: one mounted ride read 3.7° less lean on every corner (sd 1° claimed: a mount-reference
+     bias in the existing ATTITUDE lean, also reported) → the run's median lean difference (≥ 5 corners) is added to σ:
+     a shift shared by every corner is not attributed to single corners.
+  5. *Detector-threshold patterns*: braking released 0.6 s after entry flips between TRAIL_BRAKING and BEFORE_TURN_IN;
+     a gentle event is detected or not → a pattern change needs a release ≥ 1 s from entry and a peak ≥ 2 m/s²;
+     braking peaks add 25 % per side and compare only within the same pattern. Corner score sd raised 6 → 10 (tail 19).
+  Two matching weaknesses were also found: a GNSS detour on one route broke the monotone-progress check (a 70 m jump or a
+  13 m step back), splitting a 3.1 km road below 2 km → forward skips ≤ 150 m and steps back ≤ 30 m are allowed; and on
+  a road that passes the same place twice a corner was paired with the other pass (apexes 116–142 m apart) → corners are
+  placed on their own route in time order and mapped through the stretch coupling.
+  After: **0 false changes over 160 seed pairs × placements** (`twisty(61, 8)` 80 pairs, 693 corners; `twisty(64, 30)` 40
+  pairs, 1,356 corners; `twisty(65, 20)` 40 pairs, 941 corners), and a 10 % slower corner is LOWER in slowest speed on the
+  mount and in thigh and jacket pockets (2 seed pairs each). With the default per-seed heading the simulator lays the same
+  program on a rotated road (ends 1.36 km apart), so those runs are genuinely different roads: not a matching weakness.
+- **Results (v1.9).** The same 4.4 km road ridden by three simulated sensors/riders: 14/14 placeable corners matched (two corners
   had no GNSS position on one run), stretch 4.36 km, max deviation 25 m; 0 changes flagged on unchanged corners (all nine
   metrics); one corner ridden at 80 % speed: entry and apex speed LOWER. A different road and the same road reversed:
   no match.

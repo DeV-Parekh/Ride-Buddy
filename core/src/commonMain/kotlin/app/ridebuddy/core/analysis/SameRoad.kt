@@ -66,9 +66,10 @@ data class SameRoadCorner(
     /** The lower of the two corners' confidences. */
     val confidence: Confidence,
     val entrySpeedMps: SameRoadComparison,
+    /** The corner's slowest speed (`Corner.minSpeedMps`): unlike the apex point it does not depend on where on a long arc the apex fell. */
     val apexSpeedMps: SameRoadComparison,
     val exitSpeedMps: SameRoadComparison,
-    /** Apex speed / entry speed: how much speed the corner took, independent of the speed level. */
+    /** Slowest speed / entry speed: how much speed the corner took, independent of the speed level. */
     val apexToEntrySpeedRatio: SameRoadComparison,
     val maxLeanRad: SameRoadComparison,
     val maxBikeLeanRad: SameRoadComparison,
@@ -123,16 +124,25 @@ data class SameRoadResult(
  * point of the previous route within [MATCH_TOLERANCE_M] whose direction differs by ≤ [MAX_HEADING_DIFF_RAD]
  * (direction-aware: the same road ridden the other way does not match), preferring the candidate that continues
  * the previous match (monotone progress along both routes, so loops and out-and-back roads pair correctly). Runs of
- * matched points with non-decreasing progress, allowing [MAX_GAP_POINTS] unmatched points in a row (≤ 140 m, e.g. a GNSS gap drawn as a chord), form a stretch; a stretch
- * counts from [MIN_STRETCH_M]. The pairing is a monotone coupling of the two paths with every pair within the
- * tolerance, so the stretches' Fréchet distance is at most [MATCH_TOLERANCE_M] plus the resampling step.
+ * matched points with non-decreasing progress, allowing [MAX_GAP_POINTS] unmatched points in a row (≤ 140 m, e.g. a
+ * GNSS gap drawn as a chord), forward skips up to [MAX_SKIP_M] and steps back up to the tolerance (a GNSS detour on
+ * either route), form a stretch; a stretch counts from [MIN_STRETCH_M]. Every pair is within the tolerance, so the
+ * stretches' Fréchet distance is at most [MATCH_TOLERANCE_M] plus the step (2× the tolerance across a detour).
+ * Each ride's corners are placed on its own route in time order (a road passed twice keeps its passes apart), and
+ * the previous ride's corners reach this route through the stretch's coupling.
  *
  * **Corner matching.** Same direction, on the same matched stretch, and apexes ≤ [APEX_TOLERANCE_M] apart (CONTRACTS
  * §5.3 repeat rule) or entry–exit spans overlapping by ≥ half the shorter span (on a long arc the apex can fall
  * anywhere on it); one-to-one, nearest apex first.
  *
- * **Changes.** A metric is HIGHER/LOWER only when |Δ| > 2·√(sd₁² + sd₂²) and both values are at least MEDIUM; the
- * corner score has no per-corner sd, so [CORNER_SCORE_SD] (the simulated repeat-run spread) is used for both sides.
+ * **Changes.** A metric is HIGHER/LOWER only when |Δ| > 2·σ and both values and both corners are at least MEDIUM.
+ * σ² = sd₁² + sd₂² + the placement terms: speeds use the slowest speed for the apex, a per-side floor of
+ * [SPEED_SD_FLOOR], and [TIMING_SD_S] × the local speed change at entry and exit (where the detector puts them);
+ * braking peaks add [DECEL_PEAK_REL_SD]; lean adds a ride-level offset shared by all corners (a calibration
+ * difference, not a corner change); the score uses [CORNER_SCORE_SD]. Corners entered in a ride's first [WARMUP_S]
+ * compare only lean, slowest speed and score (forward axis still learning). A braking-pattern change needs both
+ * patterns clear of detector noise. Simulation: 0 false changes over 160 seed pairs × placements (2990 corners);
+ * a 10 % slower corner is detected on the mount and in thigh and jacket pockets.
  */
 object SameRoad {
     const val STEP_M = 20.0
@@ -141,12 +151,27 @@ object SameRoad {
     const val MIN_STRETCH_M = 2000.0
     const val MAX_GAP_POINTS = 7
     const val MAX_SKIP_M = 150.0
+    /** A corner is placed at most this far behind the previous corner of the same ride (positions jitter). */
+    const val CORNER_BACKTRACK_M = 60.0
     const val APEX_TOLERANCE_M = 25.0
     const val MAX_PREVIOUS = 50
     /** 1σ of one corner's smoothness score between repeat runs of the same corner (simulation, core.md §15.4). */
     const val CORNER_SCORE_SD = 10.0
     /** 1σ of where the corner detector places entry and exit in time (simulation: RMS ≤ 0.5 s, core README §4). */
     const val TIMING_SD_S = 0.5
+    /** Minimum per-side speed sd in a comparison (m/s). */
+    const val SPEED_SD_FLOOR = 0.25
+    /** Corners entered before this (s into either ride) do not compare IMU-dependent metrics (forward axis learning). */
+    const val WARMUP_S = 120.0
+    const val CLEAR_BRAKING_MPS2 = 2.0
+    /**
+     * Run-to-run spread of a braking event's IMU peak beyond its own sd (where the event is cut, attenuation from a
+     * pocket; simulation): 25 % of the peak per side.
+     */
+    const val DECEL_PEAK_REL_SD = 0.25
+    const val EXIT_ACCEL_FLOOR_MPS2 = 1.0
+    /** Matched corners needed to estimate a ride-level lean offset. */
+    const val MIN_CORNERS_FOR_SHIFT = 5
     private const val CELL_M = 60.0
 
     /** One ride as the matcher needs it: its simplified route (`extras.route` or the decoded `summary.route`) and corners. */
@@ -174,7 +199,7 @@ object SameRoad {
             if (!bboxNear(cur, path)) continue
             val stretches = stretches(dense, path)
             if (stretches.isEmpty()) continue
-            val corners = matchCorners(current, other, proj, dense, denseGrid, stretches)
+            val corners = matchCorners(current, other, proj, dense, denseGrid, stretches, path)
             runs.add(
                 SameRoadRun(
                     previousRideId = other.rideId,
@@ -279,7 +304,18 @@ object SameRoad {
         return Pair(hypot(x - px, y - py), p.cum[j] + f * sqrt(l2))
     }
 
-    private class Stretch(val out: SameRoadStretch, val fromK: Int, val toK: Int)
+    /** A matched stretch; [s]/[u] are the coupled along-road positions on this route and the previous one. */
+    private class Stretch(val out: SameRoadStretch, val fromK: Int, val toK: Int, val s: DoubleArray, val u: DoubleArray) {
+        /** This route's position coupled to the previous route's [uq], or null outside the stretch (± 50 m). */
+        fun sAt(uq: Double): Double? {
+            if (uq < u.first() - 50 || uq > u.last() + 50) return null
+            var i = 0
+            while (i + 1 < u.size && u[i + 1] < uq) i++
+            if (i + 1 >= u.size || uq <= u[i]) return s[i] + (uq - u[i]).coerceAtMost(0.0)
+            val f = (uq - u[i]) / (u[i + 1] - u[i]).coerceAtLeast(1e-6)
+            return s[i] + f * (s[i + 1] - s[i])
+        }
+    }
 
     private fun stretches(dense: List<Dense>, path: Path): List<Stretch> {
         val m = dense.size
@@ -317,6 +353,8 @@ object SameRoad {
             val start = k
             var end = k
             var maxDev = dev[k]
+            val cs = arrayListOf(dense[k].s)
+            val cu = arrayListOf(u[k])
             var j = k + 1
             var gap = 0
             while (j < m) {
@@ -330,10 +368,15 @@ object SameRoad {
                 val du = u[j] - u[end]
                 // Forward jumps up to MAX_SKIP_M: a GNSS detour or spike on the other route (it is longer there); a lap
                 // of a loop is longer than that, so a loop never pairs with its own second pass.
-                if (du < -10.0 || du > steps * STEP_M * 1.5 + MAX_SKIP_M) break
+                // Small steps back (≤ the tolerance) are a detour or spike on this route: the nearest point of the other
+                // route then falls slightly behind. The pairing stays monotone because the stretch keeps u[end].
+                if (du < -MATCH_TOLERANCE_M || du > steps * STEP_M * 1.5 + MAX_SKIP_M) break
+                if (du < 0) { j++; gap = 0; maxDev = max(maxDev, dev[j - 1]); continue }
                 end = j
                 gap = 0
                 maxDev = max(maxDev, dev[j])
+                cs.add(dense[j].s)
+                cu.add(u[j])
                 j++
             }
             val len = dense[end].s - dense[start].s
@@ -343,7 +386,7 @@ object SameRoad {
                         SameRoadStretch(
                             round1(dense[start].s), round1(dense[end].s), round1(len), round1(u[start]), round1(u[end]), round1(maxDev),
                         ),
-                        start, end,
+                        start, end, cs.toDoubleArray(), cu.toDoubleArray(),
                     ),
                 )
             }
@@ -354,28 +397,41 @@ object SameRoad {
 
     // ------------------------------------------------------------------------------------------ corners
 
-    /** A corner placed on this ride's resampled route: along-road position of entry, apex and exit, and its stretch. */
-    private class Placed(val sEntry: Double, val sApex: Double, val sExit: Double, val stretch: Int, val apex: Xy?)
+    /** A corner on a ride's own resampled route: along-road positions of entry, apex (or mid) and exit. */
+    private class Placed(val sEntry: Double, val sApex: Double, val sExit: Double, val apex: Xy?)
 
-    private fun place(c: Corner, proj: Projection, dense: List<Dense>, denseGrid: Grid<Int>, stretches: List<Stretch>, tmp: HashSet<Int>): Placed? {
-        fun s(lat: Double?, lon: Double?): Pair<Double, Int>? {
+    /**
+     * Places a ride's corners on its own resampled route [dense], in time order: where the road passes the same place
+     * twice, each point takes the nearest candidate not behind the previous corner (corners are in time order, so
+     * also in route order). This keeps a corner of the second pass off the first pass.
+     */
+    private fun placeAll(corners: List<Corner>, proj: Projection, dense: List<Dense>, grid: Grid<Int>): List<Placed?> {
+        val tmp = HashSet<Int>()
+        var lastS = Double.NEGATIVE_INFINITY
+        fun s(lat: Double?, lon: Double?, notBefore: Double): Double? {
             if (lat == null || lon == null) return null
             val p = proj.xy(lat, lon)
-            denseGrid.near(p.x, p.y, MATCH_TOLERANCE_M + STEP_M, tmp)
-            val k = tmp.minByOrNull { hypot(dense[it].x - p.x, dense[it].y - p.y) } ?: return null
-            if (hypot(dense[k].x - p.x, dense[k].y - p.y) > MATCH_TOLERANCE_M + STEP_M) return null
-            return dense[k].s to k
+            grid.near(p.x, p.y, MATCH_TOLERANCE_M + STEP_M, tmp)
+            val near = tmp.filter { hypot(dense[it].x - p.x, dense[it].y - p.y) <= MATCH_TOLERANCE_M + STEP_M }
+            val ahead = near.filter { dense[it].s >= notBefore - CORNER_BACKTRACK_M }
+            val k = (ahead.ifEmpty { near }).minByOrNull { if (dense[it].s >= notBefore - CORNER_BACKTRACK_M) dense[it].s - notBefore + hypot(dense[it].x - p.x, dense[it].y - p.y) * 10 else Double.MAX_VALUE }
+                ?: return null
+            return dense[k].s
         }
-        val apex = s(c.apex.lat, c.apex.lon)
-        val entry = s(c.entry.lat, c.entry.lon)
-        val exit = s(c.exit.lat, c.exit.lon)
-        val mid = apex ?: if (entry != null && exit != null) ((entry.first + exit.first) / 2 to (entry.second + exit.second) / 2) else return null
-        val stretch = stretches.indexOfFirst { mid.second in it.fromK..it.toK }
-        if (stretch < 0) return null
-        val half = c.lengthM / 2
-        val sEntry = entry?.first?.takeIf { it <= mid.first } ?: (mid.first - half)
-        val sExit = exit?.first?.takeIf { it >= mid.first } ?: (mid.first + half)
-        return Placed(sEntry, mid.first, sExit, stretch, c.apex.lat?.let { proj.xy(it, c.apex.lon ?: return@let null) })
+        return corners.map { c ->
+            val entry = s(c.entry.lat, c.entry.lon, lastS)
+            val apex = s(c.apex.lat, c.apex.lon, entry ?: lastS)
+            val exit = s(c.exit.lat, c.exit.lon, apex ?: entry ?: lastS)
+            val mid = apex ?: if (entry != null && exit != null) (entry + exit) / 2 else null
+            if (mid == null) null else {
+                lastS = mid
+                val half = c.lengthM / 2
+                Placed(
+                    entry?.takeIf { it <= mid } ?: (mid - half), mid, exit?.takeIf { it >= mid } ?: (mid + half),
+                    c.apex.lat?.let { proj.xy(it, c.apex.lon ?: return@let null) },
+                )
+            }
+        }
     }
 
     /**
@@ -386,19 +442,39 @@ object SameRoad {
      */
     private fun matchCorners(
         current: Ride, other: Ride, proj: Projection, dense: List<Dense>, denseGrid: Grid<Int>, stretches: List<Stretch>,
+        path: Path,
     ): List<SameRoadCorner> {
-        val tmp = HashSet<Int>()
-        val cur = current.corners.map { place(it, proj, dense, denseGrid, stretches, tmp) }
-        val prev = other.corners.map { place(it, proj, dense, denseGrid, stretches, tmp) }
+        val cur = placeAll(current.corners, proj, dense, denseGrid)
+        val prevDense = path.resample(STEP_M)
+        val prevGrid = Grid<Int>().apply { prevDense.forEachIndexed { i, p -> add(p.x, p.y, p.x, p.y, i) } }
+        // Previous corners on the previous route, then through the stretch coupling onto this route.
+        val prevOwn = placeAll(other.corners, proj, prevDense, prevGrid)
+        class Mapped(val stretch: Int, val sEntry: Double, val sApex: Double, val sExit: Double)
+        val prev = prevOwn.map { pp ->
+            pp ?: return@map null
+            val st = stretches.indexOfFirst { it.sAt(pp.sApex) != null }
+            if (st < 0) return@map null
+            val str = stretches[st]
+            val a = str.sAt(pp.sApex)!!
+            Mapped(st, str.sAt(pp.sEntry) ?: (a - (pp.sApex - pp.sEntry)), a, str.sAt(pp.sExit) ?: (a + (pp.sExit - pp.sApex)))
+        }
         val pairs = ArrayList<Triple<Double, Int, Int>>() // along-road apex distance, current index, previous index
         for ((ci, pc) in cur.withIndex()) {
             pc ?: continue
             val c = current.corners[ci]
+            val cst = stretches.indexOfFirst { pc.sApex >= it.out.startM - STEP_M && pc.sApex <= it.out.endM + STEP_M }
+            if (cst < 0) continue
             for ((pi, pp) in prev.withIndex()) {
                 pp ?: continue
                 val p = other.corners[pi]
-                if (p.direction != c.direction || pp.stretch != pc.stretch) continue
-                val apexD = if (pc.apex != null && pp.apex != null) hypot(pc.apex.x - pp.apex.x, pc.apex.y - pp.apex.y) else Double.POSITIVE_INFINITY
+                if (p.direction != c.direction || pp.stretch != cst) continue
+                val ppApex = prevOwn[pi]!!.apex
+                // The apex distance only counts where the two apexes are also close along the road (not a crossing).
+                val apexD = if (pc.apex != null && ppApex != null && abs(pc.sApex - pp.sApex) <= 2 * APEX_TOLERANCE_M) {
+                    hypot(pc.apex.x - ppApex.x, pc.apex.y - ppApex.y)
+                } else {
+                    Double.POSITIVE_INFINITY
+                }
                 val overlap = min(pc.sExit, pp.sExit) - max(pc.sEntry, pp.sEntry)
                 val shorter = min(pc.sExit - pc.sEntry, pp.sExit - pp.sEntry).coerceAtLeast(1.0)
                 if (apexD <= APEX_TOLERANCE_M || overlap >= 0.5 * shorter) pairs.add(Triple(abs(pc.sApex - pp.sApex), ci, pi))
@@ -407,40 +483,60 @@ object SameRoad {
         pairs.sortWith(compareBy({ it.first }, { it.second }, { it.third }))
         val usedC = HashSet<Int>()
         val usedP = HashSet<Int>()
-        val out = ArrayList<SameRoadCorner>()
+        val chosen = ArrayList<Triple<Int, Int, Double>>()
         for ((d, ci, pi) in pairs) {
             if (ci in usedC || pi in usedP) continue
             usedC.add(ci)
             usedP.add(pi)
             val a = cur[ci]!!.apex
-            val b2 = prev[pi]!!.apex
-            out.add(compareCorner(current.corners[ci], other.corners[pi], if (a != null && b2 != null) hypot(a.x - b2.x, a.y - b2.y) else d))
+            val b2 = prevOwn[pi]!!.apex
+            chosen.add(Triple(ci, pi, if (a != null && b2 != null) hypot(a.x - b2.x, a.y - b2.y) else d))
         }
-        return out.sortedBy { it.cornerIndex }
+        // A lean difference shared by (nearly) every corner of the two rides is a ride-level offset (e.g. a mount
+        // reference or tyre setting that differs), which corner data cannot tell from a rider who leans more
+        // everywhere: it is not attributed to single corners (it enters each corner's comparison sd).
+        fun commonShift(sel: (Corner) -> MeasuredValue?): Double {
+            val d = chosen.mapNotNull { (ci, pi, _) ->
+                val x = sel(current.corners[ci])?.value
+                val y = sel(other.corners[pi])?.value
+                if (x == null || y == null) null else x - y
+            }.sorted()
+            return if (d.size < MIN_CORNERS_FOR_SHIFT) 0.0 else abs(d[d.size / 2])
+        }
+        val leanShift = commonShift { it.maxLeanRad }
+        val bikeShift = commonShift { it.maxBikeLeanRad }
+        return chosen.map { (ci, pi, d) -> compareCorner(current.corners[ci], other.corners[pi], d, leanShift, bikeShift) }.sortedBy { it.cornerIndex }
     }
 
-    private fun compareCorner(c: Corner, p: Corner, apexDistance: Double): SameRoadCorner {
+    private fun compareCorner(c: Corner, p: Corner, apexDistance: Double, leanShift: Double, bikeShift: Double): SameRoadCorner {
         // A change can only be claimed between corners whose detection is itself reliable (from a bag, entry and exit
         // timing is coarse and the corner is LOW).
         val ok = c.confidence >= Confidence.MEDIUM && p.confidence >= Confidence.MEDIUM
-        val entry = cmp(c.entry.speedMps, p.entry.speedMps, entryPlacementSd(c), entryPlacementSd(p), ok)
+        // In a ride's first minutes the forward axis is still being learnt: longitudinal acceleration (and the
+        // IMU-aided speed between fixes) comes from 1 Hz GNSS and under-reads short braking (simulation: 1.3 vs
+        // 2.9 m/s² on the same braking). Such corners compare only lean and the slowest speed.
+        val warm = c.entry.offsetS >= WARMUP_S && p.entry.offsetS >= WARMUP_S
+        val entry = cmp(c.entry.speedMps, p.entry.speedMps, entryPlacementSd(c), entryPlacementSd(p), ok && warm, SPEED_SD_FLOOR)
         // "Apex" speed is compared as the corner's slowest speed: on a long arc the apex can be placed anywhere on it
         // (CONTRACTS §5.2), and two runs placed it up to 55 m apart, 2 m/s apart in speed while braking.
-        val apex = cmp(c.minSpeedMps, p.minSpeedMps, 0.0, 0.0, ok)
-        val exit = cmp(c.exit.speedMps, p.exit.speedMps, exitPlacementSd(c), exitPlacementSd(p), ok)
-        val ratio = cmp(ratio(c), ratio(p), ratioPlacementSd(c), ratioPlacementSd(p), ok)
-        val lean = cmp(c.maxLeanRad, p.maxLeanRad, 0.0, 0.0, ok)
-        val bike = cmp(c.maxBikeLeanRad ?: MeasuredValue.UNAVAILABLE, p.maxBikeLeanRad ?: MeasuredValue.UNAVAILABLE, 0.0, 0.0, ok)
+        val apex = cmp(c.minSpeedMps, p.minSpeedMps, 0.0, 0.0, ok, SPEED_SD_FLOOR)
+        val exit = cmp(c.exit.speedMps, p.exit.speedMps, exitPlacementSd(c), exitPlacementSd(p), ok && warm, SPEED_SD_FLOOR)
+        val ratio = cmp(ratio(c), ratio(p), ratioPlacementSd(c), ratioPlacementSd(p), ok && warm)
+        val lean = cmp(c.maxLeanRad, p.maxLeanRad, leanShift, 0.0, ok)
+        val bike = cmp(c.maxBikeLeanRad ?: MeasuredValue.UNAVAILABLE, p.maxBikeLeanRad ?: MeasuredValue.UNAVAILABLE, bikeShift, 0.0, ok)
         // The strongest braking around the corner is only comparable when both runs braked the same way: otherwise a
         // weak event inside one run's 5 s window is compared with the other run's real braking (the pattern change is
         // reported in `braking`).
         val samePattern = c.braking.pattern == p.braking.pattern && c.braking.pattern != BrakingPattern.NONE
-        val decel = cmp(c.braking.maxDecelMps2, p.braking.maxDecelMps2, 0.0, 0.0, ok && samePattern)
-        val exitAccel = cmp(c.exitAccelMps2, p.exitAccelMps2, 0.0, 0.0, ok)
+        val decel = cmp(
+            c.braking.maxDecelMps2, p.braking.maxDecelMps2, DECEL_PEAK_REL_SD * (c.braking.maxDecelMps2.value ?: 0.0),
+            DECEL_PEAK_REL_SD * (p.braking.maxDecelMps2.value ?: 0.0), ok && warm && samePattern,
+        )
+        val exitAccel = cmp(c.exitAccelMps2, p.exitAccelMps2, 0.0, 0.0, ok && warm)
         val score = cmp(scoreMv(c), scoreMv(p), 0.0, 0.0, ok)
         val braking = SameRoadBraking(
             c.braking.pattern, p.braking.pattern, c.braking.brakedInCorner, p.braking.brakedInCorner,
-            changed = ok && c.braking.pattern != p.braking.pattern,
+            changed = ok && warm && c.braking.pattern != p.braking.pattern && clearPattern(c) && clearPattern(p),
         )
         val all = listOf(entry, apex, exit, ratio, lean, bike, decel, exitAccel, score)
         return SameRoadCorner(
@@ -464,6 +560,23 @@ object SameRoad {
     }
 
     /**
+     * A braking pattern is clear when its defining timing is not within detector noise: braking released (or not)
+     * at least 2·[TIMING_SD_S] from entry separates BEFORE_TURN_IN from TRAIL_BRAKING, and a corner with braking
+     * (any pattern but NONE) needs a deceleration of at least [CLEAR_BRAKING_MPS2] (well above the −1 m/s² event
+     * threshold, so detecting or missing a gentle event is not a change).
+     */
+    private fun clearPattern(c: Corner): Boolean {
+        val b = c.braking
+        if (b.pattern == BrakingPattern.NONE) return true
+        if ((b.maxDecelMps2.value ?: 0.0) < CLEAR_BRAKING_MPS2) return false
+        val release = b.brakeReleaseOffsetS ?: return true
+        return when (b.pattern) {
+            BrakingPattern.BEFORE_TURN_IN, BrakingPattern.TRAIL_BRAKING -> abs(release - c.entry.offsetS) >= 2 * TIMING_SD_S
+            else -> true
+        }
+    }
+
+    /**
      * Speed error from where the corner's entry was detected: the detector's timing is uncertain by ≈ [TIMING_SD_S]
      * (simulation: entry/exit RMS ≤ 0.5 s), and while the rider brakes into the corner the speed changes by the local
      * deceleration in that time. The deceleration is the larger of the braking at entry and the mean slope to the apex.
@@ -472,7 +585,9 @@ object SameRoad {
         val v = c.entry.speedMps.value ?: return 0.0
         val vMin = c.minSpeedMps.value ?: c.apex.speedMps.value ?: return 0.0
         val dt = max(c.apex.offsetS - c.entry.offsetS, 0.5)
-        return TIMING_SD_S * max(c.braking.decelAtEntryMps2 ?: 0.0, abs(v - vMin) / dt)
+        // Braking into the corner: the entry falls somewhere on that braking, at up to its peak deceleration.
+        val braking = if (c.braking.pattern == BrakingPattern.NONE) 0.0 else c.braking.maxDecelMps2.value ?: 0.0
+        return TIMING_SD_S * maxOf(c.braking.decelAtEntryMps2 ?: 0.0, braking, abs(v - vMin) / dt)
     }
 
     /** As [entryPlacementSd] for the exit: the larger of the exit acceleration and the mean slope from the apex. */
@@ -480,7 +595,9 @@ object SameRoad {
         val v = c.exit.speedMps.value ?: return 0.0
         val vMin = c.minSpeedMps.value ?: c.apex.speedMps.value ?: return 0.0
         val dt = max(c.exit.offsetS - c.apex.offsetS, 0.5)
-        return TIMING_SD_S * max(abs(c.exitAccelMps2.value ?: 0.0), abs(v - vMin) / dt)
+        // Riders open the throttle around the exit, after the window `exitAccelMps2` averages: at least
+        // [EXIT_ACCEL_FLOOR_MPS2] of speed change is assumed there.
+        return TIMING_SD_S * maxOf(abs(c.exitAccelMps2.value ?: 0.0), abs(v - vMin) / dt, EXIT_ACCEL_FLOOR_MPS2)
     }
 
     private fun ratioPlacementSd(c: Corner): Double {
@@ -508,17 +625,20 @@ object SameRoad {
     }
 
     /**
-     * [extraCur]/[extraPrev]: placement sd added to each side's own sd in quadrature (the reported MeasuredValues stay
+     * [sdFloor]: minimum per-side sd. [extraCur]/[extraPrev]: placement sd added to each side's own sd in quadrature (the reported MeasuredValues stay
      * the corners' own). [comparable] false gives NOT_COMPARABLE.
      */
-    private fun cmp(cur: MeasuredValue, prev: MeasuredValue, extraCur: Double, extraPrev: Double, comparable: Boolean): SameRoadComparison {
+    private fun cmp(
+        cur: MeasuredValue, prev: MeasuredValue, extraCur: Double, extraPrev: Double, comparable: Boolean, sdFloor: Double = 0.0,
+    ): SameRoadComparison {
         val a = cur.value
         val b = prev.value
         if (a == null || b == null) return SameRoadComparison(cur, prev, null, null, SameRoadChange.NOT_COMPARABLE)
         val delta = round4(a - b)
-        val sdA = cur.sd
-        val sdB = prev.sd
+        val sdA = cur.sd?.let { max(it, sdFloor) }
+        val sdB = prev.sd?.let { max(it, sdFloor) }
         if (sdA == null || sdB == null) return SameRoadComparison(cur, prev, delta, null, SameRoadChange.NOT_COMPARABLE)
+        // Speeds: each side's sd is at least [SPEED_SD_FLOOR], the post-ride speed RMS (core README §4).
         val sd = sqrt(sdA * sdA + sdB * sdB + extraCur * extraCur + extraPrev * extraPrev)
         val ok = comparable && (cur.confidence ?: Confidence.LOW) >= Confidence.MEDIUM && (prev.confidence ?: Confidence.LOW) >= Confidence.MEDIUM
         val change = when {
