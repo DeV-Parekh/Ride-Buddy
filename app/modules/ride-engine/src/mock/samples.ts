@@ -2,7 +2,7 @@
  * Small, contract-valid sample payloads for tests and previews (they pass the schemas in `../contracts`). Values are
  * plausible, not measured; real core output is in `docs/fixtures/core-payloads.v1.json`.
  */
-import type { LiveMetrics, MeasuredValue, RideResult, RidingStyleProfile, Trait } from '../contracts';
+import type { CornerTrace, LiveMetrics, MeasuredValue, RideResult, RidingStyleProfile, Trait } from '../contracts';
 
 const mv = (value: number | null, confidence: MeasuredValue['confidence'] = 'high', sd: number | null = null): MeasuredValue =>
   value === null ? { value: null, confidence: null, sd: null } : { value, confidence: confidence ?? 'high', sd };
@@ -14,6 +14,29 @@ const trait = (score: number | null, basisCount: number): Trait => ({
   basisCount,
   inputs: {},
 });
+
+/** A short 10 Hz corner trace (CONTRACTS §5.5): 12 samples, lean null below 4 m/s on the first one. */
+export function sampleCornerTrace(cornerIndex: number, startOffsetS: number): CornerTrace {
+  const n = 12;
+  const at = (f: (i: number) => number) => Array.from({ length: n }, (_, i) => Math.round(f(i) * 1000) / 1000);
+  const lean = at((i) => 0.04 * i);
+  return {
+    cornerIndex,
+    startOffsetS,
+    sampleIntervalS: 0.1,
+    speedMps: at((i) => 3.8 + 0.6 * i),
+    leanRad: [null, ...lean.slice(1)],
+    bikeLeanRad: [null, ...lean.slice(1).map((v) => Math.round(v * 1.1 * 1000) / 1000)],
+    longAccelMps2: at((i) => -1.5 + 0.2 * i),
+    latAccelMps2: at((i) => 0.4 * i),
+    confidence: '-' + 'm'.repeat(n - 1),
+    braking: [{ startOffsetS: startOffsetS - 2, endOffsetS: startOffsetS + 0.5 }],
+    sd: { speedMps: 0.2, leanRad: 0.04, bikeLeanRad: 0.06, longAccelMps2: 0.25, latAccelMps2: 0.4 },
+    peakCombinedAccelMps2: mv(4.4, 'medium', 0.4),
+    peakCombinedOffsetS: startOffsetS + 1.0,
+    confidenceOverall: 'medium',
+  };
+}
 
 export function sampleLiveMetrics(rideId: string, overrides: Partial<LiveMetrics> = {}): LiveMetrics {
   return {
@@ -146,6 +169,17 @@ export function sampleRideResult(rideId: string, overrides: Partial<RideResult> 
       events: { crashCandidates: 0, sosSent: false },
       obd: null,
       rawSegments: { count: 2, formatVersion: '1.0' },
+      light: {
+        method: 'NOAA_SOLAR_ELEVATION',
+        confidence: 'high',
+        day: { movingTimeS: mv(2400, 'high', 60), distanceM: mv(27400, 'medium', 700) },
+        civilTwilight: { movingTimeS: mv(400, 'high', 85), distanceM: mv(4600, 'medium', 1000) },
+        night: { movingTimeS: mv(0, 'high', 0), distanceM: mv(0, 'high', 0) },
+        unknownMovingTimeS: 0,
+        startState: 'DAY',
+        transitions: [{ offsetS: 2600, state: 'CIVIL_TWILIGHT' }],
+      },
+      climbs: { source: 'GNSS', minHeightChangeM: 30, minLengthM: 500, segments: [], truncated: false },
     },
     corners: [0, 1].map((index) => ({
       index,
@@ -183,6 +217,9 @@ export function sampleRideResult(rideId: string, overrides: Partial<RideResult> 
       ],
       gnssSpeedLagS: 0.32,
       crashRejections: 0,
+      cornerTraces: [0, 1].map((index) => sampleCornerTrace(index, 97 + index * 60)),
+      cornerTracesTruncated: false,
+      analysisNotes: [],
     },
     routeGeoJson: { type: 'LineString', coordinates: [[77.59, 12.97], [77.6, 12.98], [77.61, 12.99]] },
     selfTest: false,

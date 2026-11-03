@@ -39,6 +39,8 @@ export interface NativeRideEngineModule {
 
   reanalyzeRide(rideId: string, baselineProfileJson: string | null): Promise<string>;
   aggregateStyleProfiles(entriesJson: string, nowUtcMs: number): Promise<string>;
+  /** v1.9: each string a JSON object with `summary` and `corners` (CONTRACTS §5.6). */
+  compareSameRoad(currentJson: string, previousJsons: string[]): Promise<string>;
 
   listRawRides(): Promise<string>;
   exportDebugBundle(rideId: string, notes: string, includeRaw: boolean): Promise<string>;

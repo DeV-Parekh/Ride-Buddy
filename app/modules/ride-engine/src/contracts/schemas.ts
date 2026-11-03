@@ -94,6 +94,16 @@ export const insightKeySchema = z.enum([
 
 export const latLonSchema = z.object({ lat: z.number(), lon: z.number() });
 
+/** v1.9 (CONTRACTS §5.1 `light`): sun state by unrefracted solar elevation. */
+export const sunStateSchema = z.enum(['DAY', 'CIVIL_TWILIGHT', 'NIGHT']);
+/** v1.9 (CONTRACTS §5.1 `climbs`). */
+export const gradeKindSchema = z.enum(['CLIMB', 'DESCENT']);
+/** v1.9 (CONTRACTS §5.6). */
+export const sameRoadChangeSchema = z.enum(['HIGHER', 'LOWER', 'NO_CLEAR_CHANGE', 'NOT_COMPARABLE']);
+/** v1.9 (CONTRACTS §5.5): optional analyses that failed and were left out (core `AnalysisNote`). */
+export const ANALYSIS_NOTES = ['LIGHT_FAILED', 'CLIMBS_FAILED', 'CORNER_TRACES_FAILED'] as const;
+export const analysisNoteSchema = z.enum(ANALYSIS_NOTES);
+
 // ------------------------------------------------------------------------------------------------ LiveMetrics (§4)
 
 export const obdLiveSchema = z.object({
@@ -177,6 +187,41 @@ export const liveMetricsSchema = z.object({
 });
 
 // ------------------------------------------------------------------------------------------------ RideSummary (§5.1)
+
+/** v1.9 `RideSummary.light` (core `LightSummary`): moving time and distance by day, civil twilight and night. */
+export const lightBucketSchema = z.object({ movingTimeS: measuredValueSchema, distanceM: measuredValueSchema });
+export const lightSummarySchema = z.object({
+  method: z.string(),
+  confidence: confidenceSchema,
+  day: lightBucketSchema,
+  civilTwilight: lightBucketSchema,
+  night: lightBucketSchema,
+  unknownMovingTimeS: z.number(),
+  startState: sunStateSchema.nullable(),
+  transitions: z.array(z.object({ offsetS: z.number(), state: sunStateSchema })),
+});
+
+/** v1.9 `RideSummary.climbs` (core `ClimbSummary`). Height change and grades are signed (negative downhill). */
+export const gradePointSchema = z.object({ offsetS: z.number(), lat: z.number().nullable(), lon: z.number().nullable(), altM: z.number() });
+export const gradeSegmentSchema = z.object({
+  kind: gradeKindSchema,
+  start: gradePointSchema,
+  end: gradePointSchema,
+  lengthM: measuredValueSchema,
+  heightChangeM: measuredValueSchema,
+  meanGradeRatio: measuredValueSchema,
+  maxGradeRatio: measuredValueSchema,
+  maxGradeWindowM: z.number(),
+  maxGradeStartOffsetS: z.number().nullable(),
+  confidence: confidenceSchema,
+});
+export const climbSummarySchema = z.object({
+  source: elevationSourceSchema,
+  minHeightChangeM: z.number(),
+  minLengthM: z.number(),
+  segments: z.array(gradeSegmentSchema),
+  truncated: z.boolean(),
+});
 
 export const rideSummarySchema = z.object({
   schemaVersion: z.literal(1),
@@ -262,6 +307,9 @@ export const rideSummarySchema = z.object({
     })
     .nullable(),
   rawSegments: z.object({ count: z.number().int(), formatVersion: z.string() }),
+  // v1.9; null when not computable, absent in results from older cores
+  light: lightSummarySchema.nullish(),
+  climbs: climbSummarySchema.nullish(),
 });
 
 // ------------------------------------------------------------------------------------------------ Corner (§5.2)
@@ -381,7 +429,68 @@ export const eventInfoSchema = z.object({
   inCorner: z.boolean(),
 });
 
-/** core `RideExtras`: on-device analysis, not a wire contract. */
+/**
+ * A trace channel: numbers or null, one per sample. Checked with one plain loop instead of `z.array(z.number()
+ * .nullable())`: the same rule, but a 3 h ride holds up to 40,000 samples × 5 channels and zod's per-element parse
+ * took ~180 ms on Node for them (this loop: < 1 ms), on the JS thread at stop (docs/research/engine.md §13).
+ */
+function isTraceChannel(v: unknown): v is (number | null)[] {
+  if (!Array.isArray(v)) return false;
+  // Indexed loop and a bare typeof on purpose: Babel's for-of transform and the polyfilled Number.isFinite each made
+  // this ~30x slower under jest-expo. Payloads come from JSON.parse, which never yields NaN or Infinity.
+  for (let i = 0; i < v.length; i++) {
+    const x: unknown = v[i];
+    if (x !== null && typeof x !== 'number') return false;
+  }
+  return true;
+}
+
+const traceChannelSchema = z.custom<(number | null)[]>(isTraceChannel, { message: 'expected an array of numbers or null' });
+
+/** v1.9 (CONTRACTS §5.5) core `CornerTrace`: one corner's uniform trace, channels as parallel arrays. */
+export const cornerTraceSchema = z
+  .object({
+    cornerIndex: z.number().int(),
+    startOffsetS: z.number(),
+    sampleIntervalS: z.number().positive(),
+    speedMps: traceChannelSchema,
+    leanRad: traceChannelSchema,
+    bikeLeanRad: traceChannelSchema,
+    longAccelMps2: traceChannelSchema,
+    latAccelMps2: traceChannelSchema,
+    /** One character per sample: h, m, l (lowest confidence of the sample's channels) or - (no data). */
+    confidence: z.string().regex(/^[hml-]*$/),
+    braking: z.array(z.object({ startOffsetS: z.number(), endOffsetS: z.number() })),
+    sd: z.object({
+      speedMps: z.number().nullable(),
+      leanRad: z.number().nullable(),
+      bikeLeanRad: z.number().nullable(),
+      longAccelMps2: z.number().nullable(),
+      latAccelMps2: z.number().nullable(),
+    }),
+    /** The acceleration the rider used: never present it as a share of grip (CONTRACTS §5.5). */
+    peakCombinedAccelMps2: measuredValueSchema,
+    peakCombinedOffsetS: z.number().nullable(),
+    confidenceOverall: confidenceSchema.nullable(),
+  })
+  .refine(
+    (t) => {
+      const n = t.confidence.length;
+      return t.speedMps.length === n && t.leanRad.length === n && t.bikeLeanRad.length === n && t.longAccelMps2.length === n && t.latAccelMps2.length === n;
+    },
+    { message: 'trace channels and confidence must have one entry per sample' },
+  );
+
+/**
+ * v1.9 `extras.analysisNotes`. A note this app does not know (a newer core) is dropped instead of rejecting the whole
+ * result; absent in results from older cores.
+ */
+export const analysisNotesSchema = z
+  .array(z.string())
+  .default([])
+  .transform((notes) => notes.filter((n): n is AnalysisNote => (ANALYSIS_NOTES as readonly string[]).includes(n)));
+
+/** core `RideExtras`: on-device analysis, not a wire contract (never part of `submit_ride`). */
 export const rideExtrasSchema = z.object({
   leanHistogramLeftS: z.array(z.number()),
   leanHistogramRightS: z.array(z.number()),
@@ -391,6 +500,10 @@ export const rideExtrasSchema = z.object({
   route: z.array(latLonSchema),
   gnssSpeedLagS: z.number(),
   crashRejections: z.number().int(),
+  // v1.9 (CONTRACTS §5.5), local only; absent in results from older cores
+  cornerTraces: z.array(cornerTraceSchema).default([]),
+  cornerTracesTruncated: z.boolean().default(false),
+  analysisNotes: analysisNotesSchema,
 });
 
 export const routeGeoJsonSchema = z.object({
@@ -421,6 +534,74 @@ export const submitRidePayloadSchema = z.object({
   routeGeoJson: routeGeoJsonSchema.nullable(),
 });
 
+// ------------------------------------------------------------------------------------------------ Same road (§5.6)
+
+/** One metric of a matched corner on this run and the previous run (the rider's own runs only). */
+export const sameRoadComparisonSchema = z.object({
+  current: measuredValueSchema,
+  previous: measuredValueSchema,
+  /** current − previous; null when either value is missing. */
+  delta: z.number().nullable(),
+  /** √(sd₁² + sd₂²); null when either sd is missing. */
+  deltaSd: z.number().nonnegative().nullable(),
+  change: sameRoadChangeSchema,
+});
+
+export const sameRoadCornerSchema = z.object({
+  cornerIndex: z.number().int(),
+  previousCornerIndex: z.number().int(),
+  direction: turnDirectionSchema,
+  apexDistanceM: z.number(),
+  confidence: confidenceSchema,
+  entrySpeedMps: sameRoadComparisonSchema,
+  apexSpeedMps: sameRoadComparisonSchema,
+  exitSpeedMps: sameRoadComparisonSchema,
+  apexToEntrySpeedRatio: sameRoadComparisonSchema,
+  maxLeanRad: sameRoadComparisonSchema,
+  maxBikeLeanRad: sameRoadComparisonSchema,
+  maxDecelMps2: sameRoadComparisonSchema,
+  exitAccelMps2: sameRoadComparisonSchema,
+  smoothnessScore: sameRoadComparisonSchema,
+  braking: z.object({
+    current: brakingPatternSchema,
+    previous: brakingPatternSchema,
+    currentBrakedInCorner: z.boolean(),
+    previousBrakedInCorner: z.boolean(),
+    changed: z.boolean(),
+  }),
+  changed: z.boolean(),
+});
+
+/** A stretch both rides covered in the same direction (distances along each ride's simplified route, m). */
+export const sameRoadStretchSchema = z.object({
+  startM: z.number(),
+  endM: z.number(),
+  lengthM: z.number(),
+  previousStartM: z.number(),
+  previousEndM: z.number(),
+  maxDeviationM: z.number(),
+});
+
+export const sameRoadRunSchema = z.object({
+  previousRideId: z.string(),
+  previousStartedAt: z.string().nullable(),
+  stretches: z.array(sameRoadStretchSchema),
+  matchedLengthM: z.number(),
+  corners: z.array(sameRoadCornerSchema),
+  changedCornerCount: z.number().int(),
+});
+
+/**
+ * `WireJson.compareSameRoad` (CONTRACTS §5.6). `runs` are newest first (time order, never a ranking); rides without
+ * a matched stretch are left out. No run times, no "fastest".
+ */
+export const sameRoadResultSchema = z.object({
+  schemaVersion: z.literal(1),
+  rideId: z.string(),
+  comparedRideCount: z.number().int(),
+  runs: z.array(sameRoadRunSchema),
+});
+
 export type Confidence = z.infer<typeof confidenceSchema>;
 export type MeasuredValue = z.infer<typeof measuredValueSchema>;
 export type Placement = z.infer<typeof placementSchema>;
@@ -436,6 +617,15 @@ export type ObdSignal = z.infer<typeof obdSignalSchema>;
 export type DataQualityNote = z.infer<typeof dataQualityNoteSchema>;
 export type InsightKey = z.infer<typeof insightKeySchema>;
 export type LatLon = z.infer<typeof latLonSchema>;
+export type SunState = z.infer<typeof sunStateSchema>;
+export type GradeKind = z.infer<typeof gradeKindSchema>;
+export type AnalysisNote = z.infer<typeof analysisNoteSchema>;
+export type LightBucket = z.infer<typeof lightBucketSchema>;
+export type LightSummary = z.infer<typeof lightSummarySchema>;
+export type GradePoint = z.infer<typeof gradePointSchema>;
+export type GradeSegment = z.infer<typeof gradeSegmentSchema>;
+export type ClimbSummary = z.infer<typeof climbSummarySchema>;
+export type CornerTrace = z.infer<typeof cornerTraceSchema>;
 export type ObdLive = z.infer<typeof obdLiveSchema>;
 export type LiveMetrics = z.infer<typeof liveMetricsSchema>;
 export type RideSummary = z.infer<typeof rideSummarySchema>;
@@ -449,3 +639,9 @@ export type RideExtras = z.infer<typeof rideExtrasSchema>;
 export type RouteGeoJson = z.infer<typeof routeGeoJsonSchema>;
 export type RideResult = z.infer<typeof rideResultSchema>;
 export type SubmitRidePayload = z.infer<typeof submitRidePayloadSchema>;
+export type SameRoadChange = z.infer<typeof sameRoadChangeSchema>;
+export type SameRoadComparison = z.infer<typeof sameRoadComparisonSchema>;
+export type SameRoadCorner = z.infer<typeof sameRoadCornerSchema>;
+export type SameRoadStretch = z.infer<typeof sameRoadStretchSchema>;
+export type SameRoadRun = z.infer<typeof sameRoadRunSchema>;
+export type SameRoadResult = z.infer<typeof sameRoadResultSchema>;

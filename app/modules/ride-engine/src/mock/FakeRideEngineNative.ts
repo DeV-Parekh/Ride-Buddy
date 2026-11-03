@@ -35,6 +35,16 @@ export class FakeRideEngineNative implements NativeRideEngineModule {
   unfinished: UnfinishedRide[] = [];
   /** Builds the result of a stopped or finalized ride. */
   resultFor: (rideId: string) => unknown = (rideId) => sampleRideResult(rideId);
+  /**
+   * Builds the `compareSameRoad` reply from the parsed inputs (previous rides that are not objects with a `summary`
+   * are skipped, like core). Default: no matched road.
+   */
+  sameRoadFor: (current: { summary: { rideId: string } }, previous: unknown[]) => unknown = (current, previous) => ({
+    schemaVersion: 1,
+    rideId: current.summary.rideId,
+    comparedRideCount: Math.min(previous.length, 50),
+    runs: [],
+  });
 
   private readonly listeners = new Map<NativeEventName, Set<Listener>>();
   private readonly failures = new Map<string, { code: EngineErrorCode; message: string }>();
@@ -234,6 +244,22 @@ export class FakeRideEngineNative implements NativeRideEngineModule {
 
   aggregateStyleProfiles = (entriesJson: string, nowUtcMs: number) =>
     this.run('aggregateStyleProfiles', [entriesJson, nowUtcMs], () => JSON.stringify({ rolling30d: null, allTime: null }));
+
+  compareSameRoad = (currentJson: string, previousJsons: string[]) =>
+    this.run('compareSameRoad', [currentJson, previousJsons], () => {
+      const ride = (json: string): { summary: { rideId: string } } | null => {
+        try {
+          const o = JSON.parse(json) as { summary?: { rideId?: unknown } } | null;
+          return typeof o?.summary?.rideId === 'string' ? (o as { summary: { rideId: string } }) : null;
+        } catch {
+          return null;
+        }
+      };
+      const current = ride(currentJson);
+      if (current === null) throw Object.assign(new Error('the current ride is not a ride summary with corners'), { code: 'INVALID_ARGUMENT' });
+      const previous = previousJsons.map(ride).filter((r) => r !== null && r.summary.rideId !== current.summary.rideId);
+      return JSON.stringify(this.sameRoadFor(current, previous));
+    });
 
   listRawRides = () => this.run('listRawRides', [], () => '[]');
   exportDebugBundle = (rideId: string, notes: string, includeRaw: boolean) =>

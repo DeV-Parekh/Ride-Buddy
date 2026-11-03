@@ -1,6 +1,6 @@
 import type { z } from 'zod';
 
-import { liveMetricsSchema, rideResultSchema } from './contracts';
+import { liveMetricsSchema, rideResultSchema, sameRoadResultSchema } from './contracts';
 import {
   activeRideSchema,
   aggregateResultSchema,
@@ -26,7 +26,14 @@ import {
 } from './engineSchemas';
 import { EngineError, toEngineError } from './errors';
 import { loadNativeModule, type NativeRideEngineModule } from './native';
-import type { RideEngineApi, RideEngineEventName, RideEngineEvents, StartRideOptions, Subscription } from './RideEngine.types';
+import type {
+  RideEngineApi,
+  RideEngineEventName,
+  RideEngineEvents,
+  SameRoadRideInput,
+  StartRideOptions,
+  Subscription,
+} from './RideEngine.types';
 
 /**
  * How native payloads are checked against the schemas:
@@ -43,6 +50,11 @@ export interface CreateRideEngineOptions {
 }
 
 declare const __DEV__: boolean | undefined;
+
+/** Only `summary` and `corners` cross the bridge: a stored or full RideResult object would drag its extras along. */
+function sameRoadJson(r: SameRoadRideInput): string {
+  return typeof r === 'string' ? r : JSON.stringify({ summary: r.summary, corners: r.corners });
+}
 
 function defaultValidation(): ValidationMode {
   return typeof __DEV__ !== 'undefined' && __DEV__ ? 'strict' : 'warn';
@@ -152,6 +164,10 @@ export function createRideEngine(
       json('aggregateStyleProfiles', aggregateResultSchema, () =>
         native.aggregateStyleProfiles(JSON.stringify(entries), nowUtcMs),
       ),
+    compareSameRoad: (current, previous) =>
+      json('compareSameRoad', sameRoadResultSchema, () =>
+        native.compareSameRoad(sameRoadJson(current), previous.map(sameRoadJson)),
+      ),
 
     listRawRides: () => json('listRawRides', rawRideInfoSchema.array(), () => native.listRawRides()),
     exportDebugBundle: (rideId, opts) =>
@@ -216,6 +232,7 @@ export function unavailableRideEngine(): RideEngineApi {
     discardUnfinishedRide: reject,
     reanalyzeRide: reject,
     aggregateStyleProfiles: reject,
+    compareSameRoad: reject,
     listRawRides: () => Promise.resolve([]),
     exportDebugBundle: reject,
     deleteRawRide: reject,

@@ -16,6 +16,7 @@ import app.ridebuddy.engine.logic.EngineException
 import app.ridebuddy.engine.logic.ErrorCode
 import app.ridebuddy.engine.logic.FeatureFlags
 import app.ridebuddy.engine.logic.J
+import app.ridebuddy.engine.logic.SameRoadCall
 import app.ridebuddy.engine.logic.Severity
 import app.ridebuddy.engine.logic.StartRideOptions
 import app.ridebuddy.engine.logic.StorageBudget
@@ -38,6 +39,8 @@ import expo.modules.kotlin.functions.Coroutine
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import java.io.File
 
@@ -301,6 +304,12 @@ class RideEngineModule : Module() {
 
         AsyncFunction("aggregateStyleProfiles") Coroutine { entriesJson: String, nowUtcMs: Double ->
             guard { aggregate(entriesJson, nowUtcMs.toLong()) }
+        }
+
+        // CONTRACTS §5.6 (v1.9). Up to ~1 s of CPU for many long rides (core.md §15.5): on a background dispatcher, so
+        // it holds neither the JS thread nor Expo's shared async-function queue.
+        AsyncFunction("compareSameRoad") Coroutine { currentJson: String, previousJsons: List<String> ->
+            guard { withContext(Dispatchers.Default) { SameRoadCall.compare(currentJson, previousJsons) } }
         }
 
         AsyncFunction("listRawRides") Coroutine { -> guard { J.arr(store.rawRideInfos()).toString() } }

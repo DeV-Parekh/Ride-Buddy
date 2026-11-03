@@ -4,7 +4,7 @@
  * `RideResult.selfTest`, warning codes `low_memory` / `engine_lag` / `engine_disconnected`, `WarningEvent.rideId`
  * nullable (engine_disconnected), and `details.cleared` on the clear edge of a condition warning.
  */
-import type { LiveMetrics, Placement, RideResult, RidingStyleProfile } from './contracts';
+import type { Corner, LiveMetrics, Placement, RideResult, RideSummary, RidingStyleProfile, SameRoadResult } from './contracts';
 
 
 export type EngineState = 'IDLE' | 'STARTING' | 'RECORDING' | 'PAUSED' | 'STOPPING' | 'FINALIZING' | 'RECOVERING';
@@ -97,6 +97,13 @@ export interface BikeGeometry {
   tyreRearWidthMm: number | null;
   leanClass: 'SCOOTER' | 'COMMUTER' | 'STREET' | 'RETRO' | 'CRUISER' | 'ADV' | null;
 }
+
+/**
+ * A ride for `compareSameRoad` (CONTRACTS §5.6): the `summary` and `corners` of a stored ride, either as objects or
+ * as one JSON string of `{"summary":…,"corners":[…]}` (cheapest from SQLite: concatenate the stored JSON columns, no
+ * parse). Extras are not needed and are never sent.
+ */
+export type SameRoadRideInput = string | { summary: RideSummary; corners: Corner[] };
 
 export interface ActiveRide {
   rideId: string;
@@ -270,6 +277,12 @@ export interface RideEngineApi {
     entries: { endedAtUtcMs: number; profileJson: string }[],
     nowUtcMs: number,
   ): Promise<{ rolling30d: RidingStyleProfile | null; allTime: RidingStyleProfile | null }>;
+  /**
+   * v1.9 same road vs the rider's own past runs (core `WireJson.compareSameRoad`, CONTRACTS §5.6), computed on a
+   * background thread. Pass earlier rides newest first (core keeps the newest 50); a previous ride that cannot be
+   * parsed is skipped. Rejects `INVALID_ARGUMENT` only when [current] is not a ride. No rankings and no run times.
+   */
+  compareSameRoad(current: SameRoadRideInput, previous: SameRoadRideInput[]): Promise<SameRoadResult>;
 
   // raw data & diagnostics
   listRawRides(): Promise<RawRideInfo[]>;

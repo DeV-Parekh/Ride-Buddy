@@ -658,3 +658,61 @@ kept). What changed compared with §12.1–§12.3:
   JDK 17 and on **Android below API 35 (Android 15)**: pausing a ride would have crashed with `NoSuchMethodError` on most phones, the
   founder's included. The engine's unit tests caught it on the CI runner (JDK 17). Fix: `add()`, and core plus the engine's Android-free
   code now compile with `-Xjdk-release=17`, so any JDK 21-only call fails at compile time.
+
+## 13. Core 0.3.0 / contracts v1.9 integration (2026-11-03)
+
+What the engine and its TypeScript wrapper do with `summary.light`, `summary.climbs`, `extras.cornerTraces`
+(+ `cornerTracesTruncated`, `analysisNotes`) and `WireJson.compareSameRoad` (CONTRACTS §5.1, §5.5, §5.6; core.md §15).
+
+- **`result.json` carries the new fields unchanged.** `RideRecovery.envelope` re-encodes `WireJson.encodeRideResult`
+  (checked); the regenerated `src/__tests__/fixtures/engine-payloads.json` is identical to the committed one in
+  `rideResult` and `liveMetrics` (light, climbs and 9 traces for 9 corners were already in it).
+- **Schemas (`src/contracts/schemas.ts`).** zod `z.object` strips unknown keys, so before this change the app received
+  the result without the v1.9 fields. Added, typed per CONTRACTS: `rideSummarySchema.light` / `.climbs` (`.nullish()`:
+  null when not computable, absent from older cores), `rideExtrasSchema.cornerTraces` (default `[]`),
+  `cornerTracesTruncated` (default `false`), `analysisNotes` (default `[]`). `dataQualityNoteSchema` is unchanged
+  (closed set; core never writes the v1.9 notes there). `analysisNotes` is deliberately tolerant: a note this app does
+  not know is dropped rather than rejecting the ride. A trace is checked for one channel entry and one confidence
+  character per sample. Older stored results without any of the keys parse (test).
+- **`compareSameRoad(current, previous[])`.** Kotlin `AsyncFunction` → `logic/SameRoadCall` → core; runs on
+  `Dispatchers.Default` inside the module's error guard. That keeps it off the JS thread and off Expo's single
+  async-function queue, which core's ~1 s worst case would otherwise hold. Inputs are `{summary, corners}` JSON strings.
+  The TS wrapper also takes objects, but sends only `summary` and `corners`: extras would triple the parse (core.md
+  §15.5). It rejects `INVALID_ARGUMENT` only when the current ride is not a ride; core skips previous rides it cannot
+  parse. The reply is checked by `sameRoadResultSchema` (§5.6). The engine fixture now includes the reply for two
+  simulated runs of one road (`sameRoad`: 1 run, 9 matched corners, 3.12 km), and the TS schema test runs on it.
+  Simulated runs need a fixed `initialHeadingRad`: with the default random heading, two seeds ride the "same" road in
+  different directions and never match.
+- **Finding for core (simulation, not a real ride).** In those two runs of one road (`twisty(61, 8)`, seeds 61/62,
+  thigh), corner 3 is flagged `LOWER` for `apexSpeedMps` (20.9 vs 22.9 m/s, Δ = −2.03, 2σ = 0.76) and
+  `apexToEntrySpeedRatio`, though the rider did the same thing. This looks like the long-arc apex problem of §15.4: the
+  apex is the point of minimum radius, so on a near-constant arc it falls at different places on each run. Entry and
+  exit speeds were not flagged. The span rule matches the corner correctly, but the apex *values* are still compared
+  point to point.
+
+### 13.1 Stop-path cost (audit-app P8)
+
+`createRideEngine` parses and validates the whole `RideResult` on the JS thread when `stopRide` (and `getRideResult`)
+returns. Measured in Jest (Node 22, this machine, `jest-expo` transform) on a synthesised 3 h result: 480 corners, the
+full 40,000-sample trace budget (1.41 MB of traces), 2,000 route points, 214 + 260 events, 2.19 MB of JSON in all. The
+synthesiser is `src/__tests__/largeResult.ts`, the test is `v19.test.ts`.
+
+| Step | Time (median) |
+|---|---|
+| `JSON.parse`, whole result / without traces | 13–21 ms / 4–8 ms |
+| zod, traces with `z.array(z.number().nullable())` per channel (first version) | **182 ms** (whole result 209 ms) |
+| zod, traces with a one-loop channel check (shipped) | **7 ms** (whole result 28–50 ms) |
+| `engine.stopRide()` end to end, strict, with traces / without traces | **54–75 ms** / 37–41 ms |
+
+- **Fix.** Each trace channel is a `z.custom` with one indexed loop (`null` or `typeof number`). The rule is the same as
+  before (every sample is checked), but it builds no per-element zod issues and no copies. Two pitfalls under the
+  Babel transform (jest-expo; Metro uses the same preset): a `for…of` loop and `Number.isFinite` each made the loop
+  ~30× slower (27–42 ms instead of < 1 ms for 200,000 values). `JSON.parse` never produces NaN or Infinity, so the
+  bare `typeof` check loses nothing. The summary, corners and style schemas are unchanged.
+- **What is left.** Traces now add about 20–30 ms (mostly `JSON.parse` of 1.4 MB) to a 3 h stop. The pre-v1.9 part
+  (480 corners × several `MeasuredValue` refinements) is ~40 ms. The test fails above 150 ms. Hermes interprets and
+  does not JIT, so expect a few times more on a phone. Measure on the POCO X5 Pro before deciding on deeper changes,
+  e.g. delivering traces as an unparsed string next to the result.
+- **App storage.** `rideRepository.saveRideResult` writes `JSON.stringify(r.extras)` into `rides.extras`, so traces
+  (up to 1.4 MB) would sit in the main ride row and be read back with every `getRide`. They belong in their own table
+  or column, read only by the replay view (reported to the app owner).
