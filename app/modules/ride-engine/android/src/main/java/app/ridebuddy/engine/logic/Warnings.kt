@@ -102,10 +102,35 @@ class SensorHealth(
     /** Gaps found since the last call. */
     fun takeGaps(): List<Gap> = ArrayList(pendingGaps).also { pendingGaps.clear() }
 
+    private var armedNs = Long.MIN_VALUE
+
+    /**
+     * The sensors were registered at [nowNs]: from then on a stream that never delivers a single sample also counts as
+     * silent (after [NEVER_SEEN_GRACE_NS]), so a failed registration or an OS that withholds the IMU is reported
+     * instead of recording a ride without motion data in silence.
+     */
+    fun arm(nowNs: Long) {
+        armedNs = nowNs
+    }
+
     /** The stream is silent at [nowNs] (no sample for longer than a gap plus the 200 ms batch latency). */
     fun silent(stream: Stream, nowNs: Long): Boolean {
         val t = lastT[stream.ordinal]
-        return t != Long.MIN_VALUE && nowNs - t > gapNs + 200_000_000L + 500_000_000L
+        if (t == Long.MIN_VALUE) return armedNs != Long.MIN_VALUE && nowNs - armedNs > NEVER_SEEN_GRACE_NS
+        return nowNs - t > gapNs + 200_000_000L + 500_000_000L
+    }
+
+    /** Delivered rates, lag p95 and total gap time, for the periodic `sensor_health` diagnostics line. */
+    fun snapshot(): Map<String, Any?> = mapOf(
+        "accelHz" to rateHz[Stream.ACCEL.ordinal]?.let { Math.round(it * 10) / 10.0 },
+        "gyroHz" to rateHz[Stream.GYRO.ordinal]?.let { Math.round(it * 10) / 10.0 },
+        "lagP95Ms" to lagP95Ns?.let { it / 1_000_000 },
+        "imuGapS" to Math.round(totalImuGapS * 100) / 100.0,
+    )
+
+    companion object {
+        /** How long after [arm] a stream may stay without its first sample (HAL warm-up plus batching). */
+        const val NEVER_SEEN_GRACE_NS = 3_000_000_000L
     }
 
     fun lowRate(stream: Stream): Boolean = rateHz[stream.ordinal]?.let { it < minRateHz } ?: false
@@ -128,6 +153,9 @@ class GnssWatch(private val lostAfterNs: Long = 5_000_000_000L) {
     private var lostSinceNs = Long.MIN_VALUE
     var lost = false
         private set
+
+    /** Sample time of the newest fix, or null before the first one. */
+    val lastFixTNs: Long? get() = lastFixNs.takeIf { it != Long.MIN_VALUE }
 
     fun onFix(tNs: Long) {
         lastFixNs = maxOf(lastFixNs, tNs)

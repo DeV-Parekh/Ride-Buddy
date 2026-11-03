@@ -21,7 +21,7 @@ import { useLiveStore } from '@/engine/liveStore';
 import { engineErrorCode, type LiveMetrics } from '@/engine/types';
 import { confidenceGlyph, confidenceShort, minConfidence } from '@/format/confidence';
 import { formatClock } from '@/format/time';
-import { formatDistance, formatG, formatLean, formatLeanMagnitude, formatSpeed, G0, type Units } from '@/format/units';
+import { formatDistance, formatG, formatLean, formatLeanMagnitude, formatSpeed, G0, speedUnit, type Units } from '@/format/units';
 import { useServices } from '@/services/ServicesProvider';
 
 import { GBall } from './GBall';
@@ -300,21 +300,25 @@ function ToggleButton({ icon, label, on, onPress, testID }: { icon: 'white-balan
 
 function StatusRow({ paused, onBack }: { paused: boolean; onBack: () => void }) {
   const { colors } = useTheme();
-  const [elapsed, gnss, placement] = useLive((m) => [m?.elapsedS ?? null, m?.gnss ?? null, m?.placement ?? null] as const);
-  const g = gnssWord(gnss);
+  // Selectors return what is drawn (formatted text), so a tick that changes nothing visible re-renders nothing (audit P2).
+  const [clock, gWord, gTone, accM, placement] = useLive((m) => {
+    const w = gnssWord(m?.gnss);
+    const acc = m?.gnss.hAccM;
+    return [formatClock(m?.elapsedS ?? null), w.word, w.tone, acc != null && w.word !== 'NO FIX' ? Math.round(acc) : null, m?.placement ?? null] as const;
+  });
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: space.sm, minHeight: 48 }}>
       <Pressable onPress={onBack} accessibilityRole="button" accessibilityLabel="Back to the Garage, the ride keeps recording" hitSlop={12} style={{ minWidth: 48, minHeight: 48, justifyContent: 'center' }}>
         <Icon name="chevron-down" size={28} />
       </Pressable>
       <View style={{ width: 14, height: 14, borderRadius: 7, backgroundColor: paused ? colors.warn : colors.danger }} />
-      <Text variant="headline" weight="700" numeric accessibilityLabel={`${paused ? 'Paused' : 'Recording'}, ride time ${formatClock(elapsed)}`}>
-        {paused ? 'PAUSED' : 'REC'} {formatClock(elapsed)}
+      <Text variant="headline" weight="700" numeric accessibilityLabel={`${paused ? 'Paused' : 'Recording'}, ride time ${clock}`}>
+        {paused ? 'PAUSED' : 'REC'} {clock}
       </Text>
       <View style={{ flex: 1 }} />
-      <Text variant="label" weight="700" tone={g.tone} accessibilityLabel={`GPS ${g.word}`}>
-        GPS {g.word}
-        {gnss?.hAccM != null && g.word !== 'NO FIX' ? ` ${Math.round(gnss.hAccM)} m` : ''}
+      <Text variant="label" weight="700" tone={gTone} accessibilityLabel={`GPS ${gWord}`}>
+        GPS {gWord}
+        {accM !== null ? ` ${accM} m` : ''}
       </Text>
       {placement ? (
         <Text variant="label" tone="text2">
@@ -326,8 +330,8 @@ function StatusRow({ paused, onBack }: { paused: boolean; onBack: () => void }) 
 }
 
 function SpeedBlock({ units, hero }: { units: Units; hero: boolean }) {
-  const [v, conf] = useLive((m) => [m?.speedMps.value ?? null, m?.speedMps.confidence ?? null] as const);
-  const f = formatSpeed(v, units);
+  const [value, conf] = useLive((m) => [formatSpeed(m?.speedMps.value ?? null, units).value, m?.speedMps.confidence ?? null] as const);
+  const f = { value, unit: speedUnit(units) };
   const text = conf === 'medium' ? `≈${f.value}` : f.value;
   return (
     <View style={{ alignItems: 'center' }} accessible accessibilityLabel={`Speed ${f.value} ${units === 'metric' ? 'kilometres per hour' : 'miles per hour'}, ${conf ?? 'no'} confidence`}>
@@ -343,21 +347,25 @@ function SpeedBlock({ units, hero }: { units: Units; hero: boolean }) {
 }
 
 function LeanBlock({ width, arcHeight, units }: { width: number; arcHeight: number; units: Units }) {
-  const [lean, leanConf, maxL, maxLConf, maxR, maxRConf, note] = useLive((m) => {
+  // Whole degrees, as drawn: a sub-degree change does not re-render the block (the dial moves on the UI thread).
+  const [curValue, curSide, leanConf, maxL, maxLConf, maxR, maxRConf, note] = useLive((m) => {
     const v = liveLeanView(m);
-    return [v.cur.value, v.cur.confidence, v.maxL.value, v.maxL.confidence, v.maxR.value, v.maxR.confidence, liveLeanNote(v)] as const;
+    const c = formatLean(v.cur.value);
+    const mag = (x: number | null) => (x === null ? null : formatLeanMagnitude(x));
+    return [v.cur.value === null ? null : c.value, c.side, v.cur.confidence, mag(v.maxL.value), v.maxL.confidence, mag(v.maxR.value), v.maxR.confidence, liveLeanNote(v)] as const;
   });
-  const cur = formatLean(lean);
+  const lean = curValue;
+  const cur = { value: curValue ?? '—', side: curSide };
   const waiting = useLive((m) => leanWaitingText(m, units));
   return (
     <View style={{ alignItems: 'center', width }}>
       <View style={{ flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'space-between', width }}>
-        <View accessible accessibilityLabel={`Max lean left ${formatLeanMagnitude(maxL)}, ${confidenceShort(maxLConf)}`}>
+        <View accessible accessibilityLabel={`Max lean left ${maxL ?? '—'}, ${confidenceShort(maxLConf)}`}>
           <Text variant="tag" tone="text2">
             Max L
           </Text>
           <Text variant="liveMedium" numeric tone={maxLConf === 'low' || maxLConf === null ? 'text3' : 'text'}>
-            {maxL === null ? '—' : `${maxLConf === 'medium' ? '≈' : ''}${formatLeanMagnitude(maxL)}`}
+            {maxL === null ? '—' : `${maxLConf === 'medium' ? '≈' : ''}${maxL}`}
           </Text>
           <Text variant="label" tone="text2">
             {confidenceGlyph(maxLConf)} {confidenceShort(maxLConf)}
@@ -368,12 +376,12 @@ function LeanBlock({ width, arcHeight, units }: { width: number; arcHeight: numb
             {lean === null ? '—' : `${cur.side ?? ''}${leanConf === 'medium' ? '≈' : ''}${cur.value}`}
           </Text>
         </View>
-        <View style={{ alignItems: 'flex-end' }} accessible accessibilityLabel={`Max lean right ${formatLeanMagnitude(maxR)}, ${confidenceShort(maxRConf)}`}>
+        <View style={{ alignItems: 'flex-end' }} accessible accessibilityLabel={`Max lean right ${maxR ?? '—'}, ${confidenceShort(maxRConf)}`}>
           <Text variant="tag" tone="text2">
             Max R
           </Text>
           <Text variant="liveMedium" numeric tone={maxRConf === 'low' || maxRConf === null ? 'text3' : 'text'}>
-            {maxR === null ? '—' : `${maxRConf === 'medium' ? '≈' : ''}${formatLeanMagnitude(maxR)}`}
+            {maxR === null ? '—' : `${maxRConf === 'medium' ? '≈' : ''}${maxR}`}
           </Text>
           <Text variant="label" tone="text2">
             {confidenceGlyph(maxRConf)} {confidenceShort(maxRConf)}
@@ -430,8 +438,12 @@ const combinedG = (m: LiveMetrics | null): number | null => {
 };
 
 function GBlock({ size }: { size: number }) {
-  const [g, braking, gConf] = useLive((m) => [combinedG(m), m?.braking.active ?? false, minConfidence([m?.longAccelMps2.confidence, m?.latAccelMps2.confidence])] as const);
-  const f = formatG(g);
+  const [gValue, braking, gConf] = useLive((m) => {
+    const c = combinedG(m);
+    return [c === null ? null : formatG(c).value, m?.braking.active ?? false, minConfidence([m?.longAccelMps2.confidence, m?.latAccelMps2.confidence])] as const;
+  });
+  const g = gValue;
+  const f = { value: gValue ?? '—' };
   const gText = g === null || gConf === null ? '—' : `${gConf === 'medium' ? '≈' : ''}${f.value} g`;
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: space.md }}>
@@ -449,8 +461,13 @@ function GBlock({ size }: { size: number }) {
 }
 
 function HealthBlock({ units, large, stacked }: { units: Units; large: boolean; stacked: boolean }) {
-  const [dist, distConf, moving] = useLive((m) => [m?.distanceM.value ?? null, m?.distanceM.confidence ?? null, m?.movingTimeS ?? null] as const);
-  const d = formatDistance(dist, units);
+  const [distValue, distUnit, distConf, moving] = useLive((m) => {
+    const v = m?.distanceM.value ?? null;
+    const fd = formatDistance(v, units);
+    return [v === null ? null : fd.value, fd.unit, m?.distanceM.confidence ?? null, formatClock(m?.movingTimeS ?? null)] as const;
+  });
+  const dist = distValue;
+  const d = { value: distValue ?? '—', unit: distUnit };
   return (
     <View style={{ flexDirection: stacked ? 'column' : 'row', gap: stacked ? space.xs : space.xl, justifyContent: 'center' }}>
       <View accessible accessibilityLabel={dist === null ? 'Distance not available' : `Distance ${d.value} ${d.unit}, ${confidenceShort(distConf)}`}>
@@ -472,12 +489,12 @@ function HealthBlock({ units, large, stacked }: { units: Units; large: boolean; 
           </Text>
         ) : null}
       </View>
-      <View accessible accessibilityLabel={`Moving time ${formatClock(moving)}`}>
+      <View accessible accessibilityLabel={`Moving time ${moving}`}>
         <Text variant="tag" tone="text2">
           Moving
         </Text>
         <Text variant={large ? 'liveLarge' : 'liveMedium'} numeric numberOfLines={1} adjustsFontSizeToFit>
-          {formatClock(moving)}
+          {moving}
         </Text>
       </View>
     </View>

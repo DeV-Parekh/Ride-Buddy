@@ -18,6 +18,21 @@ module.exports = {
       displayName: 'ui',
       preset: 'jest-expo',
       testMatch: ['<rootDir>/src/**/*.test.tsx'],
+      testPathIgnorePatterns: ['\\.perf\\.test\\.tsx$'],
+      transformIgnorePatterns,
+      moduleNameMapper,
+      setupFiles: [
+        '@shopify/react-native-skia/jestSetup.js',
+        'react-native-gesture-handler/jestSetup.js',
+        '<rootDir>/jest.setup.ts',
+      ],
+    },
+    {
+      // Render-count measurements with the React Compiler on, as in the APK (src/test/compilerTransformer.js).
+      displayName: 'perf',
+      preset: 'jest-expo',
+      testMatch: ['<rootDir>/src/**/*.perf.test.tsx'],
+      transform: { '\\.[jt]sx?$': '<rootDir>/src/test/compilerTransformer.js' },
       transformIgnorePatterns,
       moduleNameMapper,
       setupFiles: [

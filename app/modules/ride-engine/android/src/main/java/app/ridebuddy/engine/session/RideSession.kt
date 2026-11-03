@@ -132,6 +132,21 @@ class RideSession private constructor(
 
     val isActive: Boolean get() = state == EngineState.RECORDING || state == EngineState.PAUSED || state == EngineState.RECOVERING
 
+    /** Boot time of the newest GNSS fix this session received, or null (e.g. no location access after a restart). */
+    val lastGnssFixTNs: Long? get() = gnssWatch.lastFixTNs
+
+    /** How this session began: `START`, or the recovery path (`STICKY` / `USER_RESUME`). */
+    val startPath: String get() = restartPath.ifEmpty { "START" }
+
+    /** Delivered IMU rates, lag, gaps and drop counters (the service logs it every minute and at stop, for field analysis). */
+    fun healthSnapshot(): Map<String, Any?> = health.snapshot() + mapOf(
+        "droppedNonMonotonic" to droppedNonMonotonic,
+        "queueDropped" to pendingDropped,
+        "ioQueuedBytes" to io.queuedBytes(),
+        "rawDisabled" to rawDisabled,
+        "segment" to recorder?.index,
+    )
+
     // ------------------------------------------------------------------------------------------------ samples
 
     fun onAccel(s: AccelSample) {
@@ -423,7 +438,7 @@ class RideSession private constructor(
         journal = journal.copy(state = JournalState.STOPPED, lastAliveElapsedNs = now, lastAliveUtcMs = host.utcMs())
         store.writeJournal(journal)
         setState(EngineState.FINALIZING, StateReason.USER)
-        host.log(rideId, "ride_stopped", mapOf("segments" to journal.segments.size, "droppedNonMonotonic" to droppedNonMonotonic))
+        host.log(rideId, "ride_stopped", mapOf("segments" to journal.segments.size) + healthSnapshot())
         return StoppedRide(journal, p, end, journal.segments.size)
     }
 
@@ -557,6 +572,7 @@ class RideSession private constructor(
             val s = RideSession(journal, store, io, host, rbrDevice, sensors, policy)
             s.openSegment(nowNs, utcMs)
             s.processor = RideProcessor(s.journal.rideConfig())
+            s.health.arm(nowNs)
             store.writeJournal(s.journal)
             s.setState(EngineState.RECORDING, StateReason.USER)
             host.log(rideId, "ride_started", mapOf("selfTest" to options.selfTest, "bootCount" to bootCount))
@@ -590,6 +606,7 @@ class RideSession private constructor(
             s.restartGapS = (nowNs - journal.lastAliveElapsedNs).coerceAtLeast(0) / 1e9
             s.recoveryBeforeIndex = (journal.segments.maxOfOrNull { it.index } ?: -1) + 1
             s.restartFloorNs = nowNs
+            s.health.arm(nowNs)
             s.pending = ArrayDeque()
             s.state = EngineState.RECOVERING
             s.openSegment(nowNs, utcMs)

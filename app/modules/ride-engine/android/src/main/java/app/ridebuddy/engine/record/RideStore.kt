@@ -20,7 +20,12 @@ class RideStore(val root: File) {
         return File(ridesDir, rideId)
     }
 
-    fun segmentFile(rideId: String, index: Int): File = File(rideDir(rideId), "%04d.rbr".format(index))
+    /**
+     * `NNNN.rbr` with ASCII digits whatever the phone's language: `"%04d".format` uses the default locale, which writes
+     * Devanagari/Bengali/Arabic digits on Marathi, Bengali, Nepali, Arabic or Persian phones, and [segmentFiles] (ASCII
+     * `[0-9]`) would then find no segment (no recovery, replay, export or retention).
+     */
+    fun segmentFile(rideId: String, index: Int): File = File(rideDir(rideId), segmentName(index))
     fun journalFile(rideId: String): File = File(rideDir(rideId), "ride.json")
     fun resultFile(rideId: String): File = File(rideDir(rideId), "result.json")
     fun ackFile(rideId: String): File = File(rideDir(rideId), "result.acked")
@@ -136,7 +141,9 @@ class RideStore(val root: File) {
     }
 
     companion object {
-        private val SEGMENT_NAME = Regex("^\\d{4}\\.rbr$")
+        private val SEGMENT_NAME = Regex("^[0-9]{4}\\.rbr$")
+
+        fun segmentName(index: Int): String = String.format(java.util.Locale.ROOT, "%04d.rbr", index)
         private const val MAX_LOG_BYTES = 2L * 1024 * 1024
     }
 }
