@@ -145,6 +145,7 @@ object SameRoad {
     /** 1σ of one corner's smoothness score between repeat runs of the same corner (simulation, core.md §15.4). */
     const val CORNER_SCORE_SD = 6.0
     private const val CELL_M = 60.0
+    internal var debug: ((String) -> Unit)? = null
 
     /** One ride as the matcher needs it: its simplified route (`extras.route` or the decoded `summary.route`) and corners. */
     data class Ride(val rideId: String, val startedAt: String?, val route: List<LatLon>, val corners: List<Corner>)
@@ -306,6 +307,7 @@ object SameRoad {
                 lastK = k
             }
         }
+        debug?.invoke((0 until m).joinToString(" ") { "${dense[it].s.toInt()}:${if (u[it].isNaN()) "-" else u[it].toInt().toString()}" })
         // Runs with monotone progress.
         val out = ArrayList<Stretch>()
         var k = 0
