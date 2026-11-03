@@ -15,6 +15,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
@@ -90,6 +91,37 @@ class ContractShapeTest {
         val corner = run.result.corners.first { it.braking.maxDecelMps2.value != null }
         val actual = Json.parseToJsonElement(RideJson.encodeToString(Corner.serializer(), corner))
         assertSameShape(exampleAfter("### 5.2 Corner"), actual, "corner")
+    }
+
+    @Test
+    fun cornerTraceMatchesTheContractExample() {
+        val trace = run.result.extras.cornerTraces.first { it.braking.isNotEmpty() && it.peakCombinedAccelMps2.value != null }
+        val actual = Json.parseToJsonElement(RideJson.encodeToString(app.ridebuddy.core.CornerTrace.serializer(), trace))
+        assertSameShape(exampleAfter("### 5.5 Corner trace"), actual, "cornerTrace")
+    }
+
+    @Test
+    fun sameRoadResultMatchesTheContractExample() {
+        val o = SimOptions(placement = SimPlacement.THIGH, initialHeadingRad = 1.0)
+        val r = SimHarness.run(Scenarios.twisty(42, 12), o, 46).result
+        val other = SimHarness.run(Scenarios.twisty(42, 12), o, 47).result
+        val json = app.ridebuddy.core.WireJson.compareSameRoad(
+            app.ridebuddy.core.WireJson.encodeRideResult(r), listOf(app.ridebuddy.core.WireJson.encodeRideResult(other)),
+        )
+        val actual = Json.parseToJsonElement(json).jsonObject
+        val expected = exampleAfter("### 5.6 Same road")
+        assertEquals(expected.keys, actual.keys, "sameRoad keys")
+        val runs = actual["runs"]!!.jsonArray
+        assertTrue(runs.isNotEmpty(), "the same twisty program ridden again (different sensors) matches")
+        val expRun = expected["runs"]!!.jsonArray.first().jsonObject
+        val actRun = runs.first().jsonObject
+        assertEquals(expRun.keys, actRun.keys, "run keys")
+        assertSameShape(expRun["stretches"]!!, actRun["stretches"]!!, "stretches")
+        val expCorner = expRun["corners"]!!.jsonArray.first().jsonObject
+        val actCorner = actRun["corners"]!!.jsonArray.first().jsonObject
+        assertEquals(expCorner.keys, actCorner.keys, "corner keys")
+        assertEquals(expCorner["entrySpeedMps"]!!.jsonObject.keys, actCorner["entrySpeedMps"]!!.jsonObject.keys)
+        assertSameShape(expCorner["braking"]!!, actCorner["braking"]!!, "braking")
     }
 
     @Test

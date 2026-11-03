@@ -164,6 +164,9 @@ Confidence is the **minimum** of the metric rule below and every applicable cap.
 | Long/lat acceleration | sd ≤ 0.3 m/s² | sd ≤ 0.8 m/s² | otherwise |
 | Elevation gain/loss | barometer present and stable | GNSS only with median vAcc ≤ 5 m | otherwise |
 | Scores (smoothness, consistency) | basisCount ≥ 20 events | ≥ 8 | otherwise (shown as "early estimate") |
+| Grade (v1.9, climbs) | sd ≤ 0.005 (0.5 %-points), and the elevation rule is high | sd ≤ 0.015, and the elevation rule is ≥ medium | otherwise |
+| Climb length (v1.9) | the distance rule, capped by the elevation rule | | |
+| Day/twilight/night time and distance (v1.9) | GNSS UTC and positions valid, \|lat\| ≤ 72° | \|lat\| > 72° (sunrise/sunset less certain) | mock location. Distance is also capped by `distanceM`'s confidence |
 
 Caps:
 - `placement = UNKNOWN`, or a placement change within the evaluation window → at most `medium`.
@@ -298,7 +301,33 @@ Core produces it. It is stored in `rides.summary` (jsonb), and selected fields a
   },
   "events": { "crashCandidates": 0, "sosSent": false },
   "obd": null,
-  "rawSegments": { "count": 7, "formatVersion": "1.0" }
+  "rawSegments": { "count": 7, "formatVersion": "1.0" },
+  "light": {
+    "method": "NOAA_SOLAR_ELEVATION", "confidence": "high",
+    "day": { "movingTimeS": { "value": 8100.0, "confidence": "high", "sd": 60.0 }, "distanceM": { "value": 146200.0, "confidence": "high", "sd": 760.0 } },
+    "civilTwilight": { "movingTimeS": { "value": 1320.0, "confidence": "high", "sd": 84.9 }, "distanceM": { "value": 23300.0, "confidence": "high", "sd": 1400.0 } },
+    "night": { "movingTimeS": { "value": 780.0, "confidence": "high", "sd": 60.0 }, "distanceM": { "value": 12840.0, "confidence": "high", "sd": 1010.0 } },
+    "unknownMovingTimeS": 0.0,
+    "startState": "DAY",
+    "transitions": [ { "offsetS": 9810.4, "state": "CIVIL_TWILIGHT" }, { "offsetS": 11200.9, "state": "NIGHT" } ]
+  },
+  "climbs": {
+    "source": "GNSS", "minHeightChangeM": 30.0, "minLengthM": 500.0, "truncated": false,
+    "segments": [
+      {
+        "kind": "CLIMB",
+        "start": { "offsetS": 2210.5, "lat": 13.3702, "lon": 77.6835, "altM": 905.2 },
+        "end": { "offsetS": 2790.1, "lat": 13.3687, "lon": 77.6954, "altM": 1401.8 },
+        "lengthM": { "value": 7420.0, "confidence": "medium", "sd": 160.0 },
+        "heightChangeM": { "value": 496.6, "confidence": "medium", "sd": 50.2 },
+        "meanGradeRatio": { "value": 0.0669, "confidence": "medium", "sd": 0.0071 },
+        "maxGradeRatio": { "value": 0.0912, "confidence": "low", "sd": 0.0162 },
+        "maxGradeWindowM": 500.0,
+        "maxGradeStartOffsetS": 2561.0,
+        "confidence": "medium"
+      }
+    ]
+  }
 }
 ```
 
@@ -307,6 +336,21 @@ Rules:
 - `dataQuality.notes` keys come from a closed set owned by core, documented in `core/README.md`. Examples: `GNSS_GAP_TUNNEL`, `PLACEMENT_CHANGED`, `LOW_IMU_RATE`, `SERVICE_RESTART`, `NO_GYRO`.
 - `route` is the **owner's full route**. The copy visible to others is trimmed by privacy zones in the DB (§10).
 - `obd` is `{ "signalsRecorded": [...], "coolantMaxC", "batteryMinV", "dtcsSeen": ["P0123"] }` or null.
+- **`light` (v1.9, nullable; absent from older cores).** Riding by daylight, civil twilight and night. Each instant is
+  classified by the unrefracted solar elevation (NOAA Solar Calculator / Meeus equations) at its GNSS UTC time and the
+  nearest accepted GNSS position: `DAY` above −0.833°, `CIVIL_TWILIGHT` from −6° to −0.833°, `NIGHT` below −6°.
+  `movingTimeS` counts post-ride moving time; `distanceM` splits `distanceM` in proportion to the distance ridden in
+  each state, so the three add up to it. The sd puts ±1 min (1σ) on every transition (time) and that minute at the
+  speed of the moment (distance). Moving time more than 30 min from any position fix is `unknownMovingTimeS`.
+  `transitions` lists at most 12 state changes. null when the ride has no GNSS position or no plausible GNSS UTC.
+  It describes the Sun only: never visibility, street lighting or headlight use.
+- **`climbs` (v1.9, nullable; absent from older cores).** Sustained climbs (`CLIMB`) and descents (`DESCENT`), at most
+  20 (`truncated` when more qualified; the largest by |height change| are kept), in time order. They are found on the
+  same distance-based elevation profile as `elevation.gainM`. A segment counts from `minHeightChangeM` and
+  `minLengthM`: with a barometer (`source` `BARO`/`FUSED`) 20 m and 300 m, steepest grade over 200 m; GNSS only 30 m
+  and 500 m, steepest over 500 m, and never `high`. `heightChangeM`, `meanGradeRatio` and `maxGradeRatio` are signed
+  (negative downhill); grades are ratios (0.067 = 6.7 %). `altM` is in `elevation.altRef`. Segment ends carry a ride
+  offset and, when a fix is near, a position. `confidence` is the lower of the height and mean-grade confidences.
 
 ### 5.2 Corner (schemaVersion 1)
 
@@ -389,6 +433,103 @@ Rules:
 - `insights[].key` comes from a closed set owned by core. The app localises the text. Insight keys MUST NOT reference speed values.
 - `leftRightBalance` = (maxRight − maxLeft) / max(maxLeft, maxRight), in [−1, 1].
 - v1.8: `leanUsage.p50Rad`/`p95Rad` are over the ticks inside detected corners (entry..exit), not all moving ticks. `cornerConsistency.basisCount` is Σ(n_class − 1), and its confidence is at most `medium` unless one corner class has ≥ 8 corners.
+
+### 5.5 Corner trace (v1.9, on-device only)
+
+`RideExtras.cornerTraces` (the engine envelope's `extras`, never part of `submit_ride`) holds one trace per corner for
+replay and the traction-circle (g-g) view, in corner order. `extras.cornerTracesTruncated` is true when the size
+budget stopped before the last corner. `extras.analysisNotes` lists v1.9 analyses that failed and were left out
+(`LIGHT_FAILED`, `CLIMBS_FAILED`, `CORNER_TRACES_FAILED`); the rest of the result is unaffected.
+
+```json
+{
+  "cornerIndex": 12,
+  "startOffsetS": 1829.4,
+  "sampleIntervalS": 0.1,
+  "speedMps": [16.31, 16.2, 16.02],
+  "leanRad": [0.012, 0.031, null],
+  "bikeLeanRad": [0.014, 0.036, null],
+  "longAccelMps2": [-0.42, -1.1, -1.95],
+  "latAccelMps2": [0.11, 0.3, 0.52],
+  "confidence": "hhm",
+  "braking": [ { "startOffsetS": 1830.2, "endOffsetS": 1833.9 } ],
+  "sd": { "speedMps": 0.18, "leanRad": 0.021, "bikeLeanRad": 0.041, "longAccelMps2": 0.21, "latAccelMps2": 0.19 },
+  "peakCombinedAccelMps2": { "value": 4.83, "confidence": "high", "sd": 0.22 },
+  "peakCombinedOffsetS": 1834.4,
+  "confidenceOverall": "medium"
+}
+```
+
+- Samples are uniform from `startOffsetS` every `sampleIntervalS`: 10 Hz from 3 s before entry to 3 s after exit;
+  a corner longer than 30 s (with the padding) is sampled at 5 Hz or less (≤ 300 samples). The whole ride holds at
+  most 40,000 samples (≈ 1.5 MB of JSON, 36.7 B per sample measured): above that every corner is sampled at 5 Hz,
+  and corners beyond the budget get no trace. Measured on a simulated 2.8 h ride with 480 corners: 31,811 samples,
+  1.17 MB, 2.4 KB per corner.
+- Channels are parallel arrays, `null` where not estimable (lean below 4 m/s). Signs follow §1.4. `leanRad` is the
+  effective lean (§3.3), `bikeLeanRad` the bike lean with `summary.lean.bike.method`.
+- `confidence` has one character per sample: `h`, `m`, `l` for the lowest confidence of that sample's channels, or
+  `-` for no data. The lateral channel (v·ψ̇) is `l` from a bag or during a head check, like lean; longitudinal
+  samples of an event the IMU under-read against GNSS are `l` (audit H4). `sd` holds the median 1σ per channel.
+- `peakCombinedAccelMps2` is the largest √(a_long² + a_lat²) sustained for 0.3 s between entry and exit. The UI MUST
+  present it as the acceleration the rider used, **never as a share of grip**: tyre-road friction is unknown.
+- Why local only: ≈ 2.4 KB per corner would be ten times the 0.23 KB a stored corner costs (ARCHITECTURE §5) and
+  overflow the 4 KiB per-corner cap of `submit_ride`.
+
+### 5.6 Same road vs your own past runs (v1.9, on-device)
+
+`WireJson.compareSameRoad(currentJson, previousJsons)` (core `SameRoad.compare`) compares this ride with the rider's
+own earlier rides from local storage. Each input is an object with `summary` and `corners` (the engine envelope or
+`{summary, corners}`; extras are not needed). It returns:
+
+```json
+{
+  "schemaVersion": 1,
+  "rideId": "01928f3e-7c1a-7b4e-9a2d-3f5e6a7b8c9d",
+  "comparedRideCount": 4,
+  "runs": [
+    {
+      "previousRideId": "01928f3e-0000-7b4e-9a2d-3f5e6a7b8c9d",
+      "previousStartedAt": "2026-09-28T01:10:00.000Z",
+      "stretches": [ { "startM": 1240.0, "endM": 9880.0, "lengthM": 8640.0, "previousStartM": 300.0, "previousEndM": 8925.5, "maxDeviationM": 14.2 } ],
+      "matchedLengthM": 8640.0,
+      "changedCornerCount": 1,
+      "corners": [
+        {
+          "cornerIndex": 12, "previousCornerIndex": 9, "direction": "RIGHT", "apexDistanceM": 6.1, "confidence": "high",
+          "entrySpeedMps": { "current": { "value": 13.1, "confidence": "high", "sd": 0.2 }, "previous": { "value": 16.2, "confidence": "high", "sd": 0.2 }, "delta": -3.1, "deltaSd": 0.2828, "change": "LOWER" },
+          "apexSpeedMps": { "current": {}, "previous": {}, "delta": null, "deltaSd": null, "change": "NOT_COMPARABLE" },
+          "exitSpeedMps": { "current": {}, "previous": {}, "delta": null, "deltaSd": null, "change": "NOT_COMPARABLE" },
+          "apexToEntrySpeedRatio": { "current": {}, "previous": {}, "delta": null, "deltaSd": null, "change": "NOT_COMPARABLE" },
+          "maxLeanRad": { "current": {}, "previous": {}, "delta": null, "deltaSd": null, "change": "NO_CLEAR_CHANGE" },
+          "maxBikeLeanRad": { "current": {}, "previous": {}, "delta": null, "deltaSd": null, "change": "NO_CLEAR_CHANGE" },
+          "maxDecelMps2": { "current": {}, "previous": {}, "delta": null, "deltaSd": null, "change": "NO_CLEAR_CHANGE" },
+          "exitAccelMps2": { "current": {}, "previous": {}, "delta": null, "deltaSd": null, "change": "NO_CLEAR_CHANGE" },
+          "smoothnessScore": { "current": {}, "previous": {}, "delta": null, "deltaSd": null, "change": "NO_CLEAR_CHANGE" },
+          "braking": { "current": "TRAIL_BRAKING", "previous": "BEFORE_TURN_IN", "currentBrakedInCorner": true, "previousBrakedInCorner": false, "changed": true },
+          "changed": true
+        }
+      ]
+    }
+  ]
+}
+```
+
+(`{}` abbreviates a MeasuredValue.) Rules:
+- **Road matching.** This ride's simplified route is resampled every 20 m; each point pairs with the nearest point of
+  the previous route within 30 m whose direction differs by ≤ 60°, preferring the pairing that continues the
+  previous one. Runs with non-decreasing progress along both routes (gaps of ≤ 7 points) form a stretch, which counts
+  from 2 km. The pairing is a monotone coupling, so a stretch's Fréchet distance is ≤ 30 m plus the resampling step.
+  Direction-aware: the same road ridden the other way never matches. A ride is never compared with itself.
+- **Corners** match when they have the same direction, lie on the same stretch, and have apexes ≤ 25 m apart (§5.3)
+  or entry–exit spans along the road overlapping by at least half the shorter span (on a long arc every point is an
+  apex, §5.2). One-to-one, nearest apex first.
+- **Change rule.** `delta` = current − previous, `deltaSd` = √(sd₁² + sd₂²). `change` is `HIGHER`/`LOWER` only when
+  |delta| > 2·deltaSd and both values are ≥ medium; `NO_CLEAR_CHANGE` otherwise; `NOT_COMPARABLE` when a value, its sd
+  or the confidence is missing. The corner score has no per-corner sd, so 6 points (above the simulated repeat-run
+  spread of 3.4) is used for each side. `braking.changed` needs both corners ≥ medium.
+- **No rankings, no times.** Previous runs are listed newest first; corners in this ride's order. There are no run
+  times, no stretch durations and no "fastest" anything. Speeds are compared only with the rider's own earlier run of
+  the same corner. At most 50 previous rides are considered (the newest).
 
 ### 5.4 Group style cards (no rankings, normative)
 
@@ -831,6 +972,10 @@ The keys are binding. The compiled-in defaults are below. A remote value from `f
 | `raw_upload` | `true` (also requires the `raw_upload` consent) |
 | `style_insights` | `true` |
 | `sentry` | `true` (also requires the `crash_reporting` consent) |
+| `daylight_stats` (v1.9) | `false`: app UI for `summary.light` (core always computes it) |
+| `climbs` (v1.9) | `false`: app UI for `summary.climbs` |
+| `corner_replay` (v1.9) | `false`: app UI for `extras.cornerTraces` (replay, g-g view) |
+| `matched_runs` (v1.9) | `false`: app UI for the same-road comparison (§5.6) |
 
 ---
 
@@ -913,4 +1058,16 @@ WebSocket-only codes:
   - §4: motion rule (start hold, noise-aware stop threshold) and post-ride motion from the smoothed speed (stop-and-go: audit H5).
   - §5.1 semantics (no field change): GNSS gaps bridged by scaled dead reckoning (H1); the speed filter starts from two agreeing fixes and Doppler speeds > 70 m/s are dropped (H2); GNSS-only elevation from a distance-based turning-point profile with a noise-calibrated sd, `low` unless gain ≥ 3 sd (H3); braking/acceleration events the IMU under-reads against GNSS have no jerks and are `low` (H4); lean from a bag is `low` and gets no corner or lean-balance insights (H6).
   - §5.3: `leanUsage` p50/p95 over cornering ticks; corner-consistency basis and cap.
-
+- **v1.9 (2026-11-03)**: Core ride features A3, A4, A7, A8 (docs/research/features.md §5, docs/research/core.md §15). Additive; no
+  existing field, name or value changes (checked against the previous fixture: only `coreVersion` differs). `coreVersion` 0.3.0.
+  - §3.2: confidence rules for grade, climb length and day/twilight/night.
+  - §5.1: `RideSummary.light` (day / civil twilight / night moving time and distance, NOAA solar elevation) and `RideSummary.climbs`
+    (climbs and descents with length, height change, mean and steepest grade ±; GNSS only ≥ 30 m and ≥ 500 m). Both nullable, about
+    0.6 KB and ≤ 11 KB; the DB stores them inside `summary` unvalidated (the 48 KiB cap applies).
+  - §5.5: `RideExtras.cornerTraces` (10 Hz per-corner trace, combined acceleration, never "% of grip"), `cornerTracesTruncated`,
+    `analysisNotes`. On-device only, not in `submit_ride`.
+  - §5.6: `WireJson.compareSameRoad` / `SameRoad.compare`: matched stretches and corners vs the rider's own past runs, changes only
+    beyond 2σ, no rankings or times.
+  - §11: proposed UI flags `daylight_stats`, `climbs`, `corner_replay`, `matched_runs` (default off).
+  - A failure in any new analysis leaves it out (null/empty + `extras.analysisNotes`) and never changes the rest of the result. New
+    notes are **not** added to `dataQuality.notes`, whose closed set the app's schema enforces.

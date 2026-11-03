@@ -45,6 +45,7 @@ internal object ClimbDetector {
     const val RISING_GRADE = 0.01
     const val PLATEAU_M = 600.0
     const val MAX_SEGMENTS = 20
+    const val RELATIVE_TRIM = 0.05
     const val GNSS_SCALE_SD = 0.10
     const val BARO_SCALE_SD = 0.05
     private const val DISTANCE_SCALE_SD = 0.003
@@ -69,19 +70,23 @@ internal object ClimbDetector {
         val scale = if (gnss) GNSS_SCALE_SD else BARO_SCALE_SD
         val riseFloor = max(minRise, 3 * sqrt(2.0) * sigma)
         val h = p.altM
+        val hf = p.altFineM
         val step = p.stepM
         val w = max(1, (window / step).roundToInt())
         val elevConf = if (mock) Confidence.LOW else ConfidenceRules.elevation(p.baro && p.stable, p.medianVAccM)
 
         val found = ArrayList<GradeSegment>()
         for ((from, to, dir) in legs(h, band)) {
-            for ((a, b) in climbsInLeg(h, from, to, dir, w, step)) {
-                val dh = h[b] - h[a]
-                val len = (b - a) * step
+            for ((a0, b0) in climbsInLeg(h, from, to, dir, w, step)) {
+                val (a, b) = refine(p, a0, b0, dir)
+                val seg = segment(p, a, b, dir, w, step, sigma, scale, if (gnss) max(3.0, 2 * sigma) else 1.5, elevConf, offsetOfBootS, positionAt)
+                    ?: continue
+                val dh = seg.heightChangeM.value ?: continue
+                val len = seg.lengthM.value ?: continue
                 if (abs(dh) < riseFloor || len < minLen) continue
-                val g = dh / len
+                val g = seg.meanGradeRatio.value ?: continue
                 if (abs(g) < MIN_MEAN_GRADE || abs(g) > MAX_PLAUSIBLE_GRADE) continue
-                found.add(segment(p, a, b, dir, w, step, sigma, scale, elevConf, offsetOfBootS, positionAt))
+                found.add(seg)
             }
         }
         val kept = if (found.size > MAX_SEGMENTS) {
@@ -159,31 +164,67 @@ internal object ClimbDetector {
         }.filter { it.second > it.first }
     }
 
+    /**
+     * Segment ends on the narrow-mean profile: the extreme within the wide mean's half-width of each end (the wide
+     * mean spreads a slope by that much on each side).
+     */
+    private fun refine(p: ElevationProfile, a: Int, b: Int, dir: Int): Pair<Int, Int> {
+        val hf = p.altFineM
+        val half = (p.halfWindowM / p.stepM).roundToInt()
+        if (half <= 1) return Pair(a, b)
+        var a2 = a
+        for (i in max(0, a - half)..min(b - 1, a + half)) if (dir * hf[i] < dir * hf[a2]) a2 = i
+        var b2 = b
+        for (i in max(a2 + 1, b - half)..min(hf.size - 1, b + half)) if (dir * hf[i] > dir * hf[b2]) b2 = i
+        return Pair(a2, max(b2, a2 + 1))
+    }
+
+    /**
+     * The segment between the extremes [a] (low) and [b] (high, mirrored for a descent). Its slope is measured between
+     * the points where the profile leaves the low by [delta] and last comes within [delta] of the high, so the flat
+     * road (and its noise extremes) around a climb does not count; the height and length then add back the two
+     * [delta] ends at that slope.
+     */
     private fun segment(
-        p: ElevationProfile, a: Int, b: Int, dir: Int, w: Int, step: Double, sigma: Double, scale: Double, elevConf: Confidence,
-        offsetOfBootS: (Double) -> Double, positionAt: (Long) -> Pair<Double, Double>?,
-    ): GradeSegment {
-        val h = p.altM
-        val dh = h[b] - h[a]
-        val len = (b - a) * step
-        val g = dh / len
-        // Steepest window.
-        var steepI = a
+        p: ElevationProfile, a: Int, b: Int, dir: Int, w: Int, step: Double, sigma: Double, scale: Double, deltaMin: Double,
+        elevConf: Confidence, offsetOfBootS: (Double) -> Double, positionAt: (Long) -> Pair<Double, Double>?,
+    ): GradeSegment? {
+        val h = p.altFineM
+        // Also ≥ 5 % of the climb: a slow drift before or after it (weather, airflow, GNSS wander) is not part of it.
+        val delta = max(deltaMin, RELATIVE_TRIM * abs(h[b] - h[a]))
+        var a1 = a
+        while (a1 + 1 < b && dir * (h[a1 + 1] - h[a]) <= delta) a1++
+        var b1 = b
+        while (b1 - 1 > a1 && dir * (h[b] - h[b1 - 1]) <= delta) b1--
+        if (b1 <= a1) return null
+        val inner = (b1 - a1) * step
+        val g = (h[b1] - h[a1]) / inner
+        if (dir * g <= 0) return null
+        val extra = min(delta / abs(g), 0.5 * ((b - a) * step - inner).coerceAtLeast(0.0))
+        val len = inner + 2 * extra
+        val dh = g * len
+        val shift = (extra / step).roundToInt()
+        val aOut = max(a, a1 - shift)
+        val bOut = min(b, b1 + shift)
+        // Steepest window (inside the measured slope).
+        var steepI = a1
         var steep = g
-        var windowM = len
-        if (b - a > w) {
+        var windowM = inner
+        if (b1 - a1 > w) {
             windowM = w * step
             steep = Double.NEGATIVE_INFINITY
-            for (i in a..b - w) {
+            for (i in a1..b1 - w) {
                 val gi = dir * (h[i + w] - h[i]) / windowM
                 if (gi > steep) { steep = gi; steepI = i }
             }
             steep *= dir
         }
         val dhSd = sqrt(2 * sq(sigma) + sq(scale * dh))
-        val endSd = min(sigma / max(abs(g), 1e-3), 0.25 * len)
+        // Each end is located to about the trim height over the slope: a slow altitude drift next to the climb
+        // (GNSS wander, weather) shifts it by that much, which also changes the mean grade.
+        val endSd = min(deltaMin / max(abs(g), 1e-3), 0.25 * len)
         val lenSd = sqrt(sq(DISTANCE_SCALE_SD * len) + 2 * sq(endSd))
-        val gSd = sqrt(2 * sq(sigma / len) + sq(scale * g))
+        val gSd = sqrt(2 * sq(sigma / inner) + sq(scale * g) + 2 * sq(g * endSd / len))
         val steepSd = sqrt(2 * sq(sigma / windowM) + sq(scale * steep))
         var dhConf = elevConf
         if (abs(dh) < 3 * dhSd) dhConf = dhConf.cap(Confidence.LOW)
@@ -197,8 +238,8 @@ internal object ClimbDetector {
         }
         return GradeSegment(
             kind = if (dir > 0) GradeKind.CLIMB else GradeKind.DESCENT,
-            start = point(a),
-            end = point(b),
+            start = point(aOut),
+            end = point(bOut),
             lengthM = MeasuredValue.of(round1(len), lenConf, round1(lenSd)),
             heightChangeM = MeasuredValue.of(round1(dh), dhConf, round1(dhSd)),
             meanGradeRatio = MeasuredValue.of(round4(g), gConf, round4(gSd)),

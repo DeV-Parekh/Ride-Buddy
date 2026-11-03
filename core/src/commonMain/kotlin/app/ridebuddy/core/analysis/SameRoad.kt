@@ -123,12 +123,13 @@ data class SameRoadResult(
  * point of the previous route within [MATCH_TOLERANCE_M] whose direction differs by ≤ [MAX_HEADING_DIFF_RAD]
  * (direction-aware: the same road ridden the other way does not match), preferring the candidate that continues
  * the previous match (monotone progress along both routes, so loops and out-and-back roads pair correctly). Runs of
- * matched points with non-decreasing progress, allowing [MAX_GAP_POINTS] unmatched points, form a stretch; a stretch
+ * matched points with non-decreasing progress, allowing [MAX_GAP_POINTS] unmatched points in a row (≤ 140 m, e.g. a GNSS gap drawn as a chord), form a stretch; a stretch
  * counts from [MIN_STRETCH_M]. The pairing is a monotone coupling of the two paths with every pair within the
  * tolerance, so the stretches' Fréchet distance is at most [MATCH_TOLERANCE_M] plus the resampling step.
  *
- * **Corner matching.** Same direction, apexes ≤ [APEX_TOLERANCE_M] apart (CONTRACTS §5.3 repeat rule), the current
- * apex on a matched stretch; one-to-one, nearest first.
+ * **Corner matching.** Same direction, on the same matched stretch, and apexes ≤ [APEX_TOLERANCE_M] apart (CONTRACTS
+ * §5.3 repeat rule) or entry–exit spans overlapping by ≥ half the shorter span (on a long arc the apex can fall
+ * anywhere on it); one-to-one, nearest apex first.
  *
  * **Changes.** A metric is HIGHER/LOWER only when |Δ| > 2·√(sd₁² + sd₂²) and both values are at least MEDIUM; the
  * corner score has no per-corner sd, so [CORNER_SCORE_SD] (the simulated repeat-run spread) is used for both sides.
@@ -138,7 +139,7 @@ object SameRoad {
     const val MATCH_TOLERANCE_M = 30.0
     const val MAX_HEADING_DIFF_RAD = PI / 3
     const val MIN_STRETCH_M = 2000.0
-    const val MAX_GAP_POINTS = 2
+    const val MAX_GAP_POINTS = 7
     const val APEX_TOLERANCE_M = 25.0
     const val MAX_PREVIOUS = 50
     /** 1σ of one corner's smoothness score between repeat runs of the same corner (simulation, core.md §15.4). */
@@ -170,7 +171,7 @@ object SameRoad {
             if (!bboxNear(cur, path)) continue
             val stretches = stretches(dense, path)
             if (stretches.isEmpty()) continue
-            val corners = matchCorners(current, other, proj, dense, denseGrid, stretches, path)
+            val corners = matchCorners(current, other, proj, dense, denseGrid, stretches)
             runs.add(
                 SameRoadRun(
                     previousRideId = other.rideId,
@@ -348,35 +349,54 @@ object SameRoad {
 
     // ------------------------------------------------------------------------------------------ corners
 
+    /** A corner placed on this ride's resampled route: along-road position of entry, apex and exit, and its stretch. */
+    private class Placed(val sEntry: Double, val sApex: Double, val sExit: Double, val stretch: Int, val apex: Xy?)
+
+    private fun place(c: Corner, proj: Projection, dense: List<Dense>, denseGrid: Grid<Int>, stretches: List<Stretch>, tmp: HashSet<Int>): Placed? {
+        fun s(lat: Double?, lon: Double?): Pair<Double, Int>? {
+            if (lat == null || lon == null) return null
+            val p = proj.xy(lat, lon)
+            denseGrid.near(p.x, p.y, MATCH_TOLERANCE_M + STEP_M, tmp)
+            val k = tmp.minByOrNull { hypot(dense[it].x - p.x, dense[it].y - p.y) } ?: return null
+            if (hypot(dense[k].x - p.x, dense[k].y - p.y) > MATCH_TOLERANCE_M + STEP_M) return null
+            return dense[k].s to k
+        }
+        val apex = s(c.apex.lat, c.apex.lon)
+        val entry = s(c.entry.lat, c.entry.lon)
+        val exit = s(c.exit.lat, c.exit.lon)
+        val mid = apex ?: if (entry != null && exit != null) ((entry.first + exit.first) / 2 to (entry.second + exit.second) / 2) else return null
+        val stretch = stretches.indexOfFirst { mid.second in it.fromK..it.toK }
+        if (stretch < 0) return null
+        val half = c.lengthM / 2
+        val sEntry = entry?.first?.takeIf { it <= mid.first } ?: (mid.first - half)
+        val sExit = exit?.first?.takeIf { it >= mid.first } ?: (mid.first + half)
+        return Placed(sEntry, mid.first, sExit, stretch, c.apex.lat?.let { proj.xy(it, c.apex.lon ?: return@let null) })
+    }
+
+    /**
+     * Corners of the two rides on the same matched stretch, in the same direction, whose apexes are ≤ 25 m apart or
+     * whose entry–exit spans along the road overlap by ≥ half the shorter one. On a long constant-radius arc every
+     * point is an apex (CONTRACTS §5.2), so two runs can put the apex 50 m apart on the same corner; the span overlap
+     * still pairs them. One-to-one, nearest apex along the road first.
+     */
     private fun matchCorners(
-        current: Ride, other: Ride, proj: Projection, dense: List<Dense>, denseGrid: Grid<Int>,
-        stretches: List<Stretch>, path: Path,
+        current: Ride, other: Ride, proj: Projection, dense: List<Dense>, denseGrid: Grid<Int>, stretches: List<Stretch>,
     ): List<SameRoadCorner> {
-        val prevApex = other.corners.mapNotNull { c -> apexXy(c, proj)?.let { c to it } }
-        val prevGrid = Grid<Int>().apply { prevApex.forEachIndexed { i, (_, p) -> add(p.x, p.y, p.x, p.y, i) } }
-        val pairs = ArrayList<Triple<Double, Int, Int>>() // distance, current corner list index, previous list index
         val tmp = HashSet<Int>()
-        val tmp2 = HashSet<Int>()
-        for ((ci, c) in current.corners.withIndex()) {
-            val a = apexXy(c, proj) ?: continue
-            // The apex must lie on a matched stretch of this ride.
-            denseGrid.near(a.x, a.y, MATCH_TOLERANCE_M, tmp)
-            val k = tmp.minByOrNull { hypot(dense[it].x - a.x, dense[it].y - a.y) } ?: continue
-            if (hypot(dense[k].x - a.x, dense[k].y - a.y) > MATCH_TOLERANCE_M + STEP_M) continue
-            val st = stretches.firstOrNull { k in it.fromK..it.toK } ?: continue
-            prevGrid.near(a.x, a.y, APEX_TOLERANCE_M, tmp)
-            for (pi in tmp) {
-                val (pc, pa) = prevApex[pi]
-                if (pc.direction != c.direction) continue
-                val d = hypot(pa.x - a.x, pa.y - a.y)
-                if (d > APEX_TOLERANCE_M) continue
-                // ... and the previous apex on the matching part of the previous route.
-                path.grid.near(pa.x, pa.y, MATCH_TOLERANCE_M, tmp2)
-                val onStretch = tmp2.any { j ->
-                    val (dist, uj) = project(path, j, pa.x, pa.y)
-                    dist <= MATCH_TOLERANCE_M && uj >= st.out.previousStartM - 50 && uj <= st.out.previousEndM + 50
-                }
-                if (onStretch) pairs.add(Triple(d, ci, pi))
+        val cur = current.corners.map { place(it, proj, dense, denseGrid, stretches, tmp) }
+        val prev = other.corners.map { place(it, proj, dense, denseGrid, stretches, tmp) }
+        val pairs = ArrayList<Triple<Double, Int, Int>>() // along-road apex distance, current index, previous index
+        for ((ci, pc) in cur.withIndex()) {
+            pc ?: continue
+            val c = current.corners[ci]
+            for ((pi, pp) in prev.withIndex()) {
+                pp ?: continue
+                val p = other.corners[pi]
+                if (p.direction != c.direction || pp.stretch != pc.stretch) continue
+                val apexD = if (pc.apex != null && pp.apex != null) hypot(pc.apex.x - pp.apex.x, pc.apex.y - pp.apex.y) else Double.POSITIVE_INFINITY
+                val overlap = min(pc.sExit, pp.sExit) - max(pc.sEntry, pp.sEntry)
+                val shorter = min(pc.sExit - pc.sEntry, pp.sExit - pp.sEntry).coerceAtLeast(1.0)
+                if (apexD <= APEX_TOLERANCE_M || overlap >= 0.5 * shorter) pairs.add(Triple(abs(pc.sApex - pp.sApex), ci, pi))
             }
         }
         pairs.sortWith(compareBy({ it.first }, { it.second }, { it.third }))
@@ -387,15 +407,11 @@ object SameRoad {
             if (ci in usedC || pi in usedP) continue
             usedC.add(ci)
             usedP.add(pi)
-            out.add(compareCorner(current.corners[ci], prevApex[pi].first, d))
+            val a = cur[ci]!!.apex
+            val b2 = prev[pi]!!.apex
+            out.add(compareCorner(current.corners[ci], other.corners[pi], if (a != null && b2 != null) hypot(a.x - b2.x, a.y - b2.y) else d))
         }
         return out.sortedBy { it.cornerIndex }
-    }
-
-    private fun apexXy(c: Corner, proj: Projection): Xy? {
-        val lat = c.apex.lat ?: return null
-        val lon = c.apex.lon ?: return null
-        return proj.xy(lat, lon)
     }
 
     private fun compareCorner(c: Corner, p: Corner, apexDistance: Double): SameRoadCorner {

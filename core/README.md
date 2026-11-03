@@ -7,7 +7,7 @@ rationale is in `docs/research/core.md`; this README documents what is implement
 the measured accuracy, and the limits.
 
 - Package: `app.ridebuddy.core` (see [Contract interpretations](#contract-interpretations)).
-- Version: `CORE_VERSION = "0.1.0"`. Scores and thresholds are versioned with it.
+- Version: `CORE_VERSION = "0.3.0"` (v1.9 contracts). Scores and thresholds are versioned with it.
 - Build and test: `./gradlew check` (JDK 17+; the Gradle 8.14.3 wrapper is included). No Android SDK is needed.
 
 ---
@@ -510,6 +510,20 @@ which is personal, supportive and never ranks, is in `InsightText`.
 Douglas–Peucker on a local tangent plane, implemented iteratively. The tolerance is 5 m and grows ×1.5 until the
 route fits in ≤ 2000 points. Rejected positions are excluded.
 
+### 3.6b v1.9 ride features (CONTRACTS §5.1, §5.5, §5.6; research core.md §15)
+
+| Output | Code | Method in one line |
+|---|---|---|
+| `summary.light` | `analysis/SunLight.kt` | NOAA solar elevation per second at the nearest GNSS fix; DAY > −0.833°, CIVIL_TWILIGHT > −6°, NIGHT; ±1 min per transition |
+| `summary.climbs` | `analysis/Climbs.kt` | Turning points + ≥ 1 % runs on the gain's own distance profile; GNSS only ≥ 30 m and ≥ 500 m, baro ≥ 20 m and ≥ 300 m; δ-trimmed ends |
+| `extras.cornerTraces` | `RideAnalyzer.cornerTraces` | 10 Hz, entry − 3 s … exit + 3 s, ≤ 300 samples per corner, ≤ 40,000 per ride; local only |
+| `WireJson.compareSameRoad` | `analysis/SameRoad.kt` | 20 m monotone coupling within 30 m, direction-aware, stretches ≥ 2 km; corners by apex ≤ 25 m or span overlap; change only beyond 2σ |
+
+Each runs isolated (`RideAnalyzer.isolated`): on any exception the output is null/empty and `extras.analysisNotes`
+gets `LIGHT_FAILED`, `CLIMBS_FAILED` or `CORNER_TRACES_FAILED` (closed set `AnalysisNote`). They are not
+`dataQuality.notes`, which the app validates as a closed enum. Compute on a simulated 2.8 h ride: ≈ 0.2 s in total
+(`jvmTest/.../perf/FeatureComputeTest`, `RB_PERF=1`).
+
 ### 3.7 Data-quality notes (closed set, `DataQualityNote`)
 
 | Note | Meaning |
@@ -749,6 +763,9 @@ assertion message.
 | `scenario/*` | End-to-end simulated rides: twisty-road accuracy (steady, all-moving and per-corner), steady turns, GNSS robustness, stream robustness (pauses, unreliable IMU caps), input hygiene (non-finite GNSS fields, future timestamps), crashes, elevation and placement, style |
 | `jvmTest/contract/ContractShapeTest` | Parses the JSON examples of CONTRACTS §5.1–5.3 into the models and checks the §4 LiveMetrics fields |
 | `jvmTest/contract/CrossModuleFixtureTest` | Regenerates the `submit_ride` / `upsert_style_profile` payloads of four simulated rides and checks that `docs/fixtures/core-payloads.v1.json` still has their JSON shape. The DB suite `160_core_fixture` replays that file through the real RPCs. After an intended output change: `RB_UPDATE_FIXTURES=1 ./gradlew jvmTest --tests '*CrossModuleFixtureTest*'`, then re-run `backend/db/harness/run-tests.sh` |
+| `scenario/RideFeaturesTest` | v1.9: solar position vs Meeus examples, a ride across sunset vs truth, ghat climbs with/without barometer vs truth, no climbs on flat roads, corner traces vs truth (accelerations, braking timing, size), bag caps, isolation of each analysis |
+| `scenario/SameRoadTest` | v1.9: the same road ridden three times (one slowed corner), a different road, the road reversed, JSON entry point, corner-score repeat spread |
+| `jvmTest/perf/FeatureComputeTest` | v1.9 compute and size on a 2.8 h ride (`RB_PERF=1` only) |
 | `jvmTest/rbr/ReplayRunnerTest` | Device vs replay from multi-segment files with pause, resume and accuracy events, and with late and future-stamped samples, trouble codes and an SOS: identical result |
 
 `jvmTest/sim/SimSurvey` is a development tool, not an assertion suite. It does nothing unless `RB_SURVEY` is set:

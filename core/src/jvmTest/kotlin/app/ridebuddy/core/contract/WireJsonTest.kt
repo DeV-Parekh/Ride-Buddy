@@ -41,6 +41,7 @@ class WireJsonTest {
             setOf(
                 "leanHistogramLeftS", "leanHistogramRightS", "leanHistogramBinDeg", "brakingEvents", "accelerationEvents",
                 "route", "gnssSpeedLagS", "crashRejections",
+                "cornerTraces", "cornerTracesTruncated", "analysisNotes", // v1.9
             ),
             extras.keys,
         )

@@ -601,3 +601,112 @@ Snippet only (full text blocked by the proxy):
 - Elevation / baro: [GPS Visualizer: elevation gain](https://gpsvisualizer.com/tutorials/elevation_gain.php); [PX4: static pressure buildup](https://docs.px4.io/v1.15/en/advanced_config/static_pressure_buildup.html); [Mobile pressure data, Bernoulli effect (MDPI Environ. Sci. Proc.)](https://www2.mdpi.com/2673-4931/8/1/46)
 - Distance: [Haversine formula](https://en.wikipedia.org/wiki/Haversine_formula); [Baeldung distance comparison](https://www.baeldung.com/java-find-distance-between-points)
 - Devices: [POCO X5 Pro 5G specs (mi.com)](https://www.mi.com/global/product/poco-x5-pro-5g/specs/); [Royal Enfield Guerrilla 450 specs (Cycle News)](https://cyclenews.com/2024/07/article/new-2025-royal-enfield-guerrilla-450-specs)
+
+---
+
+## 15. Ride features v1.9: day/night, climbs, corner traces, same road (2026-11-03)
+
+Features A8, A7, A4 and A3 of `docs/research/features.md` §5, built in core (contract v1.9, CONTRACTS §5.1, §5.5, §5.6).
+Every number below is from the seeded simulator (`core/src/commonTest/.../scenario/RideFeaturesTest.kt`,
+`SameRoadTest.kt`, `jvmTest/.../perf/FeatureComputeTest.kt`), not from real rides.
+
+### 15.1 Day / civil twilight / night (A8) — `analysis/SunLight.kt`
+
+- **Method.** NOAA Solar Calculator equations ([calculation details](https://gml.noaa.gov/grad/solcalc/calcdetails.html)),
+  i.e. the low-precision solar series of Meeus, *Astronomical Algorithms* 2nd ed., ch. 25 (solar coordinates) and ch. 28
+  (equation of time); ≈ 0.01° in elevation for 1950–2050 and sunrise/sunset within ≈ 1 min between ±72° latitude (NOAA).
+  Thresholds on the unrefracted elevation: −0.833° (sunrise/sunset: 34′ standard refraction + 16′ semi-diameter) and
+  −6° (civil twilight), as in [suntools](https://cran.r-project.org/web/packages/suntools/refman/suntools.html) and
+  the NOAA calculator. UT is used for TD (ΔT ≈ 69 s moves the Sun < 0.001°).
+- **Inputs.** Each 20 Hz tick's UTC (boot clock + the GNSS-derived offset, CONTRACTS §1.2) and the nearest accepted GNSS
+  position (≤ 30 min away; the Sun's local time moves 4 min per degree of longitude). The elevation is recomputed once
+  per second. Moving time and distance per state use the post-ride motion; the distance is the ride's own `distanceM`
+  split by Σ v·dt per state, so the buckets sum exactly to it.
+- **Uncertainty.** ±1 min (1σ) on each transition (NOAA accuracy, and refraction varies with temperature and pressure),
+  for time; that minute at the speed of the moment, plus the share of the distance sd, for distance. Confidence: HIGH
+  with GNSS UTC and positions, MEDIUM beyond ±72° latitude, LOW with mock locations; null without a GNSS position or a
+  plausible UTC (< 2020 is a receiver without a time fix).
+- **Validation.** Meeus example 25.a (1992-10-13 0h TD, δ = −7.78507°) within 0.01°, example 28.a (E = 13 min 42.6 s)
+  within 0.1 min, solstice/equinox 2026 declinations. NOAA/timeanddate sunrise tables could not be fetched from this
+  environment (network policy), so a published-table check remains for the field (an evening ride against the local
+  sunset time). Simulated 45-min Chennai ride across the 2025-10-05 sunset: both transitions within 1 s of the truth,
+  moving time per state within 5 s, distance per state within 2 sd + 0.5 %.
+
+### 15.2 Climbs and gradient (A7) — `analysis/Climbs.kt`, profile from `estimation/Elevation.kt`
+
+- **No second elevation filter.** The climbs use the profile `elevation.gainM` is summed on: GNSS-only the distance-based
+  25 m grid with a ±150 m mean (`GnssOnlyElevation`, audit H3); barometer the same corrected ISA altitude
+  (offset/drift/v² regression) resampled to the 25 m grid with a ±25 m mean. Segment ends and heights are read on the
+  same resampling with a ±25 m mean (GNSS altitude noise is correlated over ≈ 1 min ≈ 700 m, so the narrow mean adds
+  little noise, while the wide one flattens a 900 m climb's ends by 150 m each).
+- **Segmentation.** Turning points with band max(10 m, 2σ) (GNSS) or 5 m (baro); inside a leg, the run of points whose
+  grade over ±W/2 is ≥ 1 % in the leg's direction, merged across plateaus < 600 m; the slope is measured between where
+  the profile leaves the low by δ and last comes within δ of the high (δ = max(2σ, 5 % of the climb) GNSS, max(1.5 m, 5 %)
+  baro), and the two δ ends are added back at that slope. Without the δ trim a slow drift next to a climb (seed 51 baro:
+  500 m of flat before the climb) diluted the grade by 15 %.
+- **Thresholds.** GNSS only: ≥ 30 m and ≥ 500 m, and ≥ 3·√2·σ (never a noise-sized climb), steepest grade over 500 m.
+  Barometer: ≥ 20 m and ≥ 300 m, steepest over 200 m (features.md §3.9: σ_grade ≈ √2·σ_h/L). Mean grade 2–25 %.
+- **Uncertainty.** σ_Δh = √(2σ_h² + (s·Δh)²) with s = 10 % GNSS (same as the gain) and 5 % baro (the ISA scale follows
+  the air temperature: a 35 °C day at 900 m reads ≈ 9 % low against ISA, see limits); each end is located to δ/|g|,
+  which enters the length and the grade (σ_g² = 2σ_h²/L_inner² + (s·g)² + 2(g·σ_end/L)²). Confidence: the CONTRACTS
+  elevation rule (baro stable HIGH; GNSS-only MEDIUM with median vAcc ≤ 5 m, else LOW) capped by the grade rule
+  (≤ 0.5 %-points HIGH, ≤ 1.5 MEDIUM).
+- **Results (ghat: 6 % × 3.1 km, 1 km flat, 10 % × 0.9 km, −8 % × 1.9 km; truth from the simulator).** Barometer (2 seeds):
+  height within 5.5 m (≤ 3.5 %), mean grade within 0.5 %-points, all HIGH. GNSS only (3 seeds): height within 8 m, mean
+  grade within 2 sd (largest error 1.9 %-points on a LOW descent), never HIGH. Flat twisty roads (3 seeds, GNSS only): no
+  climbs. Every assertion: |error| ≤ 2 sd + a small floor.
+
+### 15.3 Corner trace and g-g (A4) — `RideAnalyzer.cornerTraces`
+
+- 10 Hz decimation of the 20 Hz post-ride series (speed, effective and bike lean, a_long, a_lat = v·ψ̇) from 3 s before entry
+  to 3 s after exit; each sample's confidence character is the lowest of its channels' confidences with every per-tick
+  cap; lateral samples from a bag or a head check are LOW (as lean, audit H6); longitudinal samples of an event the IMU
+  under-read (audit H4) are LOW. Combined acceleration √(a_long² + a_lat²) sustained 0.3 s; it is labelled as the
+  acceleration used, never "% of grip" (tyre/road μ is unknown; Bosch MSC uses the same combined budget only with a
+  known tyre model).
+- **Accuracy (twisty road, inside entry..exit):** mounted a_long RMS 0.13–0.21, a_lat 0.06–0.08, peak combined 0.05 m/s²;
+  thigh pocket a_long 0.24–0.27, a_lat 0.36–0.48, peak combined 0.31–0.41 m/s². Trail/mid-corner braking spans in the
+  trace match the truth within the ramp + 0.3 s (the event detector starts at −1 m/s², the truth ramp at 0).
+- **Size.** 36.7 B per sample, ≈ 2.4–4.8 KB per corner; budget 40,000 samples per ride. Kept local (RideExtras):
+  ten times the 0.23 KB a stored corner costs in Postgres and above the 4 KiB per-corner cap.
+
+### 15.4 Same road vs own past runs (A3) — `analysis/SameRoad.kt`
+
+- **Matching.** Strava-style matched activities (features.md §3.5) without times. The discrete Fréchet distance (Eiter &
+  Mannila, *Computing discrete Fréchet distance*, TU Wien tech. report CD-TR 94/64, 1994; standard reference, not fetched)
+  is O(nm) per stretch; instead each 20 m sample of this route takes the nearest direction-compatible (≤ 60°) point of
+  the previous route within 30 m, preferring the continuation of the last pairing. Runs with monotone progress form a
+  coupling of the two paths with every pair ≤ 30 m, which bounds their Fréchet distance by 30 m + the step. Grid index
+  (60 m cells) on segments; O(points) per previous ride.
+- **Corners.** Same direction, same stretch, apexes ≤ 25 m (CONTRACTS §5.3) **or** entry–exit spans overlapping ≥ half
+  the shorter. The span rule was needed: on a long constant-radius arc every point is an apex (CONTRACTS §5.2) and two
+  runs put it up to 55 m apart (simulation).
+- **Change rule.** 2·√(sd₁² + sd₂²), both ≥ MEDIUM (features.md §3.5). Corner score sd: 6 points per side, above the
+  measured repeat-run spread of 3.4 points (44 corner pairs, three seeds). Errors of one phone on one road are positively
+  correlated, so √(sd₁² + sd₂²) is conservative.
+- **Results.** The same 4.4 km road ridden by three simulated sensors/riders: 14/14 placeable corners matched (two corners
+  had no GNSS position on one run), stretch 4.36 km, max deviation 25 m; 0 changes flagged on unchanged corners (all nine
+  metrics); one corner ridden at 80 % speed: entry and apex speed LOWER. A different road and the same road reversed:
+  no match.
+
+### 15.5 Isolation and compute
+
+- Each analysis runs in its own try/catch: a failure gives null/empty plus `extras.analysisNotes`, and the rest of the
+  result is bit-identical (tested by forcing each to fail). Failures are not written to `dataQuality.notes`, because
+  the app validates that closed enum and would reject the whole result.
+- Regenerating the cross-module fixture changed no existing value (only `coreVersion` 0.2.0 → 0.3.0).
+- **Compute (JVM, simulated 2.8 h ride, 480 corners, GNSS only):** light 47 ms, climbs 6 ms, corner traces 148 ms (≈ 0.2 s
+  added to `finish()`; ART on a mid-range phone is typically a few times slower, so ≈ 1 s at most). Same road against 20
+  previous 2.8 h rides that all match: 0.45 s from objects, 1.1 s when each is parsed from a 1.9 MB envelope (pass
+  `{summary, corners}` instead).
+
+### 15.6 Limits
+
+- Simulation only; the light boundaries are checked against Meeus examples, not against a published sunrise table.
+- Barometric climbs use ISA altitude: on a hot day the true height is up to ≈ 9 % more than reported (same sign for
+  every climb of the ride), inside the 5 % sd only on mild days; a temperature-aware scale would need an outside-air
+  temperature the phone does not have.
+- GNSS-only climb ends can absorb a slow altitude wander next to the climb; the length and grade sd include it, and the
+  values are LOW whenever the receiver's median vAcc > 5 m.
+- Corner traces add ≈ 1.2 MB per 3 h ride to local storage; the app should prune or compress old traces.
+- Same-road matching needs apex/entry/exit positions; corners in a GNSS gap cannot be matched.

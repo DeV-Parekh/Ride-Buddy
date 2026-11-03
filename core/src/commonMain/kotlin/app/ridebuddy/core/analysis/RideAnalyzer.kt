@@ -149,6 +149,7 @@ internal class RideAnalyzer(
         val distance = distance()
         val speedSummary = speedSummary(distance, durations)
         val elevation = p.elevation.finish()
+        profile = elevation.profile
         if (elevation.dynamicPressureDetected) notes.add(DataQualityNote.BARO_DYNAMIC_PRESSURE)
         val leanSummary = leanSummary()
         val braking = LongitudinalEvents.detect(longAccel, longSd, hz, LongitudinalEvent.Kind.BRAKING)
@@ -861,10 +862,13 @@ internal class RideAnalyzer(
      * the torso and smears the onset), so its peak, onset and release jerks are not the bike's (audit H4). GNSS's 1 s
      * average can only under-read a peak, so an IMU peak below 85 % of it is attenuation, not noise.
      */
-    private fun attenuated(e: LongitudinalEvent): Boolean {
+    private fun attenuated(e: LongitudinalEvent): Boolean = attenuationCache.getOrPut(e) {
         val g = gnssPeakAcross(e, if (e.kind == LongitudinalEvent.Kind.BRAKING) -1.0 else 1.0)
-        return g >= ATTENUATION_MIN_GNSS_MPS2 && e.peakMps2 < ATTENUATION_RATIO * g
+        g >= ATTENUATION_MIN_GNSS_MPS2 && e.peakMps2 < ATTENUATION_RATIO * g
     }
+
+    /** [attenuated] is a pure function of the event and is asked several times per event (stats, info, traces). */
+    private val attenuationCache = HashMap<LongitudinalEvent, Boolean>()
 
     private fun eventStat(e: LongitudinalEvent): EventStat {
         val att = attenuated(e)
@@ -1027,6 +1031,10 @@ internal class RideAnalyzer(
 
     /** Wall time of each optional analysis (keyed by its failure note), for the compute-budget test. */
     val featureTimingsNs = LinkedHashMap<AnalysisNote, Long>()
+
+    /** The elevation profile used for the climbs (test seam). */
+    var profile: app.ridebuddy.core.estimation.ElevationProfile? = null
+        private set
 
     /** Test seam: makes the named optional analysis throw, to check the isolation. */
     internal var failForTest: AnalysisNote? = null
@@ -1367,7 +1375,7 @@ internal class RideAnalyzer(
         /** Corner trace (v1.9, A4): padding before entry and after exit, rate and size budget. */
         const val TRACE_PAD_S = 3.0
         const val TRACE_RATE_HZ = 10.0
-        const val TRACE_MAX_PER_CORNER = 200
+        const val TRACE_MAX_PER_CORNER = 300
         const val TRACE_MAX_SAMPLES = 40_000
         const val HIST_BINS = 13
         fun round1(x: Double) = kotlin.math.round(x * 10) / 10

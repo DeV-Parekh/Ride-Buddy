@@ -180,7 +180,7 @@ internal object LightAnalyzer {
         fun bucket(s: SunState): LightBucket {
             val k = s.ordinal
             val timeSd = BOUNDARY_SD_S * sqrt(adjacent[k].toDouble())
-            val timeMv = MeasuredValue.of(round1(time[k]), confidence, round1(minOf(timeSd, time[k] + timeSd)))
+            val timeMv = MeasuredValue.of(round1(time[k]), confidence, round1(timeSd))
             val distMv = if (d == null || totalW <= 0) {
                 if (d != null && totalW <= 0) MeasuredValue.of(0.0, confidence, 0.0) else MeasuredValue.UNAVAILABLE
             } else {

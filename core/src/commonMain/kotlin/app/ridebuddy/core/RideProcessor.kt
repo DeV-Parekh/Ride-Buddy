@@ -68,11 +68,15 @@ class RideProcessor(val config: RideConfig) {
 
     /** Post-ride per-tick series of the last [finish] (test and diagnostic seam). */
     internal var analysisSeries: app.ridebuddy.core.analysis.AnalysisSeries? = null
+        private set
     /** Wall time (ns) of each v1.9 optional analysis in the last [finish] (diagnostics/tests). */
     internal var featureTimingsNs: Map<AnalysisNote, Long> = emptyMap()
+        private set
+    /** The elevation profile of the last [finish] (test seam). */
+    internal var lastProfileForTest: app.ridebuddy.core.estimation.ElevationProfile? = null
+        private set
     /** Test seam: the named optional analysis throws during [finish] (isolation test). */
     internal var failAnalysisForTest: AnalysisNote? = null
-        private set
     private var paused = false
     private var serviceRestarts = 0
     private var invalidFixes = 0L
@@ -383,6 +387,7 @@ class RideProcessor(val config: RideConfig) {
         val r = analyzer.analyze()
         analysisSeries = analyzer.series
         featureTimingsNs = analyzer.featureTimingsNs
+        lastProfileForTest = analyzer.profile
         result = r
         return r
     }

@@ -105,6 +105,14 @@ data class ElevationResult(
 class ElevationProfile(
     val stepM: Double,
     val altM: DoubleArray,
+    /**
+     * The same resampled altitude with only a ±25 m mean ([altM] is ±150 m for GNSS): segment ends and heights are read
+     * here, so the wide mean does not flatten short climbs. GNSS noise is correlated over ≈ 1 min (≈ 700 m at 12 m/s),
+     * so the narrower mean adds little noise. Equal to [altM] for the barometer.
+     */
+    val altFineM: DoubleArray,
+    /** Half-width (m) of the mean in [altM]. */
+    val halfWindowM: Double,
     val tS: DoubleArray,
     val sigmaM: Double,
     val baro: Boolean,
@@ -229,7 +237,8 @@ class ElevationEstimator {
             if (out?.confidenceCap != null) conf = conf.cap(out.confidenceCap)
             val profile = out?.let {
                 runCatching {
-                    profileOrNull(it.profile, it.dist, withGnss.map { s -> s.tS }.toDoubleArray(), it.noiseSigmaM, baro = false, stable = false)
+                    val fine = GnssOnlyElevation.profile(it.dist, withGnss.map { s -> s.gnssAltM!! }.toDoubleArray(), BARO_PROFILE_HALF_WINDOW_M)
+                    profileOrNull(it.profile, fine, GnssOnlyElevation.HALF_WINDOW_M, it.dist, withGnss.map { s -> s.tS }.toDoubleArray(), it.noiseSigmaM, baro = false, stable = false)
                 }.getOrNull()
             }
             return ElevationResult(
@@ -260,7 +269,7 @@ class ElevationEstimator {
             val bt = withBaro.map { it.tS }.toDoubleArray()
             val dist = GnssOnlyElevation.travelled(bt, withBaro.map { it.speedMps }.toDoubleArray())
             GnssOnlyElevation.profile(dist, absolute.toDoubleArray(), BARO_PROFILE_HALF_WINDOW_M)?.let {
-                profileOrNull(it, dist, bt, BARO_PROFILE_SIGMA_M, baro = true, stable = stable)
+                profileOrNull(it, it, BARO_PROFILE_HALF_WINDOW_M, dist, bt, BARO_PROFILE_SIGMA_M, baro = true, stable = stable)
             }
         }.getOrNull()
         return ElevationResult(
@@ -270,8 +279,10 @@ class ElevationEstimator {
     }
 
     /** Grid profile with the time each grid point was passed (inverse of the monotone distance [dist] at [t]). */
-    private fun profileOrNull(profile: List<Double>, dist: DoubleArray, t: DoubleArray, sigma: Double, baro: Boolean, stable: Boolean): ElevationProfile? {
-        if (profile.size < 2 || dist.size != t.size || dist.isEmpty()) return null
+    private fun profileOrNull(
+        profile: List<Double>, fine: List<Double>?, halfWindowM: Double, dist: DoubleArray, t: DoubleArray, sigma: Double, baro: Boolean, stable: Boolean,
+    ): ElevationProfile? {
+        if (profile.size < 2 || dist.size != t.size || dist.isEmpty() || fine == null || fine.size != profile.size) return null
         val step = GnssOnlyElevation.STEP_M
         val times = DoubleArray(profile.size)
         var k = 0
@@ -280,7 +291,7 @@ class ElevationEstimator {
             while (k + 1 < dist.size && dist[k + 1] < s) k++
             times[i] = if (k + 1 >= dist.size || dist[k + 1] <= dist[k]) t[k] else t[k] + (t[k + 1] - t[k]) * ((s - dist[k]) / (dist[k + 1] - dist[k])).coerceIn(0.0, 1.0)
         }
-        return ElevationProfile(step, profile.toDoubleArray(), times, sigma, baro, stable, medianVAcc())
+        return ElevationProfile(step, profile.toDoubleArray(), fine.toDoubleArray(), halfWindowM, times, sigma, baro, stable, medianVAcc())
     }
 
     private fun List<Double>.finiteMin(): Double? = filter { it.isFinite() }.minOrNull()
