@@ -7,7 +7,7 @@ rationale is in `docs/research/core.md`; this README documents what is implement
 the measured accuracy, and the limits.
 
 - Package: `app.ridebuddy.core` (see [Contract interpretations](#contract-interpretations)).
-- Version: `CORE_VERSION = "0.3.0"` (v1.9 contracts). Scores and thresholds are versioned with it.
+- Version: `CORE_VERSION = "0.3.1"` (v1.9.2 contracts). Scores and thresholds are versioned with it.
 - Build and test: `./gradlew check` (JDK 17+; the Gradle 8.14.3 wrapper is included). No Android SDK is needed.
 
 ---
@@ -697,6 +697,11 @@ The maximum left and right lean is within 2.5° of the truth, and signs follow t
   - tip-overs below 15 km/h are not detected, by design;
   - the peak acceleration is a lower bound when the accelerometer clipped.
 - **Magnetometer and OS rotation vector** are recorded but not used.
+- **Event peaks (v1.9.2).** A braking/acceleration peak whose a_long was > 20 % from 1 Hz GNSS (forward axis not yet
+  learnt) is LOW with ±50 % and gives no jerks; every event peak carries 10 % model sd (low-pass rounding). A ride's
+  largest pull-away often falls in the first minute, so `maxAccelMps2` is then LOW.
+- **Spurious placement change on a mount.** In simulation 1 of 21 mounted seeds detected MOUNTED → BODY → MOUNTED
+  (with GNSS outliers) and fell back to KINEMATIC lean for the whole ride (labelled, MEDIUM).
 - **Live maxima** use a 0.5 s sustain window (post-ride uses 0.75 s for lean), so a pocket's live max lean can still
   read a little high. The post-ride summary is the reference.
 - **Corner repeats are not matched by location.** CONTRACTS §5.3 lets a ROLLING `cornerConsistency` also count
@@ -764,6 +769,7 @@ assertion message.
 | `jvmTest/contract/ContractShapeTest` | Parses the JSON examples of CONTRACTS §5.1–5.3 into the models and checks the §4 LiveMetrics fields |
 | `jvmTest/contract/CrossModuleFixtureTest` | Regenerates the `submit_ride` / `upsert_style_profile` payloads of four simulated rides and checks that `docs/fixtures/core-payloads.v1.json` still has their JSON shape. The DB suite `160_core_fixture` replays that file through the real RPCs. After an intended output change: `RB_UPDATE_FIXTURES=1 ./gradlew jvmTest --tests '*CrossModuleFixtureTest*'`, then re-run `backend/db/harness/run-tests.sh` |
 | `scenario/RideFeaturesTest` | v1.9: solar position vs Meeus examples, a ride across sunset vs truth, ghat climbs with/without barometer vs truth, no climbs on flat roads, corner traces vs truth (accelerations, braking timing, size), bag caps, isolation of each analysis |
+| `jvmTest/scenario/HonestyRegressionTest` | v1.9.2 (audit H7, H8): corner and ride braking peaks inside 2 sd in all placements (GNSS-sourced ones LOW), mount reference error inside its sd on 21 seeds, attitude lean calibrated, KINEMATIC fallback's bike lean inside its ±, same-road never compares effective with chassis lean |
 | `jvmTest/scenario/SameRoadFalseChangeTest` | v1.9.1: 80 seed pairs × placements of unchanged riding flag nothing (`RB_SAMEROAD_LONG=1`: 80 more on longer roads); the engine-fixture pair; random headings are different roads |
 | `scenario/SameRoadTest` | v1.9: a 10 % slower corner detected (mount, thigh, jacket); the same road ridden three times (one slowed corner), a different road, the road reversed, JSON entry point, corner-score repeat spread |
 | `jvmTest/perf/FeatureComputeTest` | v1.9 compute and size on a 2.8 h ride (`RB_PERF=1` only) |

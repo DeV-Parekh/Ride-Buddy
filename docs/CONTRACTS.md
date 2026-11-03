@@ -1130,3 +1130,13 @@ WebSocket-only codes:
   defaults `daylight_stats`, `climbs`, `corner_replay` to `true` and keeps `matched_runs` `false`; the rider may switch all four
   locally. App-local SQLite migration 3 adds `ride_corner_traces` (one row per corner, device-only, never synced, retention
   newest 50 rides / ≤ 32 MB); `rides.extras` no longer holds `cornerTraces`.
+- **v1.9.2 (2026-11-03)**: Honesty fixes (docs/research/audit-core-accuracy.md H7, H8). No field change; values of sd and confidence change; `coreVersion` 0.3.1.
+  - §3.2/§5.1/§5.2: a braking or acceleration peak (corner `braking.maxDecelMps2`, ride `accel.maxBrakingMps2`/`maxAccelMps2`) measured while
+    more than 20 % of the event's longitudinal acceleration came from 1 Hz GNSS (forward axis not yet learnt, typically the first 1–2 min) is
+    `low` with sd + 50 % of the value, and its jerks are left out of the style scores; every event peak adds 10 % of its value to its sd
+    (low-pass rounding of short peaks). Mounted braking peaks are therefore usually `medium`, and a ride whose largest pull-away came in the
+    first minute reports `maxAccelMps2` as `low`.
+  - §3.3: the mount reference's sd is at least 0.012 rad (its error is correlated over minutes), so ATTITUDE / MEASURED lean sd grows
+    ≈ 0.9° → 1.15°.
+  - §5.6: `maxLeanRad` is compared only between rides with the same `summary.lean.method` (ATTITUDE is chassis lean, KINEMATIC effective
+    lean); `maxBikeLeanRad` is compared across methods.

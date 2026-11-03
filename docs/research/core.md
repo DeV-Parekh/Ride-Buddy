@@ -733,3 +733,24 @@ Every number below is from the seeded simulator (`core/src/commonTest/.../scenar
   values are LOW whenever the receiver's median vAcc > 5 m.
 - Corner traces add ≈ 1.2 MB per 3 h ride to local storage; the app should prune or compress old traces.
 - Same-road matching needs apex/entry/exit positions; corners in a GNSS gap cannot be matched.
+
+### 15.7 Honesty fixes v1.9.2 (audit H7, H8)
+
+- **GNSS-sourced braking peaks.** Probe: `twisty(61, 8)`, MOUNTED/THIGH/JACKET/BAG × 4 seeds, each corner's `maxDecelMps2` against the
+  programmed peak, with the share of the event's ticks whose a_long came from the IMU. Every badly under-read corner (1.42–1.45 for 2.70
+  m/s², −2.8…−3.0σ at MEDIUM) had 0–22 % IMU ticks: the forward axis was not learnt yet and a_long was the RTS-smoothed derivative of 1 Hz
+  Doppler, which cannot resolve a 1–2 s peak (a 1 Hz sample sees at most a 1 s average, then smoothing). The GNSS speed change across the
+  event is still right, so the true peak is at least the GNSS value and, for these ramps, up to about twice it: LOW, sd + 50 % of the
+  value; jerks of such events describe the smoothing and are dropped from the style (as audit H4 already did for attenuated events).
+- **Event peak model error.** 121 braking events (mounted and thigh, two seeds of the 30-corner road): measured/true − 1 RMS 12 % (p95
+  15–24 %) against per-tick sd of 3–8 %; short trapezoids are rounded off (−10…−17 %), long holds read up to +9 %. A 10 % relative term on
+  every event peak brings 119/119 corner peaks within 2 sd (worst 1.88σ, before 5.4σ). The filter itself is unchanged (it would change every
+  existing value and is a calibration item for recorded rides).
+- **Mount lean.** Probe over 21 mounted seeds: true phone-frame vertical vs `MountReference.down` 0.2–1.3° (RMS 0.7°) against the
+  spread-based sd 0.17°. The reference averages the ESKF down vector on steady straights; accelerometer bias (0.02–0.12 m/s² → up to 0.7°)
+  and slow tilt drift are correlated over minutes, so averaging N samples does not divide the error by √N. Floor 0.012 rad. The forward
+  axis was within 0–1.7° on every seed, so it does not bias the roll. The "3.7° offset" (seed 112) was a method switch: a spurious placement
+  change → KINEMATIC lean for the whole ride (correctly labelled, effective lean, MEDIUM; bike lean ESTIMATED within its ±), compared with
+  ATTITUDE lean by the same-road comparison, which now compares effective lean only within one method.
+- **Remaining:** the spurious MOUNTED → BODY → MOUNTED placement change on seed 112 (with GNSS outliers) is a placement-detector false
+  positive; it only lowers that ride's lean to MEDIUM effective lean, so it is left for calibration on recorded mounted rides.

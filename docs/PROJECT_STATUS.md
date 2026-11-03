@@ -4,10 +4,10 @@
 > should read this file first, then `docs/ARCHITECTURE.md` and `docs/CONTRACTS.md`.
 > Keep it updated at the end of every work session (see "How to update this file" at the bottom).
 
-**Last updated:** 2026-10-12 — Phase 1 complete. Phase 2: engine **rebuilt** (its sources had been lost, see §5b), all CI green,
-APK with the round-5 redesign published (`internal-latest`). **Accuracy pass done:** every displayed number audited (app + core), all high
-findings fixed with reproducing tests, and **bike (chassis) lean** added (measured on a mount, estimated per bike in a pocket). Next: founder
-installs the new APK and runs the field tests (incl. the lean check in §5b) — see §5b
+**Last updated:** 2026-11-03 — Phase 2: engine and app **audited and fixed** (docs/research/audit-engine.md, audit-app.md), feature research done
+(docs/research/features.md) and the on-device features built: fuel log + mileage, service/document reminders, ride journal + share card,
+day/twilight/night, climbs, corner replay + g-g plot, same road vs own past runs (flag off). Core 0.3.1 (contracts v1.9.2) also fixes two
+overconfident sd's. Next: founder's morning field test with the new APK — checklist `docs/FIELD_TEST.md`; then debug from the bundles.
 **Working branch:** `claude/lucid-pasteur-2ybaz7` (continues `claude/eager-ride-r298wf`; repo `DeV-Parekh/Ride-Buddy`, private).
 Any `claude/**` branch and `main` trigger CI.
 **Founder:** GitHub `DeV-Parekh` — rides a Royal Enfield Guerrilla 450 (2026), phone POCO X5 Pro 5G (Xiaomi HyperOS), Windows 11 laptop
@@ -74,7 +74,7 @@ These technologies are also the right choice at full budget — scaling means up
 |---|---|---|
 | 0 | Market, competitor, monetization & tech research | ✅ Done — `reports/Ride Buddy market and tech analysis.md`, notes in `research_notes/` |
 | **1** | `/core` engine, `/backend/worker`, `/backend/db`, architecture + contracts | ✅ Done (all tests green locally; nothing deployed) — see §5 |
-| 2 | Android ride-engine + Expo app shell + GitHub Actions APK build | 🔄 Built, all CI green, APK 0.2.3 published; audit + phone test not done — see §5b |
+| 2 | Android ride-engine + Expo app shell + GitHub Actions APK build | 🔄 Built, audited and fixed, on-device features added; phone test not done — see §5b |
 | 3 | Group ride UI, crash/SOS flow, analysis screens (style card, corners, progress, group style cards) | ⏳ |
 | 4 | OBD Bike Health UI, DTC explanations, trends, garage report; enable flag after real-bike validation | ⏳ |
 | Later | iOS engine (Swift + KMP iOS targets), trip planning, Pro tier, hardware | ⏳ |
@@ -113,7 +113,8 @@ Exit criteria per phase are in ARCHITECTURE §9.
 | CI | ✅ all six workflows green on GitHub | `.github/workflows/{core,engine,worker,db,app-js,android}.yml`; actionlint + zizmor clean. Internal test key in `app/credentials/` (TEST-ONLY), `app/plugins/withInternalSigning.js` (+ Jest). Docs: `docs/BUILD.md`, `docs/INSTALL_ANDROID.md` |
 | Gradle Android build, APK | ✅ green on GitHub Actions (run 38233464088) | `:ride-engine:testReleaseUnitTest` passes in the real AGP build; release APK signed with the internal key (apksigner SHA-256 checked), `com.ridebuddy.app` versionCode 103, **111 MB** (arm64-v8a + armeabi-v7a), build job ≈ 39 min. Published as `internal-latest` → `RideBuddy-internal.apk` |
 | CI findings fixed | ✅ | (1) **Pause crashed below Android 15**: core bound `ArrayList.addLast` to the JDK 21 API → core and engine now compile with `-Xjdk-release=17`. (2) Runner **out of disk** in the native build → free-disk step, no local build cache |
-| Audit + fix (engine, app, CI) | ⏳ Not started | — |
+| Audit + fix (engine, app) | ✅ 2026-11-03 | Engine: 20 findings (2 H, 8 M), 8 fixed incl. locale-dependent segment names (recovery saw an empty ride on Marathi/Bengali/Arabic phones) and uncaught exceptions killing `:engine` mid-ride; E8–E10 deferred to field data (`docs/research/audit-engine.md`). App: 16 findings, 8 fixed incl. no error boundaries, Garage re-rendering every tick under the live screen (25 → 5 renders per 5 s), needle easing pulsing at 5 Hz, stop waiting for the profile recompute (`docs/research/audit-app.md`). CI audit not done |
+| On-device features (2026-11-03) | ✅ built, ⏳ phone | Research `docs/research/features.md`. Core 0.3.1 / contracts v1.9.2: `summary.light`, `summary.climbs`, local corner traces, `compareSameRoad` (0 false changes over 160 simulated seed pairs; a 10 % slower corner detected), braking-peak and mount-reference sd made honest. App: fuel log + km/l with ±, odometer calibration, maintenance + document reminders (expo-notifications), journal (notes/tags/photos) + privacy-trimmed share card, day/night + climbs cards, Skia corner replay + g-g plot, same-road screen (`matched_runs` off). Migrations 2 and 3. Commands: `cd core && ./gradlew check` → 189 tests, 0 failures; `gradle -p app/modules/ride-engine/verify check` (with the core-repo init script) → 40 tests pass; `cd app && npm run typecheck && npm run lint && npx jest --ci` → 30 suites, 271 tests pass; `backend/db/harness/run-tests.sh` → 373 tests pass |
 | On a phone | ⏳ Not started | Field protocol PHASE2_PLAN §5.2 |
 | Accuracy of every displayed number | ✅ audited and fixed, ⏳ field check | Audits: `docs/research/audit-displayed-numbers.md` (app: H1–H4, M1–M14, most L fixed), `docs/research/audit-core-accuracy.md` (core: H1–H6, M2, M3, M8 fixed, each with a failing-then-passing scenario test in `core/src/commonTest/.../scenario/AdverseConditionsTest.kt`). Deferred and documented there: M4 urban-canyon Doppler bias, M5 cross-check windows, M6 placement cap on speed/distance (contract wording), M7 cornering smoothness speed-normalisation (UI keeps "early estimate" wording), M9 jacket-pocket jerk noise, M10 untested adverse inputs. Commands: `cd core && ./gradlew jvmTest` → 164 tests, 0 failures; `gradle -p app/modules/ride-engine/verify check` → 32 tests, 0 failures; `cd app && npm run typecheck && npm run lint && npx jest` → 19 suites, 167 tests pass |
 | Bike (chassis) lean | ✅ core + contract v1.8 + engine + app, ⏳ field check | Research `docs/research/bike-lean.md`: φ_bike = φ_eff + tyre-width correction, k from the bike's stock tyres (catalog of 62 bikes with sizes) and class CoM height; MEASURED on a rigid mount, ESTIMATED (≤ medium, with ±) otherwise. The app leads with bike lean (live dial, summary, corners, analysis), shows effective lean beside it, and falls back to effective lean for older results. Lean records stay ranked by effective lean (comparable across bikes). Tests: `core/.../scenario/BikeLeanTest.kt`, engine `bikeGeometryRoundTripsAndIsLenient`, app `analysis.test.ts`/`bikeCatalog.test.ts`/`rideService.test.ts`. **Before any public launch: patent freedom-to-operate check** on the estimated-bike-lean method |
@@ -123,8 +124,8 @@ Exit criteria per phase are in ARCHITECTURE §9.
 1. Read `CLAUDE.md`, this file, `docs/PHASE2_PLAN.md`, `docs/BUILD.md`.
 2. Check the GitHub Actions runs of the newest commit (`gh run list -R DeV-Parekh/Ride-Buddy` works in the session; job logs via the GitHub
    MCP `get_job_logs`, or `gh api …/check-runs/<job>/annotations` when a runner died). Keep `android.yml` green.
-3. Adversarial audit of engine, app and CI → fix → regression tests (CLAUDE.md working rules).
-4. Founder installs the APK (docs/INSTALL_ANDROID.md) and runs F0 (self-check) and F1 (30-min pocket ride); send debug bundles.
+3. Engine/app audit done (2026-11-03); CI audit still open. Deferred items: audit-engine E8–E10, audit-app P7–P9/U1/U2/U4.
+4. Founder installs the APK and follows `docs/FIELD_TEST.md` (F0 self-check, F1 pocket ride); developer replays the bundles, checks `sensor_health` lines, distance vs trip meter, braking/lean vs physics, Hermes stop-path and same-road timings.
 5. UI redesign is built: founder installs the new APK and reports what feels off (layout on the POCO X5 Pro, animation feel, theme colours).
 6. **Lean field check** (needs a second phone or a known roundabout): ride the same roundabout at a steady speed with one phone mounted
    (MEASURED bike lean) and one in a pocket (ESTIMATED); the pocket value should sit inside its ±. Share both debug bundles.
@@ -181,6 +182,7 @@ Gradle 8.14 is at `/opt/gradle`.
 
 | Date | Change |
 |---|---|
+| 2026-11-03 | Feature research; engine + app adversarial audits with fixes; on-device features (fuel/mileage, reminders, journal/share, day-night, climbs, corner replay + g-g, same road); core 0.3.1 honesty fixes (early-ride braking peaks, mount reference sd). All local suites green (core 189, engine 40, app 271, DB 373). `docs/FIELD_TEST.md` for the morning ride. |
 | 2026-10-05 | Research report, architecture & contracts, Phase 1 modules built and audited (worker, db done; core finishing). This status file created. |
 | 2026-10-05 | Core audit fixes finished. Integration review: cross-module fixture (core → DB RPCs), Worker raw-upload consent gate, contracts v1.6, ARCHITECTURE budget/testing refreshed. Phase 1 done. |
 | 2026-10-05 | Phase 2 started: plan + research done, engine ~80 % and app ~60 % built, CI not started. **Paused** (credits). Core tests re-verified green at pause. See §5b. |
