@@ -40,6 +40,7 @@ export default function LiveRideScreen() {
   const settings = useSettings().data;
   const activeRide = useLiveStore((s) => s.activeRide);
   const engineState = useLiveStore((s) => s.engineState);
+  const lastFinished = useLiveStore((s) => s.lastFinishedRideId);
   const placement = useLive((m) => m?.placement ?? null);
   const [sunToggle, setSunToggle] = useState<boolean | null>(null);
   const [keepOnToggle, setKeepOnToggle] = useState<boolean | null>(null);
@@ -123,7 +124,12 @@ export default function LiveRideScreen() {
     if (!checked) return <ThemeProvider scheme={appTheme}>{null}</ThemeProvider>;
     return (
       <ThemeProvider scheme={appTheme}>
-        <NoRide onHome={() => router.replace('/')} />
+        <NoRide
+          error={error}
+          finishedRideId={lastFinished}
+          onHome={() => router.replace('/')}
+          onSummary={(rideId) => router.replace({ pathname: '/ride/[rideId]', params: { rideId } })}
+        />
       </ThemeProvider>
     );
   }
@@ -148,14 +154,29 @@ export default function LiveRideScreen() {
   );
 }
 
-function NoRide({ onHome }: { onHome: () => void }) {
+/**
+ * No ride is recording. When the engine ended the ride itself (low storage, an engine error) or a stop's save failed
+ * after the engine had already stopped, say so and offer the saved ride, instead of "No ride in progress" alone
+ * (audit R2). The error from a failed stop stays visible.
+ */
+function NoRide({ onHome, onSummary, error, finishedRideId }: { onHome: () => void; onSummary: (rideId: string) => void; error: string | null; finishedRideId: string | null }) {
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   return (
-    <View style={{ flex: 1, backgroundColor: colors.bg, padding: space.lg, paddingTop: insets.top + space.xl, gap: space.md }}>
-      <Text variant="title">No ride in progress</Text>
-      <Text tone="text2">Start a ride from the Garage. If a ride was interrupted, the Garage shows it under “Unfinished ride”.</Text>
-      <Button label="Go to Garage" onPress={onHome} />
+    <View style={{ flex: 1, backgroundColor: colors.bg, padding: space.lg, paddingTop: insets.top + space.xl, gap: space.md }} testID="live-no-ride">
+      <Text variant="title">{finishedRideId ? 'The ride has ended' : 'No ride in progress'}</Text>
+      {error ? (
+        <Text tone="danger" testID="live-no-ride-error">
+          {error}
+        </Text>
+      ) : null}
+      <Text tone="text2">
+        {finishedRideId
+          ? 'The recording stopped and the ride was saved.'
+          : 'Start a ride from the Garage. If a ride was interrupted, the Garage shows it under “Unfinished ride”.'}
+      </Text>
+      {finishedRideId ? <Button label="Open the ride summary" onPress={() => onSummary(finishedRideId)} testID="live-open-summary" /> : null}
+      <Button label="Go to Garage" kind={finishedRideId ? 'secondary' : 'primary'} onPress={onHome} />
     </View>
   );
 }

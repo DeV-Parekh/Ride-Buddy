@@ -156,7 +156,9 @@ export function applyWarning(active: readonly WarningEvent[], w: WarningEvent): 
 }
 
 export function warningText(w: WarningEvent): string {
-  const base = WARNING_TEXT[w.code];
+  // A newer engine can send a code this build does not know (release builds pass unknown values through): never an
+  // empty banner (audit R3).
+  const base = (WARNING_TEXT as Record<string, string | undefined>)[w.code] ?? `Recording warning: ${(w.code as string).toLowerCase().replace(/_/g, ' ')}`;
   if (w.code === 'low_battery' && typeof w.details.pct === 'number') return `${base} (${Math.round(w.details.pct)} %)`;
   if ((w.code === 'gnss_lost' || w.code === 'killed_and_recovered') && typeof w.details.gapS === 'number') {
     return `${base} · gap ${formatDurationWords(w.details.gapS)}`;

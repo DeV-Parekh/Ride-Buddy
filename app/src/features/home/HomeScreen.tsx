@@ -1,5 +1,6 @@
 import { useRouter } from 'expo-router';
 import { View } from 'react-native';
+import { useShallow } from 'zustand/react/shallow';
 
 import { shouldResurfaceGuide } from '@/analysis/batteryGuide';
 import { styleTitle } from '@/analysis/style';
@@ -20,7 +21,7 @@ import { useLiveFeed } from '@/engine/useLiveFeed';
 import { WARN_FREE_BYTES } from '@/analysis/readiness';
 import { displayMeasured } from '@/format/confidence';
 import { formatClock, formatDurationWords } from '@/format/time';
-import { formatDistance, formatNumber } from '@/format/units';
+import { formatDistance, formatNumber, type Units } from '@/format/units';
 import { RideCard } from '@/features/history/RideCard';
 import { BikeArt } from '@/features/garage/BikeArt';
 
@@ -30,6 +31,38 @@ function startOfWeekIso(): string {
   d.setHours(0, 0, 0, 0);
   d.setDate(d.getDate() - day);
   return d.toISOString();
+}
+
+/**
+ * The ride-in-progress card. It is the only part of the Garage that reads live metrics, and it selects the drawn text,
+ * so a 5 Hz tick re-renders this card at most once a second (the clock) and never the rest of the Garage, which stays
+ * mounted under the live screen (audit P1).
+ */
+function RecordingBanner({ paused, units, onOpen }: { paused: boolean; units: Units; onOpen: () => void }) {
+  const { colors } = useTheme();
+  const [clock, dist] = useLiveStore(
+    useShallow((s) => {
+      const m = s.live;
+      const d = m?.distanceM;
+      const fd = d?.value != null && d.confidence !== null ? formatDistance(d.value, units) : null;
+      const distText = fd && d ? `${d.confidence === 'medium' ? '≈' : ''}${fd.value} ${fd.unit}${d.confidence === 'low' ? ' (rough)' : ''} · ` : '';
+      return [formatClock(m?.elapsedS ?? null), distText] as const;
+    }),
+  );
+  return (
+    <Card onPress={onOpen} accessibilityLabel="Ride in progress, open live screen" testID="home-live-banner" style={{ borderColor: colors.danger, borderWidth: 2 }}>
+      <Row>
+        <View style={{ width: 14, height: 14, borderRadius: 7, backgroundColor: paused ? colors.warn : colors.danger }} />
+        <Text variant="title" numeric>
+          {paused ? 'Paused' : 'Recording'} · {clock}
+        </Text>
+      </Row>
+      <Text tone="text2" numeric>
+        {dist}
+        Tap to open the live screen
+      </Text>
+    </Card>
+  );
 }
 
 /** Small Michroma kicker above a section. */
@@ -51,7 +84,6 @@ export default function HomeScreen() {
   const settings = useSettings().data;
   const units = settings?.units ?? 'metric';
   const engineState = useLiveStore((s) => s.engineState);
-  const live = useLiveStore((s) => s.live);
   const unfinished = useLiveStore((s) => s.unfinished);
   const persistError = useLiveStore((s) => s.lastPersistError);
   const recording = isRecordingState(engineState);
@@ -117,20 +149,7 @@ export default function HomeScreen() {
       </View>
 
       {recording ? (
-        <Card onPress={() => router.push('/ride/live')} accessibilityLabel="Ride in progress, open live screen" testID="home-live-banner" style={{ borderColor: colors.danger, borderWidth: 2 }}>
-          <Row>
-            <View style={{ width: 14, height: 14, borderRadius: 7, backgroundColor: engineState === 'PAUSED' ? colors.warn : colors.danger }} />
-            <Text variant="title" numeric>
-              {engineState === 'PAUSED' ? 'Paused' : 'Recording'} · {formatClock(live?.elapsedS ?? null)}
-            </Text>
-          </Row>
-          <Text tone="text2" numeric>
-            {live?.distanceM.value != null && live.distanceM.confidence !== null
-              ? `${live.distanceM.confidence === 'medium' ? '≈' : ''}${formatDistance(live.distanceM.value, units).value} ${formatDistance(live.distanceM.value, units).unit}${live.distanceM.confidence === 'low' ? ' (rough)' : ''} · `
-              : ''}
-            Tap to open the live screen
-          </Text>
-        </Card>
+        <RecordingBanner paused={engineState === 'PAUSED'} units={units} onOpen={() => router.push('/ride/live')} />
       ) : (
         <View style={{ gap: space.xs }}>
           <Button

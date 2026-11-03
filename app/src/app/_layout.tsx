@@ -19,6 +19,7 @@ void SplashScreen.preventAutoHideAsync().catch(() => undefined);
 
 const queryClient = createQueryClient();
 
+export { RootErrorBoundary as ErrorBoundary } from '@/features/boot/RouteErrorBoundary';
 
 export default function RootLayout() {
   const [services, setServices] = useState<Services | null>(null);

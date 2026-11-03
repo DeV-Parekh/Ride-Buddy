@@ -55,3 +55,7 @@ export async function stopCrashReporting(): Promise<void> {
   await Sentry.close();
   started = false;
 }
+
+export function isCrashReportingStarted(): boolean {
+  return started;
+}

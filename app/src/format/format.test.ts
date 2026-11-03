@@ -103,3 +103,25 @@ describe('unit-switch rounding (audit L1)', () => {
     expect(formatDistance(160.6, 'imperial').unit).toBe('mi');
   });
 });
+
+describe('zone formatter cache (audit P5)', () => {
+  it('builds one Intl.DateTimeFormat per zone and gives the same answers', () => {
+    const spy = jest.spyOn(Intl, 'DateTimeFormat');
+    const zone = 'America/Los_Angeles';
+    const first = localParts('2026-03-08T09:30:00.000Z', zone); // the US DST switch day
+    for (let i = 0; i < 300; i++) localParts('2026-03-08T11:30:00.000Z', zone);
+    const after = localParts('2026-03-08T11:30:00.000Z', zone);
+    expect(spy.mock.calls.filter((c) => (c[1] as { timeZone?: string } | undefined)?.timeZone === zone)).toHaveLength(1);
+    expect(first).toMatchObject({ year: 2026, month: 3, day: 8, hour: 1, minute: 30 }); // PST
+    expect(after).toMatchObject({ hour: 4, minute: 30 }); // PDT after the switch
+    spy.mockRestore();
+  });
+
+  it('remembers a zone the runtime rejects and still falls back to the device zone', () => {
+    const spy = jest.spyOn(Intl, 'DateTimeFormat');
+    expect(localParts('2026-10-05T01:00:00.000Z', 'Not/AZone')).not.toBeNull();
+    expect(localParts('2026-10-05T01:00:00.000Z', 'Not/AZone')).not.toBeNull();
+    expect(spy.mock.calls.filter((c) => (c[1] as { timeZone?: string } | undefined)?.timeZone === 'Not/AZone')).toHaveLength(1);
+    spy.mockRestore();
+  });
+});

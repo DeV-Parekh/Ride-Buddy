@@ -18,7 +18,7 @@ const PENDING_KEY = (rideId: string) => `pending_ride:${rideId}`;
 
 /**
  * Orchestrates the engine and local storage for a ride's life cycle (PHASE2_PLAN §1.6, §2.2):
- * start → (engine records) → stop/outbox → save in SQLite → recompute rolling profiles → acknowledge to the engine.
+ * start → (engine records) → stop/outbox → save in SQLite → acknowledge to the engine → recompute rolling profiles.
  * The acknowledgement is sent only after the SQLite transaction committed, so a failed save leaves the result in the
  * engine's outbox and it is retried on the next drain (exactly-once hand-over).
  */
@@ -39,6 +39,8 @@ export interface RideService {
    * describes rides that have aged out of the window (audit M7). Returns true when it recomputed.
    */
   refreshRollingIfStale(): Promise<boolean>;
+  /** Resolves once the rolling-profile recompute queued by a saved ride has finished (or failed). */
+  rollingIdle(): Promise<void>;
   onChanged(cb: (rideId: string | null) => void): () => void;
 }
 
@@ -53,11 +55,30 @@ export function createRideService(deps: {
   /** For the bike's tyre geometry (bike lean, CONTRACTS §2 v1.8). */
   bikes?: Pick<BikeRepository, 'get'>;
   now?: () => number;
+  log?: (msg: string) => void;
 }): RideService {
   const now = deps.now ?? (() => Date.now());
   const inFlight = new Map<string, Promise<boolean>>();
   const listeners = new Set<(rideId: string | null) => void>();
   let draining: Promise<{ saved: string[]; failed: { rideId: string; error: string }[] }> | null = null;
+  let rollingQueue: Promise<void> = Promise.resolve();
+  const log = deps.log ?? (() => undefined);
+
+  /**
+   * The rolling profiles are recomputed after a saved ride is acknowledged, off the stop → summary path (audit P4):
+   * the summary needs only this ride's own result, and the aggregate over every ride profile grows with the ride
+   * count. A failing aggregate also no longer makes a saved ride look unsaved (it used to throw before the ack, so the
+   * stop reported "Could not finish the ride" and the result was re-saved on every drain).
+   */
+  // Serialised, so a delete or re-analysis never races an earlier ride's recompute and leaves a stale profile.
+  const queueRolling = () => {
+    rollingQueue = rollingQueue
+      .then(() => service.recomputeRolling())
+      .then(
+        () => emit(null),
+        (e: unknown) => log(`recomputeRolling failed: ${e instanceof Error ? e.message : String(e)}`),
+      );
+  };
 
   const emit = (id: string | null) => {
     for (const l of listeners) l(id);
@@ -124,11 +145,11 @@ export function createRideService(deps: {
       const p = (async () => {
         const meta = await readMeta(result);
         await deps.rides.saveRideResult(result, { bikeId: meta.bikeId, isSelfTest: meta.selfTest });
-        if (!meta.selfTest) await service.recomputeRolling();
         await ack(id);
         await deps.meta.remove(PENDING_KEY(id));
         await deps.sync.enqueueRide(id);
         emit(id);
+        if (!meta.selfTest) queueRolling();
         return true;
       })();
       inFlight.set(id, p);
@@ -173,8 +194,11 @@ export function createRideService(deps: {
       const result = await deps.engine().reanalyzeRide(rideId, rolling ? JSON.stringify(rolling) : null);
       const existing = await deps.rides.getRide(rideId);
       await deps.rides.saveRideResult(result, { bikeId: existing?.bikeId ?? null, isSelfTest: existing?.isSelfTest ?? false });
-      if (existing?.isSelfTest !== true) await service.recomputeRolling();
       emit(rideId);
+      if (existing?.isSelfTest !== true) {
+        queueRolling();
+        await rollingQueue;
+      }
     },
 
     async deleteRide(rideId) {
@@ -185,8 +209,11 @@ export function createRideService(deps: {
       } catch (e) {
         if (engineErrorCode(e) !== 'NOT_FOUND' && engineErrorCode(e) !== 'UNSUPPORTED_PLATFORM') throw e;
       }
-      if (existing && !existing.isSelfTest) await service.recomputeRolling();
       emit(rideId);
+      if (existing && !existing.isSelfTest) {
+        queueRolling();
+        await rollingQueue;
+      }
     },
 
     async recomputeRolling() {
@@ -211,9 +238,13 @@ export function createRideService(deps: {
       const sameDay =
         computed.getFullYear() === today.getFullYear() && computed.getMonth() === today.getMonth() && computed.getDate() === today.getDate();
       if (sameDay && !Number.isNaN(computed.getTime())) return false;
-      await service.recomputeRolling();
-      emit(null);
+      queueRolling();
+      await rollingQueue;
       return true;
+    },
+
+    rollingIdle() {
+      return rollingQueue;
     },
 
     onChanged(cb) {

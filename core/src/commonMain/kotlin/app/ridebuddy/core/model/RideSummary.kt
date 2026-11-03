@@ -27,6 +27,10 @@ data class RideSummary(
     val events: RideEvents,
     val obd: ObdSummary?,
     val rawSegments: RawSegments,
+    /** v1.9: day / civil twilight / night riding; null without a GNSS time and position (or from older cores). */
+    val light: LightSummary? = null,
+    /** v1.9: sustained climbs and descents; null without an elevation profile (or from older cores). */
+    val climbs: ClimbSummary? = null,
 )
 
 @Serializable

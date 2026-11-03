@@ -23,7 +23,16 @@ import kotlin.math.sqrt
  *    3 sd is LOW. A fixed seed keeps the result deterministic (replay parity).
  */
 internal object GnssOnlyElevation {
-    class Out(val gainM: Double, val lossM: Double, val sdM: Double, val noiseSigmaM: Double, val confidenceCap: Confidence?, val profile: List<Double>)
+    class Out(
+        val gainM: Double,
+        val lossM: Double,
+        val sdM: Double,
+        val noiseSigmaM: Double,
+        val confidenceCap: Confidence?,
+        val profile: List<Double>,
+        /** Travelled distance at each input sample (m), the base of [profile] (one value per [STEP_M]). */
+        val dist: DoubleArray = DoubleArray(0),
+    )
 
     const val STEP_M = 25.0
     const val HALF_WINDOW_M = 150.0
@@ -34,15 +43,10 @@ internal object GnssOnlyElevation {
     fun compute(t: DoubleArray, alt: DoubleArray, speed: DoubleArray, medianVAcc: Double?): Out? {
         val n = t.size
         if (n < 2) return null
-        val dist = DoubleArray(n)
-        for (k in 1 until n) {
-            val dt = t[k] - t[k - 1]
-            val v = 0.5 * (max(0.0, speed[k - 1]) + max(0.0, speed[k]))
-            dist[k] = dist[k - 1] + if (dt in 0.0..30.0) v * dt else 0.0
-        }
+        val dist = travelled(t, speed)
         val sigma = max(max(residualRms(t, alt), medianVAcc ?: 0.0), 1.0)
         val band = max(3.0, 2 * sigma)
-        val profile = profile(dist, alt) ?: return Out(0.0, 0.0, 0.0, sigma, Confidence.LOW, emptyList())
+        val profile = profile(dist, alt) ?: return Out(0.0, 0.0, 0.0, sigma, Confidence.LOW, emptyList(), dist)
         val (gain, loss) = turningPoints(profile, band)
         // Noise-only gain on the same base.
         val rng = Lcg(0x5EED_E1E7L + n)
@@ -66,11 +70,25 @@ internal object GnssOnlyElevation {
         val sdNoise = sqrt(max(0.0, sum2 / NOISE_DRAWS - mean * mean))
         val sd = sqrt(sq(SCALE_SD * max(gain, loss)) + sq(mean) + sq(sdNoise))
         val cap = if (max(gain, loss) < 3 * sd) Confidence.LOW else null
-        return Out(gain, loss, sd, sigma, cap, profile)
+        return Out(gain, loss, sd, sigma, cap, profile, dist)
     }
 
-    /** Altitude every [STEP_M] of travel (mean of the samples within ±STEP/2, else linear), then a ±window mean. */
-    private fun profile(dist: DoubleArray, alt: DoubleArray): List<Double>? {
+    /** Distance travelled at each sample from the fix speeds (trapezoid; steps over gaps > 30 s add nothing). */
+    fun travelled(t: DoubleArray, speed: DoubleArray): DoubleArray {
+        val n = t.size
+        val dist = DoubleArray(n)
+        for (k in 1 until n) {
+            val dt = t[k] - t[k - 1]
+            val v = 0.5 * (max(0.0, speed[k - 1]) + max(0.0, speed[k]))
+            dist[k] = dist[k - 1] + if (dt in 0.0..30.0) v * dt else 0.0
+        }
+        return dist
+    }
+
+    /**
+     * Altitude every [STEP_M] of travel (mean of the samples within ±STEP/2, else linear), then a ±[halfWindowM] mean.
+     */
+    fun profile(dist: DoubleArray, alt: DoubleArray, halfWindowM: Double = HALF_WINDOW_M): List<Double>? {
         val total = dist.last()
         if (total < 2 * STEP_M) return null
         val steps = (total / STEP_M).toInt() + 1
@@ -91,7 +109,7 @@ internal object GnssOnlyElevation {
             }
             raw[i] = if (cnt > 0) acc / cnt else interpolate(dist, alt, s)
         }
-        val half = (HALF_WINDOW_M / STEP_M).toInt()
+        val half = (halfWindowM / STEP_M).toInt()
         val prefix = DoubleArray(steps + 1)
         for (i in 0 until steps) prefix[i + 1] = prefix[i] + raw[i]
         return List(steps) { i ->

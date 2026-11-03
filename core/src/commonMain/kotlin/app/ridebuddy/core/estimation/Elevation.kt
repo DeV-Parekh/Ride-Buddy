@@ -92,6 +92,24 @@ data class ElevationResult(
     val altRef: AltRef,
     val source: ElevationSource,
     val dynamicPressureDetected: Boolean,
+    /** v1.9: the distance-based profile the gain was summed on (input of the climb detection); null without one. */
+    val profile: ElevationProfile? = null,
+)
+
+/**
+ * Altitude every [stepM] of travel ([altM], in the ride's altitude reference) with the boot-clock time each grid point
+ * was passed ([tS]). [sigmaM] is the 1σ altitude error of one profile point (GNSS: the ride's measured noise σ; baro:
+ * the corrected barometer's), [baro] whether it comes from the barometer, [stable] whether the barometer regression
+ * converged.
+ */
+class ElevationProfile(
+    val stepM: Double,
+    val altM: DoubleArray,
+    val tS: DoubleArray,
+    val sigmaM: Double,
+    val baro: Boolean,
+    val stable: Boolean,
+    val medianVAccM: Double?,
 )
 
 /**
@@ -209,9 +227,14 @@ class ElevationEstimator {
             )
             var conf = ConfidenceRules.elevation(false, medianVAcc())
             if (out?.confidenceCap != null) conf = conf.cap(out.confidenceCap)
+            val profile = out?.let {
+                runCatching {
+                    profileOrNull(it.profile, it.dist, withGnss.map { s -> s.tS }.toDoubleArray(), it.noiseSigmaM, baro = false, stable = false)
+                }.getOrNull()
+            }
             return ElevationResult(
                 out?.gainM ?: 0.0, out?.lossM ?: 0.0, out?.sdM ?: 0.0, conf, smoothed.finiteMin(), smoothed.finiteMax(), ref,
-                ElevationSource.GNSS, false,
+                ElevationSource.GNSS, false, profile,
             )
         }
         val reg = DriftRegression()
@@ -232,10 +255,32 @@ class ElevationEstimator {
         val stable = reg.converged()
         val conf = ConfidenceRules.elevation(stable, medianVAcc())
         val sd = 0.05 * maxOf(acc.gainM, acc.lossM) + 2.0
+        // The same corrected barometric altitude, on the distance grid (light ±25 m mean: the barometer is not noisy).
+        val profile = runCatching {
+            val bt = withBaro.map { it.tS }.toDoubleArray()
+            val dist = GnssOnlyElevation.travelled(bt, withBaro.map { it.speedMps }.toDoubleArray())
+            GnssOnlyElevation.profile(dist, absolute.toDoubleArray(), BARO_PROFILE_HALF_WINDOW_M)?.let {
+                profileOrNull(it, dist, bt, BARO_PROFILE_SIGMA_M, baro = true, stable = stable)
+            }
+        }.getOrNull()
         return ElevationResult(
             acc.gainM, acc.lossM, sd, conf, absolute.finiteMin(), absolute.finiteMax(), ref,
-            if (dynamic) ElevationSource.FUSED else ElevationSource.BARO, dynamic,
+            if (dynamic) ElevationSource.FUSED else ElevationSource.BARO, dynamic, profile,
         )
+    }
+
+    /** Grid profile with the time each grid point was passed (inverse of the monotone distance [dist] at [t]). */
+    private fun profileOrNull(profile: List<Double>, dist: DoubleArray, t: DoubleArray, sigma: Double, baro: Boolean, stable: Boolean): ElevationProfile? {
+        if (profile.size < 2 || dist.size != t.size || dist.isEmpty()) return null
+        val step = GnssOnlyElevation.STEP_M
+        val times = DoubleArray(profile.size)
+        var k = 0
+        for (i in profile.indices) {
+            val s = i * step
+            while (k + 1 < dist.size && dist[k + 1] < s) k++
+            times[i] = if (k + 1 >= dist.size || dist[k + 1] <= dist[k]) t[k] else t[k] + (t[k + 1] - t[k]) * ((s - dist[k]) / (dist[k + 1] - dist[k])).coerceIn(0.0, 1.0)
+        }
+        return ElevationProfile(step, profile.toDoubleArray(), times, sigma, baro, stable, medianVAcc())
     }
 
     private fun List<Double>.finiteMin(): Double? = filter { it.isFinite() }.minOrNull()
@@ -243,6 +288,9 @@ class ElevationEstimator {
 
     companion object {
         const val DEFAULT_VACC_M = 8.0
+        /** 1σ of one point of the corrected barometric profile (research features.md §3.9: 0.3–1 m after the v² fit). */
+        const val BARO_PROFILE_SIGMA_M = 1.0
+        const val BARO_PROFILE_HALF_WINDOW_M = 25.0
         private const val VACC_BIN_M = 0.1
         private const val VACC_MAX_M = 100.0
     }

@@ -18,13 +18,11 @@ import type { LiveMetrics } from '@/engine/types';
 import { sampleLive } from '@/test/fakeRideEngine';
 import { createTestApp } from '@/test/renderHelpers';
 
-const counts: Record<string, number> = {};
+const counts = new Map<string, number>();
 const bump = (k: string) => {
-  counts[k] = (counts[k] ?? 0) + 1;
+  counts.set(k, (counts.get(k) ?? 0) + 1);
 };
-const reset = () => {
-  for (const k of Object.keys(counts)) delete counts[k];
-};
+const reset = () => counts.clear();
 
 jest.mock('@/design/components/Text', () => {
   const actual = jest.requireActual<typeof import('@/design/components/Text')>('@/design/components/Text');
@@ -110,23 +108,31 @@ describe('live path render counts (React Compiler on, as in the APK)', () => {
       jest.advanceTimersByTime(500);
     });
 
+    const reanimated = jest.requireMock<typeof import('react-native-reanimated')>('react-native-reanimated');
+    const timing = jest.spyOn(reanimated, 'withTiming');
     reset();
     for (let i = 1; i <= 25; i++) {
       await act(async () => {
         useLiveStore.getState().setLive(tick(rideId, i));
       });
     }
-    const result = { ...counts };
-    // eslint-disable-next-line no-console
+    const result: Record<string, number | undefined> = Object.fromEntries(counts);
     console.log(`[perf] 25 ticks → ${JSON.stringify(result)}`);
 
-    // The Garage stays mounted under the live screen: it must not render for live ticks (it did 25× before P1).
-    expect(result['commit:home'] ?? 0).toBe(0);
+    // Measured before the fix (same 25 ticks, compiler on): {"Text":111,"commit:home":25,"commit:live":25}.
+    // The Garage stays mounted under the live screen. Only its ride-in-progress card reads live metrics, and only the
+    // drawn clock text, so it commits once per second (5×), never per tick, and the rest of the Garage never renders.
+    expect(result['commit:home'] ?? 0).toBeLessThanOrEqual(5);
     expect(result.BikeArt ?? 0).toBe(0);
     // Gauges are fed through shared values; their components never re-render for a tick.
     expect(result.gaugeHook ?? 0).toBe(0);
-    // Text renders: only the clock (once per second) and the lean/g numbers that changed. Before the fix: see audit.
-    expect(result.Text ?? 0).toBeLessThanOrEqual(60);
+    // The live screen commits only when a drawn value changes (clock seconds, a whole degree, 0.1 km).
+    expect(result['commit:live'] ?? 0).toBeLessThanOrEqual(10);
+    expect(result.Text ?? 0).toBeLessThanOrEqual(30);
+    // The needle and g-ball tween linearly between ticks (audit P3): 5 gauge values × 25 ticks, never ease-in-out.
+    expect(timing).toHaveBeenCalledTimes(125);
+    expect(typeof reanimated.Easing.linear).toBe('function');
+    for (const call of timing.mock.calls) expect(call[1]?.easing).toBe(reanimated.Easing.linear);
     app.db.close();
   });
 });

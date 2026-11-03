@@ -41,6 +41,8 @@ describe('RideService', () => {
     expect(saved?.bikeId).toBe(bikeId);
     expect(engine.acked).toEqual([rideId]);
     expect(await services.meta.get(`pending_ride:${rideId}`)).toBeNull();
+    // The rolling profiles follow in the background, after the ack (audit P4).
+    await services.rideService.rollingIdle();
     expect(await services.profiles.getRolling('ALL_TIME')).not.toBeNull();
     db.close();
   });
@@ -79,6 +81,39 @@ describe('RideService', () => {
     db.close();
   });
 
+  it('a failing rolling-profile aggregate does not make a saved ride look unsaved (audit P4)', async () => {
+    const { db, engine, services } = await setup();
+    const { rideId } = await services.rideService.startRide({ bikeId: null, selfTest: false });
+    engine.nextResult = withIdAndStart(fixtureRideResult('pocket-twisty'), rideId, '2026-10-05T01:00:00.000Z');
+    engine.failNext.aggregateStyleProfiles = 'INTERNAL';
+    // Before the fix stopRide rejected here and the ride stayed unacknowledged in the outbox.
+    await expect(services.rideService.stopRide()).resolves.toEqual({ rideId });
+    expect(engine.acked).toEqual([rideId]);
+    await services.rideService.rollingIdle();
+    expect(await services.rides.getRide(rideId)).not.toBeNull();
+    // The next save recomputes normally.
+    engine.rolling = { rolling30d: fixtureRolling('ROLLING_30D'), allTime: fixtureRolling('ALL_TIME') };
+    await services.rideService.recomputeRolling();
+    expect(await services.profiles.getRolling('ROLLING_30D')).not.toBeNull();
+    db.close();
+  });
+
+  it('acknowledges the ride before the rolling profiles are recomputed (stop → summary is not held up)', async () => {
+    const { db, engine, services } = await setup();
+    const { rideId } = await services.rideService.startRide({ bikeId: null, selfTest: false });
+    engine.nextResult = withIdAndStart(fixtureRideResult('pocket-twisty'), rideId, '2026-10-05T01:00:00.000Z');
+    engine.rolling = { rolling30d: fixtureRolling('ROLLING_30D'), allTime: fixtureRolling('ALL_TIME') };
+    await services.rideService.stopRide();
+    const names = engine.calls.map((c) => c.name);
+    const ackAt = names.indexOf('acknowledgeRideResult');
+    const aggAt = names.indexOf('aggregateStyleProfiles');
+    expect(ackAt).toBeGreaterThanOrEqual(0);
+    expect(aggAt === -1 || aggAt > ackAt).toBe(true);
+    await services.rideService.rollingIdle();
+    expect(engine.calls.map((c) => c.name).indexOf('aggregateStyleProfiles')).toBeGreaterThan(ackAt);
+    db.close();
+  });
+
   it('does not feed self-test rides into the rolling profiles', async () => {
     const { db, engine, services } = await setup();
     const { rideId } = await services.rideService.startRide({ bikeId: null, selfTest: true });
@@ -95,6 +130,7 @@ describe('RideService', () => {
     const stale = { ...fixtureRolling('ROLLING_30D'), computedAt: '2020-01-01T00:00:00.000Z' };
     engine.rolling = { rolling30d: stale, allTime: null };
     await services.rideService.persistResult(fixtureRideResult('pocket-twisty'));
+    await services.rideService.rollingIdle();
     const fresh = { ...fixtureRolling('ROLLING_30D'), computedAt: new Date().toISOString() };
     engine.rolling = { rolling30d: fresh, allTime: null };
     const before = engine.calls.filter((c) => c.name === 'aggregateStyleProfiles').length;
@@ -110,6 +146,7 @@ describe('RideService', () => {
     const r = fixtureRideResult('pocket-twisty');
     engine.rolling = { rolling30d: fixtureRolling('ROLLING_30D'), allTime: null };
     await services.rideService.persistResult(r);
+    await services.rideService.rollingIdle();
     expect(await services.profiles.getRolling('ROLLING_30D')).not.toBeNull();
     await services.rideService.deleteRide(r.summary.rideId);
     expect(engine.calls.some((c) => c.name === 'deleteRawRide' && c.args[0] === r.summary.rideId)).toBe(true);

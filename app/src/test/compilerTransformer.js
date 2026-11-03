@@ -1,3 +1,4 @@
+/* global __dirname */
 /**
  * Jest transformer for the `perf` project: the app's own sources (`src/`, `modules/`) are compiled with the React
  * Compiler exactly as Metro does for the APK (`experiments.reactCompiler: true` in app.config.ts sets the

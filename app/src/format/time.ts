@@ -47,21 +47,43 @@ export interface LocalParts {
  * Wall-clock parts of an instant in `timeZone`. Falls back to the device zone when the zone is unknown or the
  * runtime's Intl cannot handle it (research P11).
  */
+/**
+ * One formatter per zone (audit P5). Building an `Intl.DateTimeFormat` is the expensive part of `localParts` (it
+ * loads the zone's rules), and the Journal formats each ride's date three times per render. `null` = the runtime
+ * rejected the zone, so the device zone is used without retrying.
+ */
+const FORMATTERS = new Map<string, Intl.DateTimeFormat | null>();
+const MAX_FORMATTERS = 64;
+
+function formatterFor(timeZone: string): Intl.DateTimeFormat | null {
+  const hit = FORMATTERS.get(timeZone);
+  if (hit !== undefined) return hit;
+  let fmt: Intl.DateTimeFormat | null = null;
+  try {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: 'numeric',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: 'numeric',
+      weekday: 'short',
+      hourCycle: 'h23',
+    });
+  } catch {
+    fmt = null;
+  }
+  if (FORMATTERS.size >= MAX_FORMATTERS) FORMATTERS.clear();
+  FORMATTERS.set(timeZone, fmt);
+  return fmt;
+}
+
 export function localParts(iso: string, timeZone: string | null | undefined): LocalParts | null {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return null;
-  if (timeZone) {
+  const fmt = timeZone ? formatterFor(timeZone) : null;
+  if (fmt) {
     try {
-      const fmt = new Intl.DateTimeFormat('en-US', {
-        timeZone,
-        year: 'numeric',
-        month: 'numeric',
-        day: 'numeric',
-        hour: 'numeric',
-        minute: 'numeric',
-        weekday: 'short',
-        hourCycle: 'h23',
-      });
       const parts: Record<string, string> = {};
       for (const p of fmt.formatToParts(d)) parts[p.type] = p.value;
       const weekday = WEEKDAYS.indexOf(parts.weekday ?? '');

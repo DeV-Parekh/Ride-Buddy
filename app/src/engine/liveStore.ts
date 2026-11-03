@@ -58,7 +58,8 @@ export const useLiveStore = create<LiveState>()((set, get) => ({
     const cur = get().live;
     // Keep a fresher tick of the same ride; `lastLive` from a query can be older than the event stream.
     const live = !r ? null : cur && cur.rideId === r.rideId && (r.lastLive === null || cur.tNs >= r.lastLive.tNs) ? cur : r.lastLive;
-    set({ activeRide: r, engineState: r?.state ?? 'IDLE', live, warnings: r ? get().warnings : [] });
+    // A new active ride makes an earlier "ride has ended" notice stale.
+    set({ activeRide: r, engineState: r?.state ?? 'IDLE', live, warnings: r ? get().warnings : [], ...(r ? { lastFinishedRideId: null } : {}) });
   },
   setLive: (m) => {
     const ar = get().activeRide;
