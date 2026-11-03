@@ -651,3 +651,48 @@ which are blocked from this machine.
   - [Ultimate Motorcycling: REVER review](https://ultimatemotorcycling.com/?p=186759), [Ultimate Motorcycling: Cardo Ride first look](https://ultimatemotorcycling.com/2026/04/27/cardo-ride-app-first-look-goodbye-riser/);
   - [Calimoto listing (appfollow)](https://appfollow.io/android/calimoto-motorcycle-gps/com.calimoto.calimoto?country=us);
   - [Hermes Intl support](https://github.com/facebook/hermes/issues/926).
+
+## 14. A1 fuel, A2 maintenance/documents, A9 journal/share card (2026-11-03)
+
+Implements `docs/research/features.md` §5 A1, A2, A9 in the app only (no recording-path or live-screen change; Garage cards are hidden
+while a ride records, and reminder syncing skips while recording).
+
+**Where:** Garage (Home) → two fixed tiles for the shown bike (Mileage, Care) + one banner when something is due →
+`garage/[bikeId]/fuel` and `garage/[bikeId]/care`; Rider tab → "Documents & reminders" → `garage/documents`; ride summary →
+Journal card → `ride/[rideId]/journal` and `ride/[rideId]/share`. Flags `fuel_log`, `garage_reminders`, `journal_share` (on).
+
+**Maths (pure, `src/analysis/fuel.ts`, `maintenance.ts`, `journal.ts`; tests `garage.test.ts`, `journal.test.ts`):**
+- Mileage spans run full fill → next full fill; partials add litres only. σ_rel = √((√2·0.25 L / L)² + (σ_D/D)²). Distance source
+  with the smallest σ_rel: calibrated odometer (Δ·c, σ_c ⊕ readings), raw odometer (±3 % [estimate] ⊕ readings), or GNSS when the
+  bike's recorded rides cover the span (ride ≥ medium, ≤ 1 km between rides, gap added with sd = gap/2, GNSS σ = max(core sd, 1 %)).
+  Confidence high ≤ 2 %, medium ≤ 5 %, low ≤ 15 %, hidden above 15 %. One span is capped at medium; pooled "recent" (last 3) and
+  "lifetime" can be high only with ≥ 3 spans and no raw-odometer span. Pooled fill error counts once per unbroken chain. Cost/km
+  uses the same σ_rel; month spend is exact (rider prices).
+- Reading sd: 0.1 km when a decimal was typed (trip meter), 0.3 km for whole km [estimate].
+- Odometer calibration from rides with trip meter (or odometer) at start and end (ride Journal page): each ride ≥ 5 km, ≥ 2 rides,
+  ≥ 50 km total, all within 2.5 σ of the pooled c; otherwise no number and the reason. c = ΣD_gnss/ΣΔ; shown as "odometer reads
+  high/low by x % ± y %". Not presented as a speedometer error (speedometers over-read more, UN R39).
+- Odometer estimate = latest rider reading (manual, fuel log, service log, ride ODOMETER reading) + Σ (D − 2σ) of rides since,
+  × 1/(c + 2σ_c) when calibrated, else × 0.94 [estimate]: always shown as "at least N km".
+- Due: km since done ≥ max(odometer lower bound − done-at km, GPS km since done) (both lower bounds → DUE is certain, "in at most N
+  km" is an upper bound); time exact; SOON within 10 % (≥ 100 km / 7 days); "rain" tag + ≥ 150 km since lube → chain DUE. NOT_SET
+  until the rider records the last service (never guessed).
+- Defaults (`GENERIC_MAINTENANCE`) are generic and labelled with their basis; chain 500 km (Team-BHP/Autocar India practice in
+  features.md §1.1), brake fluid 2 years (Harley-Davidson and Suzuki service manuals: [H-D brake fluid](https://serviceinfo.harley-davidson.com/sip/service/procedure/1807547410618958196/BLAISE/1191769/en_US?nid=27635),
+  [Suzuki VL125 manual](https://www.manualslib.com/manual/804522/Suzuki-Vl125.html?page=28)); the rest are generic estimates.
+  **No per-model manual intervals are shipped:** for the Guerrilla 450, Royal Enfield's own page (search snippet only; the site is
+  blocked here) says oil + filter every 12 months; third-party pages conflict on distance (5,000 vs 10,000 km:
+  [Bikewale](https://bikewale.com/royalenfield-bikes/guerrilla-450/specifications-features),
+  [BikeReview AU](https://bikereview.com.au/staff-bikes-2025-bikereview-guerrilla-450-part-3-servicing/)). Founder: check the manual.
+- Share card: no speed ever; distance/time/corners/style title/max bike lean; medium values "≈", ESTIMATED bike lean "≈ … est. ± x°",
+  low values left off. Route: every point within 500 m straight-line of the start or the end removed (stricter than 500 m of path;
+  splits a route that passes home), interpolated on the circle; < 200 m left → no route.
+
+**Dependencies added:** `expo-notifications ~57.0.21` (local scheduled reminders; lazy-loaded, no push token; ids prefixed
+`rb-reminder-` so the engine's FGS notification is untouched) and `expo-image-picker ~57.0.20` (gallery via the Android photo picker,
+camera on request). Share PNG uses react-native-skia `makeImageFromView` (already installed) + expo-file-system + expo-sharing.
+Manifest effects (library manifests): CAMERA, RECEIVE_BOOT_COMPLETED; firebase-messaging is linked by expo-notifications but unused
+(no google-services.json; local notifications only). If the camera permission is unwanted, add
+`['expo-image-picker', { cameraPermission: false }]` to `app.config.ts` and drop "Take photo".
+`npx expo prebuild --platform android --no-install` (scratch copy) succeeds and autolinking resolves both modules; the Gradle APK
+build was not run here (no Android SDK) — CI is the check.

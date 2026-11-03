@@ -958,6 +958,25 @@ Table and column names below are binding. Types and indexes are the DB team's to
 
 **PostGIS** is required: the `postgis` extension in the `extensions` schema.
 
+### 10.1 Garage and journal tables (v1.10; app-local now, sync in Phase 3)
+
+Built in the app's local SQLite (migration 2, `app/src/data/migrations/002_garage_journal.ts`) with these names and columns, so Phase 3
+sync maps them 1:1. Every row has `id uuid PK`, `user_id` (NULL until sign-in claims local rows), `created_at`, `updated_at`,
+`deleted_at?` and `sync_state`. Owner-only RLS when added to Postgres. Units: km, litres, local dates as `YYYY-MM-DD`, times ISO UTC.
+
+| Table | Key columns | Sync |
+|---|---|---|
+| `fuel_logs` | `bike_id → bikes (cascade)`, `filled_at`, `litres (0..100]`, `price_total?` (₹), `currency ('INR')`, `is_full bool`, `odometer_km?`, `odometer_resolution_km? (0.1\|1)`, `note?` | Phase 3 |
+| `odometer_readings` | `bike_id`, `read_at`, `meter ('ODOMETER'\|'TRIP')`, `value_km`, `resolution_km (0.1\|1)`, `ride_id? → rides (cascade)`, `ride_role? ('RIDE_START'\|'RIDE_END')` (both or neither; one per ride and role) | Phase 3 |
+| `maintenance_items` | `bike_id`, `kind ('CHAIN_LUBE'\|'ENGINE_OIL'\|'AIR_FILTER'\|'TYRES'\|'BRAKE_PADS'\|'BRAKE_FLUID'\|'COOLANT'\|'GENERAL_SERVICE'\|'CUSTOM')` (one per kind except CUSTOM), `label`, `interval_km?`, `interval_days?`, `interval_source ('GENERIC'\|'RIDER')`, `enabled`, `notified_for?` (device-only: last announced service cycle) | Phase 3 (without `notified_for`) |
+| `maintenance_events` | `item_id → maintenance_items (cascade)`, `bike_id`, `done_at`, `odometer_km?`, `note?` | Phase 3 |
+| `documents` | `bike_id?` (null = rider document), `kind ('INSURANCE'\|'PUC'\|'RC'\|'LICENCE'\|'OTHER')`, `label?`, `expires_on (YYYY-MM-DD)`. No document numbers or images are stored | Phase 3 |
+| `ride_journal` | `ride_id PK → rides (cascade)`, `notes (≤ 4000 chars)`, `tags jsonb` (array of `rain`, `pillion`, `luggage`, `jacket_pocket`, `commute`, `tour`) | Phase 3 |
+| `ride_photos` | `ride_id → rides (cascade)`, `file_name`, `width?`, `height?`, `taken_at?`, `offset_s?` | **Never in v1**: device-only, photo files stay on the phone |
+
+Derived values (mileage, odometer calibration, odometer lower bound, due state) are computed on the device from these rows and are
+not stored; the methods and their ± are in `docs/research/features.md` §3.1–§3.4 and `app/src/analysis/{fuel,maintenance}.ts`.
+
 ---
 
 ## 11. Feature flags
@@ -976,6 +995,16 @@ The keys are binding. The compiled-in defaults are below. A remote value from `f
 | `climbs` (v1.9) | `false`: app UI for `summary.climbs` |
 | `corner_replay` (v1.9) | `false`: app UI for `extras.cornerTraces` (replay, g-g view) |
 | `matched_runs` (v1.9) | `false`: app UI for the same-road comparison (§5.6) |
+
+### 11.1 App feature flags for A1, A2, A9 (v1.10)
+
+Local features that never touch recording or the live screen; on for the internal APK.
+
+| Key | Default |
+|---|---|
+| `fuel_log` | `true`: fuel log, mileage ±, cost per km, odometer calibration (§10.1) |
+| `garage_reminders` | `true`: maintenance and document reminders, local notifications |
+| `journal_share` | `true`: ride notes, tags, photos and the share card (no speed; route ends trimmed 500 m) |
 
 ---
 
@@ -1071,3 +1100,7 @@ WebSocket-only codes:
   - §11: proposed UI flags `daylight_stats`, `climbs`, `corner_replay`, `matched_runs` (default off).
   - A failure in any new analysis leaves it out (null/empty + `extras.analysisNotes`) and never changes the rest of the result. New
     notes are **not** added to `dataQuality.notes`, whose closed set the app's schema enforces.
+- **v1.10 (2026-11-03)**: App features A1, A2, A9 (docs/research/features.md §5). Additive; no wire change.
+  - §10.1: tables `fuel_logs`, `odometer_readings`, `maintenance_items`, `maintenance_events`, `documents`, `ride_journal` (sync in
+    Phase 3) and `ride_photos` (device-only), built locally in app migration 2.
+  - §11.1: flags `fuel_log`, `garage_reminders`, `journal_share` (default on; app-only).

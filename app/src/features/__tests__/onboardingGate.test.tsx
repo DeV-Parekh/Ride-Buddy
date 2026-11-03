@@ -17,6 +17,11 @@ const OTHER_ROUTES = [
   'ride/[rideId]/corners',
   'ride/[rideId]/corner/[index]',
   'ride/[rideId]/map',
+  'ride/[rideId]/journal',
+  'ride/[rideId]/share',
+  'garage/[bikeId]/fuel',
+  'garage/[bikeId]/care',
+  'garage/documents',
   'self-test',
   ...['units', 'display', 'placement', 'bikes', 'bike/[id]', 'battery', 'reliability', 'privacy', 'debug', 'flags', 'about'].map((s) => `settings/${s}`),
 ];

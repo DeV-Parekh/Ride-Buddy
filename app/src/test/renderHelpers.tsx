@@ -8,6 +8,8 @@ import { createQueryClient } from '@/data/queryClient';
 import { ThemeProvider } from '@/design/theme';
 import { useLiveStore } from '@/engine/liveStore';
 import { createServices, type Services } from '@/services';
+import type { Notifier } from '@/services/garageService';
+import type { PhotoStore } from '@/services/photoStore';
 import { ServicesProvider } from '@/services/ServicesProvider';
 
 import { createTestDb } from './betterSqliteDb';
@@ -27,7 +29,7 @@ export async function createTestApp(opts: { onboarded?: boolean } = {}): Promise
   const db = createTestDb();
   await migrate(db);
   const engine = new FakeRideEngine();
-  const services = createServices({ db, engine: () => engine, appVersion: '0.2.0-test' });
+  const services = createServices({ db, engine: () => engine, appVersion: '0.2.0-test', notifier: fakeNotifier(), photos: fakePhotoStore() });
   await services.flags.load(false);
   if (opts.onboarded !== false) {
     await services.settings.set('onboardingCompletedVersion', 1);
@@ -47,6 +49,37 @@ export async function createTestApp(opts: { onboarded?: boolean } = {}): Promise
     );
   }
   return { services, engine, db, Wrapper };
+}
+
+/** Records what would be scheduled; reports notifications as allowed. */
+export function fakeNotifier(): Notifier & { plans: unknown[][]; shown: string[] } {
+  const n = {
+    plans: [] as unknown[][],
+    shown: [] as string[],
+    sync: (p: readonly unknown[]) => {
+      n.plans.push([...p]);
+      return Promise.resolve();
+    },
+    showNow: (title: string) => {
+      n.shown.push(title);
+      return Promise.resolve();
+    },
+    permission: () => Promise.resolve('granted' as const),
+    request: () => Promise.resolve('granted' as const),
+  };
+  return n;
+}
+
+/** In-memory photo store (no file system, no picker). */
+export function fakePhotoStore(): PhotoStore {
+  return {
+    pick: () => Promise.resolve({ uri: 'file:///picked.jpg', width: 400, height: 300, exif: null }),
+    keep: (_r, id) => Promise.resolve(`${id}.jpg`),
+    uriOf: (r, f) => `file:///journal/${r}/${f}`,
+    remove: () => undefined,
+    removeRide: () => undefined,
+    purgeOrphans: () => 0,
+  };
 }
 
 /** All text in the rendered tree (for "no rankings / no speed" assertions). */

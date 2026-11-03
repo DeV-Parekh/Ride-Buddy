@@ -22,6 +22,7 @@ import {
   sortDue,
   UNCALIBRATED_LOWER_FACTOR,
   type MaintenanceItemLike,
+  type RideDistance,
 } from './maintenance';
 
 const P0 = { lat: 13.0827, lon: 80.2707 };
@@ -277,7 +278,10 @@ describe('A2 odometer lower bound and due logic', () => {
   it('rain tag pulls the chain lube forward once ≥ 150 km are ridden since', () => {
     const chain = item({ kind: 'CHAIN_LUBE', intervalKm: 500, intervalDays: null });
     const now = new Date('2026-10-10T00:00:00Z');
-    const wetRides = [rides[0], { ...rides[2], distanceM: { value: 80_000, confidence: 'high' as const, sd: 100 } }].filter((r) => r !== undefined);
+    const wetRides: RideDistance[] = [
+      { id: 'r1', startedAt: '2026-10-02T08:00:00Z', distanceM: { value: 100_000, confidence: 'high', sd: 300 } },
+      { id: 'r3', startedAt: '2026-10-06T08:00:00Z', distanceM: { value: 80_000, confidence: 'high', sd: 100 }, tags: ['rain'] },
+    ];
     const wet = dueStatus(chain, { doneAt: '2026-10-01T00:00:00Z', odometerKm: null }, { odometer: null, rides: wetRides, calibration: null, now });
     expect(wet.kmSinceAtLeast).toBeGreaterThanOrEqual(150);
     expect(wet.state).toBe('DUE');
