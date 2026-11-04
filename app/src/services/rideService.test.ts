@@ -168,6 +168,91 @@ describe('RideService', () => {
     expect(back?.summary.device.coreVersion).toBe('0.2.0');
     db.close();
   });
+
+  async function rideOnGuerrilla(selfTest = false) {
+    const ctx = await setup();
+    const { engine, services } = ctx;
+    const guerrilla = await services.bikes.upsert({ make: 'Royal Enfield', model: 'Guerrilla 450', variant: null, year: 2026, nickname: null, catalogId: 're-guerrilla-450' });
+    const passion = await services.bikes.upsert({ make: 'Hero', model: 'Passion Pro', variant: null, year: 2024, nickname: null, catalogId: 'hero-passion-pro' });
+    const { rideId } = await services.rideService.startRide({ bikeId: guerrilla, selfTest });
+    engine.nextResult = withIdAndStart(fixtureRideResult('pocket-twisty'), rideId, '2026-10-05T01:00:00.000Z');
+    engine.rolling = { rolling30d: fixtureRolling('ROLLING_30D'), allTime: fixtureRolling('ALL_TIME') };
+    await services.rideService.stopRide();
+    await services.rideService.rollingIdle();
+    return { ...ctx, rideId, guerrilla, passion };
+  }
+
+  it('changes a ride\'s bike by re-analysing with the new bike\'s tyres, then saves result and bike together', async () => {
+    const { db, engine, services, rideId, passion } = await rideOnGuerrilla();
+    const re = withIdAndStart(fixtureRideResult('pocket-twisty'), rideId, '2026-10-05T01:00:00.000Z');
+    re.summary.device.coreVersion = '0.2.0';
+    engine.nextResult = re;
+    const aggregatesBefore = engine.calls.filter((c) => c.name === 'aggregateStyleProfiles').length;
+    await expect(services.rideService.changeBike(rideId, passion)).resolves.toBe(true);
+    const call = engine.calls.filter((c) => c.name === 'reanalyzeRide').at(-1);
+    // The exact geometry startRide would send for the Passion Pro (bikeGeometryFor of its catalog id).
+    expect(call?.args).toEqual([rideId, expect.any(String), { bikeId: passion, bike: { tyreFrontWidthMm: 80, tyreRearWidthMm: 80, leanClass: 'COMMUTER' } }]);
+    expect(JSON.parse(call?.args[1] as string)).toMatchObject({ scope: 'ROLLING_30D' });
+    const back = await services.rides.getRide(rideId);
+    expect(back?.bikeId).toBe(passion);
+    expect(back?.summary.bikeId).toBe(passion);
+    expect(back?.summary.device.coreVersion).toBe('0.2.0');
+    // The rolling profiles were recomputed, as after a normal re-analysis.
+    expect(engine.calls.filter((c) => c.name === 'aggregateStyleProfiles').length).toBe(aggregatesBefore + 1);
+    // Same bike again: nothing to do.
+    await expect(services.rideService.changeBike(rideId, passion)).resolves.toBe(false);
+    // A plain re-analysis now uses the ride's (new) bike too.
+    await services.rideService.reanalyze(rideId);
+    expect(engine.calls.filter((c) => c.name === 'reanalyzeRide').at(-1)?.args[2]).toEqual({ bikeId: passion, bike: { tyreFrontWidthMm: 80, tyreRearWidthMm: 80, leanClass: 'COMMUTER' } });
+    // "No bike": no tyre geometry, the bike id is cleared.
+    await services.rideService.changeBike(rideId, null);
+    expect(engine.calls.filter((c) => c.name === 'reanalyzeRide').at(-1)?.args[2]).toEqual({ bikeId: null, bike: null });
+    expect((await services.rides.getRide(rideId))?.bikeId).toBeNull();
+    db.close();
+  });
+
+  it('keeps the old result and the old bike when the bike change fails at any step', async () => {
+    const { db, engine, services, rideId, guerrilla, passion } = await rideOnGuerrilla();
+    const before = await services.rides.getRide(rideId);
+    const changed = withIdAndStart(fixtureRideResult('pocket-twisty'), rideId, '2026-10-05T01:00:00.000Z');
+    changed.summary.device.coreVersion = '9.9.9';
+    engine.nextResult = changed;
+
+    // 1. The raw recording is gone.
+    engine.failNext.reanalyzeRide = 'NOT_FOUND';
+    const e = await services.rideService.changeBike(rideId, passion).catch((x: unknown) => x);
+    expect(engineErrorCode(e)).toBe('NOT_FOUND');
+    // 2. The SQLite write fails after the engine succeeded.
+    const original = services.rides.saveRideResult.bind(services.rides);
+    services.rides.saveRideResult = () => Promise.reject(new Error('disk full'));
+    await expect(services.rideService.changeBike(rideId, passion)).rejects.toThrow('disk full');
+    services.rides.saveRideResult = original;
+    // 3. The new bike cannot be read.
+    const get = services.bikes.get.bind(services.bikes);
+    services.bikes.get = () => Promise.reject(new Error('db locked'));
+    await expect(services.rideService.changeBike(rideId, passion)).rejects.toThrow('db locked');
+    services.bikes.get = get;
+
+    const after = await services.rides.getRide(rideId);
+    expect(after?.bikeId).toBe(guerrilla);
+    expect(after?.summary).toEqual(before?.summary);
+    // A plain re-analysis repairs the engine journal back to the ride's bike (the Guerrilla).
+    await services.rideService.reanalyze(rideId);
+    expect(engine.calls.filter((c) => c.name === 'reanalyzeRide').at(-1)?.args[2]).toEqual({ bikeId: guerrilla, bike: { tyreFrontWidthMm: 120, tyreRearWidthMm: 160, leanClass: 'STREET' } });
+    db.close();
+  });
+
+  it('re-analyses a self-check with the new bike but leaves the rolling profiles alone', async () => {
+    const { db, engine, services, rideId, passion } = await rideOnGuerrilla(true);
+    const aggregatesBefore = engine.calls.filter((c) => c.name === 'aggregateStyleProfiles').length;
+    await expect(services.rideService.changeBike(rideId, passion)).resolves.toBe(true);
+    const back = await services.rides.getRide(rideId);
+    expect(back?.bikeId).toBe(passion);
+    expect(back?.isSelfTest).toBe(true);
+    await services.rideService.rollingIdle();
+    expect(engine.calls.filter((c) => c.name === 'aggregateStyleProfiles').length).toBe(aggregatesBefore);
+    db.close();
+  });
 });
 
 describe('EngineBridge', () => {

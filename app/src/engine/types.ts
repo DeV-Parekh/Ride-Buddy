@@ -484,6 +484,16 @@ export interface StartRideOptions {
   bike?: BikeGeometry | null;
 }
 
+/**
+ * `reanalyzeRide`'s bike override (modules/ride-engine `ReanalyzeBike`, engine.md §14): re-analyse with this bike and
+ * its geometry and keep it in the engine journal. `bike: null` = no tyre geometry; omit the override to keep the
+ * journal's bike.
+ */
+export interface ReanalyzeBike {
+  bikeId: string | null;
+  bike: BikeGeometry | null;
+}
+
 /** A ride for `compareSameRoad`: `{summary, corners}` as one JSON string, or as objects. Extras are never sent. */
 export type SameRoadRideInput = string | { summary: RideSummary; corners: Corner[] };
 
@@ -616,7 +626,7 @@ export interface RideEngineApi {
   finalizeUnfinishedRide(rideId: string): Promise<RideResult>;
   discardUnfinishedRide(rideId: string): Promise<void>;
 
-  reanalyzeRide(rideId: string, baselineProfileJson: string | null): Promise<RideResult>;
+  reanalyzeRide(rideId: string, baselineProfileJson: string | null, bike?: ReanalyzeBike): Promise<RideResult>;
   aggregateStyleProfiles(
     entries: { endedAtUtcMs: number; profileJson: string }[],
     nowUtcMs: number,

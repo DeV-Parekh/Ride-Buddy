@@ -157,6 +157,44 @@ class LogicTest {
     }
 
     @Test
+    fun bikeOverrideIsStrictAndDistinguishesNoGeometry() {
+        val g = app.ridebuddy.core.model.BikeGeometry(80.0, 100.0, app.ridebuddy.core.model.LeanClass.COMMUTER)
+        assertEquals(
+            BikeOverride("bike-2", g),
+            BikeOverride.fromJson("""{"bikeId":"bike-2","bike":{"tyreFrontWidthMm":80,"tyreRearWidthMm":100,"leanClass":"COMMUTER"}}"""),
+        )
+        // "No bike" / a bike without known tyres: no geometry, core's default k.
+        assertEquals(BikeOverride(null, null), BikeOverride.fromJson("""{"bikeId":null,"bike":null}"""))
+        assertEquals(BikeOverride("b", null), BikeOverride.fromJson("""{"bikeId":"b","bike":{"tyreFrontWidthMm":null,"tyreRearWidthMm":null,"leanClass":null}}"""))
+        assertEquals(
+            BikeOverride("b", app.ridebuddy.core.model.BikeGeometry(null, 140.0, null)),
+            BikeOverride.fromJson("""{"bikeId":"b","bike":{"tyreRearWidthMm":140}}"""),
+        )
+        val bad = listOf(
+            "not json",
+            "[]",
+            """{"bike":null}""", // bikeId key required
+            """{"bikeId":null}""", // bike key required
+            """{"bikeId":7,"bike":null}""",
+            """{"bikeId":"","bike":null}""",
+            """{"bikeId":"b","bike":"STREET"}""",
+            """{"bikeId":"b","bike":{"tyreFrontWidthMm":9000}}""",
+            """{"bikeId":"b","bike":{"tyreFrontWidthMm":39.9}}""",
+            """{"bikeId":"b","bike":{"tyreRearWidthMm":"140"}}""",
+            """{"bikeId":"b","bike":{"tyreRearWidthMm":-120}}""",
+            """{"bikeId":"b","bike":{"leanClass":"HYPERBIKE"}}""",
+        )
+        for (text in bad) {
+            try {
+                BikeOverride.fromJson(text)
+                fail("accepted $text")
+            } catch (e: EngineException) {
+                assertEquals(text, ErrorCode.INVALID_ARGUMENT, e.code)
+            }
+        }
+    }
+
+    @Test
     fun startOptionsRoundTripAndRejectBadInput() {
         val o = StartRideOptions("bike-1", Placement.BODY, false, "{}", true, FeatureFlags(obdBikeHealth = true), 2)
         assertEquals(o, StartRideOptions.fromJson(o.toJson().toString()))

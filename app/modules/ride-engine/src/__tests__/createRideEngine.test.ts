@@ -127,6 +127,43 @@ describe('createRideEngine', () => {
     expect((await engine.obdGetStatus()).state).toBe('DISABLED');
   });
 
+  it('re-analyses with a bike override, keeps the journal bike without one and rejects a bad override', async () => {
+    const native = new FakeRideEngineNative();
+    const engine = createRideEngine(native, { validation: 'strict' });
+    const id = '01928f3e-7c1a-7b4e-9a2d-000000000009';
+    const plain = await engine.reanalyzeRide(id, null);
+    const passion = { tyreFrontWidthMm: 80, tyreRearWidthMm: 100, leanClass: 'COMMUTER' as const };
+    const changed = await engine.reanalyzeRide(id, '{"scope":"ROLLING_30D"}', { bikeId: 'bike-2', bike: passion });
+    expect(changed.summary.bikeId).toBe('bike-2');
+    await engine.reanalyzeRide(id, null, { bikeId: null, bike: null });
+    await engine.reanalyzeRide(id, null, { bikeId: 'b', bike: { tyreFrontWidthMm: null, tyreRearWidthMm: null, leanClass: null } });
+    expect(native.calls.map((c) => c.args)).toEqual([
+      [id, null, null],
+      [id, '{"scope":"ROLLING_30D"}', JSON.stringify({ bikeId: 'bike-2', bike: passion })],
+      [id, null, '{"bikeId":null,"bike":null}'],
+      [id, null, '{"bikeId":"b","bike":null}'], // all unknown = no geometry
+    ]);
+    expect(plain.summary.rideId).toBe(id);
+
+    const bad: unknown[] = [
+      null,
+      { bikeId: '', bike: null },
+      { bikeId: 5, bike: null },
+      { bikeId: 'b', bike: { ...passion, tyreFrontWidthMm: Number.NaN } },
+      { bikeId: 'b', bike: { ...passion, tyreRearWidthMm: Number.POSITIVE_INFINITY } },
+      { bikeId: 'b', bike: { ...passion, tyreRearWidthMm: 9000 } },
+      { bikeId: 'b', bike: { ...passion, tyreFrontWidthMm: 39 } },
+      { bikeId: 'b', bike: { ...passion, tyreFrontWidthMm: '80' } },
+      { bikeId: 'b', bike: { ...passion, leanClass: 'HYPERBIKE' } },
+      { bikeId: 'b', bike: 'COMMUTER' },
+    ];
+    for (const b of bad) {
+      await expect(engine.reanalyzeRide(id, null, b as never)).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+    }
+    expect(native.calls).toHaveLength(4); // none of the bad ones reached the native side
+    await expect(unavailableRideEngine().reanalyzeRide(id, null, { bikeId: null, bike: null })).rejects.toMatchObject({ code: 'UNSUPPORTED_PLATFORM' });
+  });
+
   it('recovers an unfinished ride or finalizes it from disk', async () => {
     const native = new FakeRideEngineNative();
     const engine = createRideEngine(native, { validation: 'strict' });

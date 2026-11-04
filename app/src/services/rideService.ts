@@ -1,11 +1,18 @@
 import { bikeGeometryFor } from '@/data/bikeCatalog';
-import type { BikeRepository } from '@/data/repositories/bikeRepository';
+import type { Bike, BikeRepository } from '@/data/repositories/bikeRepository';
 import type { MetaRepository } from '@/data/repositories/metaRepository';
 import type { RideRepository } from '@/data/repositories/rideRepository';
 import type { StyleProfileRepository } from '@/data/repositories/styleProfileRepository';
 import type { FeatureFlagService } from '@/data/flags';
 import type { SettingsRepository } from '@/data/settings';
-import { engineErrorCode, type RideEngineApi, type RideResult, type SameRoadResult, type StartRideOptions } from '@/engine/types';
+import {
+  engineErrorCode,
+  type ReanalyzeBike,
+  type RideEngineApi,
+  type RideResult,
+  type SameRoadResult,
+  type StartRideOptions,
+} from '@/engine/types';
 
 import type { SyncService } from './seams';
 
@@ -32,6 +39,13 @@ export interface RideService {
   finalizeUnfinished(rideId: string): Promise<string>;
   discardUnfinished(rideId: string): Promise<void>;
   reanalyze(rideId: string): Promise<void>;
+  /**
+   * Changes a ride's bike (engine.md §14): re-analyses the raw ride with the new bike's tyre geometry, then saves the
+   * new result and the new bike id in one transaction and refreshes the rolling profiles (not for self-checks). Any
+   * failure (e.g. `NOT_FOUND`: the raw recording is gone) rejects and leaves the old result and the old bike.
+   * Resolves false when the ride already has that bike (nothing to do).
+   */
+  changeBike(rideId: string, bikeId: string | null): Promise<boolean>;
   deleteRide(rideId: string): Promise<void>;
   recomputeRolling(): Promise<void>;
   /**
@@ -104,6 +118,28 @@ export function createRideService(deps: {
     return { bikeId: r.summary.bikeId, selfTest: false };
   }
 
+  /**
+   * The bike and tyre geometry the engine analyses a ride with: the same rule for a new ride (startRide) and for a
+   * re-analysis. A known catalog bike → its stock tyres; otherwise null and core uses a wider default (honest ±).
+   * `strict` rejects when the bike cannot be read (a bike change must not fall back to "no geometry" by accident).
+   */
+  async function rideBike(bikeId: string | null, strict: boolean): Promise<ReanalyzeBike> {
+    let bike: Bike | null = null;
+    if (bikeId && deps.bikes) {
+      try {
+        bike = await deps.bikes.get(bikeId);
+      } catch (e) {
+        if (strict) throw e;
+      }
+    }
+    return { bikeId, bike: bikeGeometryFor(bike?.catalogId) };
+  }
+
+  const baselineJson = async (): Promise<string | null> => {
+    const rolling = await deps.profiles.getRolling('ROLLING_30D');
+    return rolling ? JSON.stringify(rolling) : null;
+  };
+
   async function ack(rideId: string): Promise<void> {
     try {
       await deps.engine().acknowledgeRideResult(rideId);
@@ -115,23 +151,22 @@ export function createRideService(deps: {
 
   const service: RideService = {
     async startRide({ bikeId, selfTest }) {
-      const [placement, mountIsHandlebar, liveRateHz, rolling, bike] = await Promise.all([
+      const [placement, mountIsHandlebar, liveRateHz, baselineProfileJson, bike] = await Promise.all([
         deps.settings.get('defaultPlacement'),
         deps.settings.get('mountIsHandlebar'),
         deps.settings.get('liveRateHz'),
-        deps.profiles.getRolling('ROLLING_30D'),
-        bikeId && deps.bikes ? deps.bikes.get(bikeId).catch(() => null) : Promise.resolve(null),
+        baselineJson(),
+        rideBike(bikeId, false),
       ]);
       const options: StartRideOptions = {
         bikeId,
         declaredPlacement: placement === 'AUTO' ? null : placement,
         mountIsHandlebar,
-        baselineProfileJson: rolling ? JSON.stringify(rolling) : null,
+        baselineProfileJson,
         selfTest,
         featureFlags: { obd_bike_health: deps.flags.isOn('obd_bike_health'), crash_detection: deps.flags.isOn('crash_detection') },
         liveRateHz,
-        // Known catalog bike → its stock tyres; otherwise null and the core uses a wider default (honest ±).
-        bike: bikeGeometryFor(bike?.catalogId),
+        bike: bike.bike,
       };
       const { rideId } = await deps.engine().startRide(options);
       await deps.meta.set(PENDING_KEY(rideId), JSON.stringify({ bikeId, selfTest } satisfies RideMeta));
@@ -197,15 +232,33 @@ export function createRideService(deps: {
     },
 
     async reanalyze(rideId) {
-      const rolling = await deps.profiles.getRolling('ROLLING_30D');
-      const result = await deps.engine().reanalyzeRide(rideId, rolling ? JSON.stringify(rolling) : null);
       const existing = await deps.rides.getRide(rideId);
+      // The app's bike is the truth: re-analyse with its geometry, which also repairs an engine journal left on another
+      // bike. Without a bikes repository (or an unknown ride) the journal's bike is kept.
+      const bike = existing && deps.bikes ? await rideBike(existing.bikeId, false) : undefined;
+      const result = await deps.engine().reanalyzeRide(rideId, await baselineJson(), bike);
       await deps.rides.saveRideResult(result, { bikeId: existing?.bikeId ?? null, isSelfTest: existing?.isSelfTest ?? false });
       emit(rideId);
       if (existing?.isSelfTest !== true) {
         queueRolling();
         await rollingQueue;
       }
+    },
+
+    async changeBike(rideId, bikeId) {
+      const existing = await deps.rides.getRide(rideId);
+      if (!existing) throw new Error('This ride is no longer on the phone.');
+      if (existing.bikeId === bikeId) return false;
+      const [baselineProfileJson, bike] = await Promise.all([baselineJson(), rideBike(bikeId, true)]);
+      // Nothing is written before the engine succeeded; then result and bike id go into SQLite in one transaction.
+      const result = await deps.engine().reanalyzeRide(rideId, baselineProfileJson, bike);
+      await deps.rides.saveRideResult(result, { bikeId, isSelfTest: existing.isSelfTest, replaceBike: true });
+      emit(rideId);
+      if (!existing.isSelfTest) {
+        queueRolling();
+        await rollingQueue;
+      }
+      return true;
     },
 
     async deleteRide(rideId) {

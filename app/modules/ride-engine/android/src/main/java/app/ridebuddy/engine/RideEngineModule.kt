@@ -12,6 +12,7 @@ import app.ridebuddy.core.math.IsoTime
 import app.ridebuddy.engine.export.DebugBundleExporter
 import app.ridebuddy.engine.ipc.EngineClient
 import app.ridebuddy.engine.ipc.Ipc
+import app.ridebuddy.engine.logic.BikeOverride
 import app.ridebuddy.engine.logic.EngineException
 import app.ridebuddy.engine.logic.ErrorCode
 import app.ridebuddy.engine.logic.FeatureFlags
@@ -295,9 +296,12 @@ class RideEngineModule : Module() {
 
         AsyncFunction("discardUnfinishedRide") Coroutine { id: String -> guard { client().request(Ipc.OP_DISCARD, rideId(id)) } }
 
-        AsyncFunction("reanalyzeRide") Coroutine { id: String, baselineProfileJson: String? ->
+        // bikeJson (engine.md §14, additive): null = keep the journal's bike; `{"bikeId":…,"bike":{…}|null}` = re-analyse
+        // with that bike and keep it in the journal. Validated here (fast reject) and again in the engine process.
+        AsyncFunction("reanalyzeRide") Coroutine { id: String, baselineProfileJson: String?, bikeJson: String? ->
             guard {
-                client().request(Ipc.OP_REANALYZE, rideId(id), baselineProfileJson, Ipc.LONG_TIMEOUT_MS)
+                bikeJson?.let { BikeOverride.fromJson(it) }
+                client().request(Ipc.OP_REANALYZE, rideId(id), baselineProfileJson, Ipc.LONG_TIMEOUT_MS, arg3 = bikeJson)
                 AtomicFile.readText(store.reanalysisFile(id)) ?: throw EngineException(ErrorCode.INTERNAL, "re-analysis produced no result")
             }
         }

@@ -4,7 +4,7 @@
  * emit events and make the next call of a method fail with an engine error code, the way Expo rejects.
  */
 import type { NativeEvent, NativeEventName, NativeRideEngineModule } from '../native';
-import type { EngineErrorCode, EngineState, StartRideOptions, UnfinishedRide } from '../RideEngine.types';
+import type { EngineErrorCode, EngineState, ReanalyzeBike, StartRideOptions, UnfinishedRide } from '../RideEngine.types';
 import { sampleRideResult } from './samples';
 
 type Listener = (event: NativeEvent) => void;
@@ -33,6 +33,8 @@ export class FakeRideEngineNative implements NativeRideEngineModule {
   /** rideId → RideResult JSON not yet acknowledged. */
   readonly outbox = new Map<string, string>();
   unfinished: UnfinishedRide[] = [];
+  /** rideId → the bike override of its last re-analysis (the engine keeps it in the journal). */
+  readonly rideBikes = new Map<string, ReanalyzeBike>();
   /** Builds the result of a stopped or finalized ride. */
   resultFor: (rideId: string) => unknown = (rideId) => sampleRideResult(rideId);
   /**
@@ -239,8 +241,29 @@ export class FakeRideEngineNative implements NativeRideEngineModule {
       this.unfinished = this.unfinished.filter((r) => r.rideId !== rideId);
     });
 
-  reanalyzeRide = (rideId: string, baselineProfileJson: string | null) =>
-    this.run('reanalyzeRide', [rideId, baselineProfileJson], () => JSON.stringify(this.resultFor(rideId)));
+  /**
+   * Like the engine: a bike override (engine.md §14) must be `{bikeId, bike}`; it replaces the ride's bike for this
+   * and later re-analyses ([rideBikes]) and sets `summary.bikeId`. null keeps what the ride has.
+   */
+  reanalyzeRide = (rideId: string, baselineProfileJson: string | null, bikeJson: string | null = null) =>
+    this.run('reanalyzeRide', [rideId, baselineProfileJson, bikeJson], () => {
+      if (bikeJson !== null) {
+        let o: unknown;
+        try {
+          o = JSON.parse(bikeJson);
+        } catch {
+          o = null;
+        }
+        if (typeof o !== 'object' || o === null || !('bikeId' in o) || !('bike' in o)) {
+          throw Object.assign(new Error('reanalyzeRide bike: bikeId and bike are required'), { code: 'INVALID_ARGUMENT' });
+        }
+        this.rideBikes.set(rideId, o as ReanalyzeBike);
+      }
+      const result = this.resultFor(rideId) as { summary?: { bikeId?: string | null } };
+      const bike = this.rideBikes.get(rideId);
+      if (bike && result.summary) result.summary = { ...result.summary, bikeId: bike.bikeId };
+      return JSON.stringify(result);
+    });
 
   aggregateStyleProfiles = (entriesJson: string, nowUtcMs: number) =>
     this.run('aggregateStyleProfiles', [entriesJson, nowUtcMs], () => JSON.stringify({ rolling30d: null, allTime: null }));

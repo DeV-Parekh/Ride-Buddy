@@ -27,6 +27,8 @@ import {
 import { EngineError, toEngineError } from './errors';
 import { loadNativeModule, type NativeRideEngineModule } from './native';
 import type {
+  BikeGeometry,
+  ReanalyzeBike,
   RideEngineApi,
   RideEngineEventName,
   RideEngineEvents,
@@ -54,6 +56,42 @@ declare const __DEV__: boolean | undefined;
 /** Only `summary` and `corners` cross the bridge: a stored or full RideResult object would drag its extras along. */
 function sameRoadJson(r: SameRoadRideInput): string {
   return typeof r === 'string' ? r : JSON.stringify({ summary: r.summary, corners: r.corners });
+}
+
+const LEAN_CLASSES: readonly string[] = ['SCOOTER', 'COMMUTER', 'STREET', 'RETRO', 'CRUISER', 'ADV'];
+/** Tyre widths the engine accepts in a bike override (the same range `StartRideOptions.bike` treats as known). */
+export const BIKE_WIDTH_RANGE_MM = { min: 40, max: 350 } as const;
+
+/**
+ * Validates a `reanalyzeRide` bike override (engine.md §14) and returns exactly the fields the engine reads. Rejects
+ * `INVALID_ARGUMENT` for anything malformed, unlike start options: a bike change is a deliberate correction.
+ */
+export function checkReanalyzeBike(input: ReanalyzeBike): ReanalyzeBike {
+  const bad = (field: string): never => {
+    throw new EngineError('INVALID_ARGUMENT', `reanalyzeRide bike: ${field}`, { field });
+  };
+  // Typed as unknown: JS callers (and JSON from elsewhere) are not held to the TypeScript types.
+  const b: unknown = input;
+  if (typeof b !== 'object' || b === null) return bad('bike override');
+  const { bikeId, bike } = b as { bikeId?: unknown; bike?: unknown };
+  if (bikeId !== null && (typeof bikeId !== 'string' || bikeId.trim() === '' || bikeId.length > 128)) return bad('bikeId');
+  if (bike === null) return { bikeId, bike: null };
+  if (typeof bike !== 'object') return bad('bike');
+  const g = bike as Record<string, unknown>;
+  const width = (field: 'tyreFrontWidthMm' | 'tyreRearWidthMm'): number | null => {
+    const v = g[field];
+    if (v === null || v === undefined) return null;
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < BIKE_WIDTH_RANGE_MM.min || v > BIKE_WIDTH_RANGE_MM.max) return bad(field);
+    return v;
+  };
+  const tyreFrontWidthMm = width('tyreFrontWidthMm');
+  const tyreRearWidthMm = width('tyreRearWidthMm');
+  const cls = g.leanClass;
+  if (cls !== null && cls !== undefined && (typeof cls !== 'string' || !LEAN_CLASSES.includes(cls))) return bad('leanClass');
+  const leanClass = (cls ?? null) as BikeGeometry['leanClass'];
+  // All unknown is "no geometry", as the engine reads it.
+  if (tyreFrontWidthMm === null && tyreRearWidthMm === null && leanClass === null) return { bikeId, bike: null };
+  return { bikeId, bike: { tyreFrontWidthMm, tyreRearWidthMm, leanClass } };
 }
 
 function defaultValidation(): ValidationMode {
@@ -158,8 +196,11 @@ export function createRideEngine(
       json('finalizeUnfinishedRide', rideResultSchema, () => native.finalizeUnfinishedRide(rideId)),
     discardUnfinishedRide: (rideId) => nothing('discardUnfinishedRide', () => native.discardUnfinishedRide(rideId)),
 
-    reanalyzeRide: (rideId, baselineProfileJson) =>
-      json('reanalyzeRide', rideResultSchema, () => native.reanalyzeRide(rideId, baselineProfileJson)),
+    reanalyzeRide: async (rideId, baselineProfileJson, bike) => {
+      // Checked here too (the engine re-checks): a bad override never reaches the engine process.
+      const bikeJson = bike === undefined ? null : JSON.stringify(checkReanalyzeBike(bike));
+      return json('reanalyzeRide', rideResultSchema, () => native.reanalyzeRide(rideId, baselineProfileJson, bikeJson));
+    },
     aggregateStyleProfiles: (entries, nowUtcMs) =>
       json('aggregateStyleProfiles', aggregateResultSchema, () =>
         native.aggregateStyleProfiles(JSON.stringify(entries), nowUtcMs),

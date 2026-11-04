@@ -262,21 +262,54 @@ function RideActions({ ride }: { ride: RideRecord }) {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
 
-  const act = async (fn: () => Promise<void>, ok: string | null) => {
+  const act = async (
+    fn: () => Promise<void>,
+    ok: string | null | (() => string | null),
+    opts: { progress?: string; failed?: (e: unknown) => string } = {},
+  ) => {
     setBusy(true);
-    setMessage(null);
+    setMessage(opts.progress ?? null);
     try {
       await fn();
       await qc.invalidateQueries({ queryKey: qk.ride(ride.id) });
       await qc.invalidateQueries({ queryKey: qk.rides });
-      if (ok) setMessage(ok);
+      setMessage(typeof ok === 'function' ? ok() : ok);
       setMode(null);
     } catch (e) {
       const code = engineErrorCode(e);
-      setMessage(code === 'NOT_FOUND' ? 'The raw recording of this ride is no longer on the phone.' : `Failed: ${e instanceof Error ? e.message : String(e)}`);
+      setMessage(
+        opts.failed
+          ? opts.failed(e)
+          : code === 'NOT_FOUND'
+            ? 'The raw recording of this ride is no longer on the phone.'
+            : `Failed: ${e instanceof Error ? e.message : String(e)}`,
+      );
     } finally {
       setBusy(false);
     }
+  };
+
+  // One action: re-analyse with the new bike's tyres, then save result + bike together (engine.md §14).
+  const changeBike = (bikeId: string | null, label: string) => {
+    let changed = false;
+    void act(
+      async () => {
+        changed = await rideService.changeBike(ride.id, bikeId);
+      },
+      () =>
+        !changed
+          ? null
+          : bikeId === null
+            ? 'Bike removed. Bike lean was recomputed without tyre data.'
+            : `Bike changed to ${label}. Bike lean was recomputed for its tyres.`,
+      {
+        progress: bikeId === null ? 'Re-analysing this ride without a bike…' : `Re-analysing this ride for the ${label}…`,
+        failed: (e) =>
+          engineErrorCode(e) === 'NOT_FOUND'
+            ? 'The raw recording of this ride is no longer on the phone, so bike lean cannot be recomputed for another bike. The bike was not changed.'
+            : `Could not change the bike: ${e instanceof Error ? e.message : String(e)}. The ride is unchanged.`,
+      },
+    );
   };
 
   return (
@@ -297,7 +330,14 @@ function RideActions({ ride }: { ride: RideRecord }) {
       {mode === 'bike' ? (
         <View style={{ gap: space.xs }}>
           {[...bikes.map((b) => ({ id: b.id, label: bikeLabel(b) })), { id: null, label: 'No bike' }].map((b) => (
-            <Button key={b.id ?? 'none'} label={b.label} kind={ride.bikeId === b.id ? 'primary' : 'secondary'} onPress={() => void act(() => rides.setBike(ride.id, b.id), 'Bike updated.')} />
+            <Button
+              key={b.id ?? 'none'}
+              label={b.label}
+              kind={ride.bikeId === b.id ? 'primary' : 'secondary'}
+              disabled={busy}
+              onPress={() => changeBike(b.id, b.label)}
+              testID={`change-bike-${b.id ?? 'none'}`}
+            />
           ))}
         </View>
       ) : null}

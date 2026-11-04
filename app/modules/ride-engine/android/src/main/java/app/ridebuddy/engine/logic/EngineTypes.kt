@@ -122,6 +122,56 @@ data class StartRideOptions(
     }
 }
 
+/**
+ * The optional bike override of `reanalyzeRide` (PHASE2_PLAN §1.2, additive; research engine.md §14): the ride's bike
+ * was changed after recording, so the replay uses [bikeId] and [bike] instead of the journal's, and the journal is
+ * updated with them. [bike] null = no tyre geometry (core's default k, wider ±), not "keep": keeping the journal's bike
+ * is the absent override (`bikeJson` null).
+ *
+ * Strict, unlike [StartRideOptions.fromJson]: this is a deliberate correction, so a malformed value is an
+ * [ErrorCode.INVALID_ARGUMENT] instead of silently becoming "unknown tyres". Both keys are required.
+ */
+data class BikeOverride(val bikeId: String?, val bike: BikeGeometry?) {
+    companion object {
+        val WIDTH_RANGE_MM = 40.0..350.0
+
+        fun fromJson(text: String): BikeOverride {
+            fun bad(what: String): Nothing =
+                throw EngineException(ErrorCode.INVALID_ARGUMENT, "reanalyzeRide bike: $what", mapOf("field" to what))
+            val o = try {
+                J.parseObject(text)
+            } catch (e: Exception) {
+                bad("not a JSON object")
+            }
+            if (!o.has("bikeId") || !o.has("bike")) bad("bikeId and bike are required (null allowed)")
+            val idEl = o["bikeId"]
+            val bikeId = when {
+                idEl is kotlinx.serialization.json.JsonNull -> null
+                else -> o.str("bikeId")?.takeIf { it.isNotBlank() && it.length <= 128 } ?: bad("bikeId")
+            }
+            val bEl = o["bike"]
+            if (bEl is kotlinx.serialization.json.JsonNull) return BikeOverride(bikeId, null)
+            val b = bEl as? JsonObject ?: bad("bike")
+            fun width(key: String): Double? {
+                val el = b[key]
+                if (el == null || el is kotlinx.serialization.json.JsonNull) return null
+                val v = b.double(key) ?: bad(key)
+                if (!v.isFinite() || v !in WIDTH_RANGE_MM) bad(key)
+                return v
+            }
+            val front = width("tyreFrontWidthMm")
+            val rear = width("tyreRearWidthMm")
+            val clsEl = b["leanClass"]
+            val cls = if (clsEl == null || clsEl is kotlinx.serialization.json.JsonNull) {
+                null
+            } else {
+                b.str("leanClass")?.let { n -> LeanClass.entries.firstOrNull { it.name == n } } ?: bad("leanClass")
+            }
+            return BikeOverride(bikeId, if (front == null && rear == null && cls == null) null else BikeGeometry(front, rear, cls))
+        }
+    }
+}
+
 /** Warning codes (PHASE2_PLAN §1.3, amended §1.9); [wire] is the lowercase JS / `.rbr` event name. */
 enum class WarningCode(val wire: String) {
     GNSS_LOST("gnss_lost"),

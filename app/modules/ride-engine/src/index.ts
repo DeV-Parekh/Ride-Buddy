@@ -3,7 +3,14 @@ import type { RideEngineApi } from './RideEngine.types';
 
 export * from './RideEngine.types';
 export * from './contracts';
-export { createRideEngine, unavailableRideEngine, type CreateRideEngineOptions, type ValidationMode } from './createRideEngine';
+export {
+  BIKE_WIDTH_RANGE_MM,
+  checkReanalyzeBike,
+  createRideEngine,
+  unavailableRideEngine,
+  type CreateRideEngineOptions,
+  type ValidationMode,
+} from './createRideEngine';
 export { EngineError, engineErrorCode, isEngineError, toEngineError } from './errors';
 export { loadNativeModule, type NativeEvent, type NativeEventName, type NativeRideEngineModule } from './native';
 export { FakeRideEngineNative, fakeRideId, type FakeCall } from './mock/FakeRideEngineNative';

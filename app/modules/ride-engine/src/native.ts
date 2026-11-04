@@ -37,7 +37,8 @@ export interface NativeRideEngineModule {
   finalizeUnfinishedRide(rideId: string): Promise<string>;
   discardUnfinishedRide(rideId: string): Promise<void>;
 
-  reanalyzeRide(rideId: string, baselineProfileJson: string | null): Promise<string>;
+  /** bikeJson: null = keep the journal's bike; else a `ReanalyzeBike` as JSON (engine.md §14). */
+  reanalyzeRide(rideId: string, baselineProfileJson: string | null, bikeJson: string | null): Promise<string>;
   aggregateStyleProfiles(entriesJson: string, nowUtcMs: number): Promise<string>;
   /** v1.9: each string a JSON object with `summary` and `corners` (CONTRACTS §5.6). */
   compareSameRoad(currentJson: string, previousJsons: string[]): Promise<string>;

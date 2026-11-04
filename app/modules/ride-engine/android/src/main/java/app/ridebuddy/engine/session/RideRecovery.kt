@@ -4,6 +4,7 @@ import app.ridebuddy.core.RideResult
 import app.ridebuddy.core.WireJson
 import app.ridebuddy.core.rbr.RbrReplay
 import app.ridebuddy.core.rbr.ReplayRunner
+import app.ridebuddy.engine.logic.BikeOverride
 import app.ridebuddy.engine.logic.J
 import app.ridebuddy.engine.record.JournalState
 import app.ridebuddy.engine.record.RideJournal
@@ -50,12 +51,19 @@ object RideRecovery {
     /**
      * Replays the raw ride with the current core and [baselineProfileJson] (null = none, PHASE2_PLAN §1.9). Writes
      * `reanalysis.json` (the UI process reads it; research R5) and returns the envelope. `result.json` is unchanged.
+     *
+     * [bike] (engine.md §14): null keeps the journal's bike; otherwise its `bikeId` and geometry replace the journal's
+     * for this replay, and after a successful replay the journal keeps them, so a later plain re-analysis and the debug
+     * bundle describe the bike the ride now belongs to. A failed replay leaves the journal unchanged.
      */
-    fun reanalyze(store: RideStore, journal: RideJournal, baselineProfileJson: String?): String {
-        val j = journal.copy(options = journal.options.copy(baselineProfileJson = baselineProfileJson))
+    fun reanalyze(store: RideStore, journal: RideJournal, baselineProfileJson: String?, bike: BikeOverride? = null): String {
+        val withBike = if (bike == null) journal else journal.copy(options = journal.options.copy(bikeId = bike.bikeId, bike = bike.bike))
+        val j = withBike.copy(options = withBike.options.copy(baselineProfileJson = baselineProfileJson))
         if (readableSegments(store, j.rideId).isEmpty()) throw NoSuchElementException("no raw data for ${j.rideId}")
         val json = envelope(restore(store, j).finish(), j.selfTest)
         store.writeResultFile(store.reanalysisFile(j.rideId), json)
+        // The baseline is not persisted: it is the rider's profile at re-analysis time, not a property of the ride.
+        if (bike != null && withBike != journal) store.writeJournal(withBike)
         return json
     }
 

@@ -24,6 +24,7 @@ import app.ridebuddy.core.sensor.GnssFix
 import app.ridebuddy.core.sensor.GyroSample
 import app.ridebuddy.core.sensor.SensorAccuracyEvent
 import app.ridebuddy.engine.ipc.Ipc
+import app.ridebuddy.engine.logic.BikeOverride
 import app.ridebuddy.engine.logic.EngineException
 import app.ridebuddy.engine.logic.EngineGuard
 import app.ridebuddy.engine.logic.EngineState
@@ -771,7 +772,7 @@ class RideRecordingService : Service() {
                 Ipc.MSG_REQUEST -> {
                     if (from != null) clients.add(from)
                     val d = msg.data
-                    request(d.getInt(Ipc.KEY_ID), d.getString(Ipc.KEY_OP).orEmpty(), d.getString(Ipc.KEY_ARG), d.getString(Ipc.KEY_ARG2))
+                    request(d.getInt(Ipc.KEY_ID), d.getString(Ipc.KEY_OP).orEmpty(), d.getString(Ipc.KEY_ARG), d.getString(Ipc.KEY_ARG2), d.getString(Ipc.KEY_ARG3))
                 }
             }
         }
@@ -811,7 +812,7 @@ class RideRecordingService : Service() {
         log = { m -> diag("obd", activeRideId, mapOf("message" to m)) },
     ).also { obd = it }
 
-    private fun request(id: Int, op: String, arg: String?, arg2: String?) {
+    private fun request(id: Int, op: String, arg: String?, arg2: String?, arg3: String? = null) {
         when (op) {
             Ipc.OP_PAUSE -> answer(id, onEngine) {
                 if (session?.pause() != true) throw EngineException(ErrorCode.NOT_RECORDING, "no ride is recording")
@@ -873,8 +874,10 @@ class RideRecordingService : Service() {
             Ipc.OP_REANALYZE -> answer(id, onFinalizer) {
                 val rideId = arg.orEmpty()
                 notActive(rideId)
+                // arg3: the bike override (engine.md §14), null = keep the journal's bike. Parsed before any work.
+                val bike = arg3?.let { BikeOverride.fromJson(it) }
                 val j = store.readJournal(rideId) ?: throw NoSuchElementException("no ride $rideId")
-                RideRecovery.reanalyze(store, j, arg2)
+                RideRecovery.reanalyze(store, j, arg2, bike)
                 null
             }
             Ipc.OP_RETENTION -> answer(id, onFinalizer) {

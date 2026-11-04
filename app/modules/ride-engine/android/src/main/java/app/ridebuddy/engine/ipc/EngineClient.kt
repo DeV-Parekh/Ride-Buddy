@@ -144,7 +144,7 @@ class EngineClient(
     }
 
     /** Sends [op] and returns the reply's result string (null for "nothing"); throws the reply's error. */
-    suspend fun request(op: String, arg: String? = null, arg2: String? = null, timeoutMs: Long = Ipc.TIMEOUT_MS): String? {
+    suspend fun request(op: String, arg: String? = null, arg2: String? = null, timeoutMs: Long = Ipc.TIMEOUT_MS, arg3: String? = null): String? {
         val m = connect()
         val id = ids.incrementAndGet()
         val d = CompletableDeferred<Reply>()
@@ -155,6 +155,7 @@ class EngineClient(
                 putString(Ipc.KEY_OP, op)
                 putString(Ipc.KEY_ARG, arg)
                 putString(Ipc.KEY_ARG2, arg2)
+                if (arg3 != null) putString(Ipc.KEY_ARG3, arg3)
             })
         } catch (e: RemoteException) {
             pending.remove(id)

@@ -716,3 +716,39 @@ synthesiser is `src/__tests__/largeResult.ts`, the test is `v19.test.ts`.
 - **App storage.** `rideRepository.saveRideResult` writes `JSON.stringify(r.extras)` into `rides.extras`, so traces
   (up to 1.4 MB) would sit in the main ride row and be read back with every `getRide`. They belong in their own table
   or column, read only by the replay view (reported to the app owner).
+
+## 14. Re-analysis with a changed bike (2026-11-04)
+
+Founder field test: rides recorded with the wrong bike selected (Guerrilla 450 instead of a Hero Passion Pro). "Change
+bike" on the summary only rewrote `rides.bike_id`; the ESTIMATED bike lean (CONTRACTS §3.3 v1.8: tyre factor k from
+`StartRideOptions.bike`) and `summary.bikeId` kept the first bike, and "Re-analyse" replayed with the geometry stored in
+`ride.json`, so it could not fix it.
+
+- **API (additive, PHASE2_PLAN §1.2).** `reanalyzeRide(rideId, baselineProfileJson, bike?)` with
+  `bike: ReanalyzeBike = { bikeId: string | null; bike: BikeGeometry | null }`. Omitted = keep the journal's bike (old
+  behaviour). Given = replay with that `bikeId` and geometry; `bike: null` means "no tyre geometry" (core's default
+  k = 0.10, σ_k 0.04), which is different from "keep". Native: third argument `bikeJson: string | null` (null = keep),
+  sent to `:engine` as IPC `KEY_ARG3` of `OP_REANALYZE`. Older callers that send two arguments are unchanged.
+- **Validation.** Strict, unlike start options (where odd geometry silently becomes "unknown" so a ride is never
+  blocked): a bike change is a deliberate correction. Both keys required; `bikeId` null or a non-blank string ≤ 128;
+  widths null or finite in 40–350 mm; `leanClass` null or a `LeanClass`. Anything else → `INVALID_ARGUMENT`, checked in
+  the TS wrapper (`checkReanalyzeBike`), in the UI process (`BikeOverride.fromJson`) and again in the engine process.
+  All-null geometry is normalised to `bike: null`.
+- **Journal.** After a successful replay the journal's `options.bikeId` and `options.bike` are replaced (the baseline
+  is not stored: it is the rider's profile at re-analysis time), so a later plain re-analysis, `rideConfig()` and the
+  debug bundle describe the corrected bike. `result.json` stays the device's original result. A failed replay (e.g. no
+  raw data → `NOT_FOUND`) leaves the journal unchanged.
+- **App.** `rideService.changeBike(rideId, bikeId)`: geometry from `bikeGeometryFor(bike.catalogId)` (the same helper
+  `startRide` uses) → `reanalyzeRide` → `saveRideResult(…, { replaceBike: true })`, which writes the result and the new
+  `bike_id` in one SQLite transaction → rolling profiles recomputed (not for self-checks). Any failure (raw gone, engine
+  error, SQLite error, bike unreadable) rejects before anything is written app-side: old result, old bike. A plain
+  "Re-analyse" now also passes the ride's current bike from SQLite (the app is the source of truth), which repairs an
+  engine journal left on the new bike if the SQLite write failed after the engine succeeded.
+- **Tests.** JVM: `LogicTest.bikeOverrideIsStrictAndDistinguishesNoGeometry`,
+  `RideSessionTest.reanalysisWithAChangedBikeUsesAndKeepsItsGeometry` (synthetic ride: k drops for narrower tyres,
+  `summary.bikeId` follows, journal persisted, plain re-analysis equal, "no bike" gives k = 0.10, failed replay leaves
+  the journal). Jest: wrapper argument encoding and rejections, `rideService` change/failure/self-check paths, and the
+  summary screen flow.
+- **Open.** A ride whose raw recording was already pruned cannot change bike at all (the lean would stay the old
+  bike's). If the founder prefers to allow re-labelling with a visible "lean not recomputed" note, that is an app-only
+  change.

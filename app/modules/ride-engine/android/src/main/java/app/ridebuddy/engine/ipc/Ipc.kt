@@ -42,6 +42,8 @@ object Ipc {
     const val KEY_OP = "op"
     const val KEY_ARG = "arg"
     const val KEY_ARG2 = "arg2"
+    /** Third argument, absent for every op but [OP_REANALYZE] (its bike override JSON, engine.md §14). */
+    const val KEY_ARG3 = "arg3"
     const val KEY_OK = "ok"
     const val KEY_RESULT = "result"
     const val KEY_CODE = "code"

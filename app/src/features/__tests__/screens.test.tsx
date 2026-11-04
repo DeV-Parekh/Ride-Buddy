@@ -102,6 +102,28 @@ describe('ride summary', () => {
     expect(app.engine.calls.some((c) => c.name === 'deleteRawRide' && c.args[0] === id)).toBe(true);
     app.db.close();
   });
+
+  it('changing the bike re-analyses with its tyres in one tap; a failure keeps the old bike and says so', async () => {
+    const app = await createTestApp();
+    const id = await seed(app);
+    const passion = await app.services.bikes.upsert({ make: 'Hero', model: 'Passion Pro', variant: null, year: 2024, nickname: null, catalogId: 'hero-passion-pro' });
+    app.engine.nextResult = fixtureRideResult('pocket-twisty');
+    await renderRouter(routes(app), { initialUrl: `/ride/${id}` });
+    await fireEvent.press(await screen.findByText('Change bike'));
+
+    // The raw recording is gone: nothing changes, and the message says why.
+    app.engine.failNext.reanalyzeRide = 'NOT_FOUND';
+    await fireEvent.press(await screen.findByTestId(`change-bike-${passion}`));
+    await eventually(() => expect(allText()).toMatch(/no longer on the phone.*The bike was not changed/s));
+    expect((await app.services.rides.getRide(id))?.bikeId).toBeNull();
+
+    await fireEvent.press(screen.getByTestId(`change-bike-${passion}`));
+    await eventually(() => expect(allText()).toMatch(/Bike changed to .*Passion Pro.*recomputed for its tyres/s));
+    expect((await app.services.rides.getRide(id))?.bikeId).toBe(passion);
+    const calls = app.engine.calls.filter((c) => c.name === 'reanalyzeRide');
+    expect(calls.at(-1)?.args[2]).toEqual({ bikeId: passion, bike: { tyreFrontWidthMm: 80, tyreRearWidthMm: 80, leanClass: 'COMMUTER' } });
+    app.db.close();
+  });
 });
 
 describe('Bike Riding Analysis', () => {

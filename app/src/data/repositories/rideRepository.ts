@@ -123,7 +123,11 @@ export interface TrendBucket {
 }
 
 export interface RideRepository {
-  saveRideResult(r: RideResult, meta: { bikeId: string | null; isSelfTest: boolean }): Promise<void>;
+  /**
+   * Upserts a ride's result. An existing ride keeps its bike unless `replaceBike` is set (changing a ride's bike: the
+   * new bike id and the result re-analysed with its geometry land in one transaction, so a failure leaves neither).
+   */
+  saveRideResult(r: RideResult, meta: { bikeId: string | null; isSelfTest: boolean; replaceBike?: boolean }): Promise<void>;
   getRide(id: string): Promise<RideRecord | null>;
   listRides(q: RideListQuery): Promise<RidePage>;
   getCorners(id: string): Promise<Corner[]>;
@@ -364,9 +368,9 @@ export function createRideRepository(db: Db, opts: { traceLimits?: TraceLimits }
           `INSERT INTO rides (id, bike_id, group_ride_id, summary, route_geojson, extras, is_self_test, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET summary = excluded.summary, route_geojson = excluded.route_geojson, extras = excluded.extras,
-             bike_id = COALESCE(rides.bike_id, excluded.bike_id), updated_at = excluded.updated_at,
+             bike_id = CASE WHEN ? = 1 THEN excluded.bike_id ELSE COALESCE(rides.bike_id, excluded.bike_id) END, updated_at = excluded.updated_at,
              sync_state = CASE WHEN rides.sync_state = 'SYNCED' THEN 'PENDING' ELSE rides.sync_state END`,
-          [s.rideId, bikeId, s.groupRideId, JSON.stringify(s), r.routeGeoJson ? JSON.stringify(r.routeGeoJson) : null, JSON.stringify(storedExtras(r.extras)), bool(meta.isSelfTest), now, now],
+          [s.rideId, bikeId, s.groupRideId, JSON.stringify(s), r.routeGeoJson ? JSON.stringify(r.routeGeoJson) : null, JSON.stringify(storedExtras(r.extras)), bool(meta.isSelfTest), now, now, bool(meta.replaceBike === true)],
         );
         // Same transaction: a re-analysis replaces every trace of the ride, and a failed save leaves none behind.
         await t.run('DELETE FROM ride_corner_traces WHERE ride_id = ?', [s.rideId]);

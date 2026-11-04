@@ -226,6 +226,7 @@ export interface RideEngineApi {
 
   // analysis helpers (core on the JVM)
   reanalyzeRide(rideId: string, baselineProfileJson: string | null): Promise<RideResult>; // replay raw with current core
+  // + optional 3rd arg (additive, 2026-11-04): bike?: { bikeId: string | null; bike: BikeGeometry | null } — re-analyse with that bike (bike null = no tyre geometry) and keep it in ride.json; omitted = keep the journal's bike; bad widths/class → INVALID_ARGUMENT (research/engine.md §14)
   aggregateStyleProfiles(entries: { endedAtUtcMs: number; profileJson: string }[], nowUtcMs: number):
     Promise<{ rolling30d: RidingStyleProfile | null; allTime: RidingStyleProfile | null }>; // core StyleAggregator
 

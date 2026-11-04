@@ -6,6 +6,7 @@ import type {
   LiveMetrics,
   PermissionsState,
   PowerStatus,
+  ReanalyzeBike,
   RideEngineApi,
   RideEngineEvents,
   RideResult,
@@ -199,10 +200,11 @@ export class FakeRideEngine implements RideEngineApi {
       this.unfinished = this.unfinished.filter((u) => u.rideId !== rideId);
     });
   }
-  reanalyzeRide(rideId: string, baselineProfileJson: string | null) {
-    return this.call('reanalyzeRide', [rideId, baselineProfileJson], () => {
+  /** Like the engine, a bike override sets `summary.bikeId` of the re-analysed result. */
+  reanalyzeRide(rideId: string, baselineProfileJson: string | null, bike?: ReanalyzeBike) {
+    return this.call('reanalyzeRide', bike === undefined ? [rideId, baselineProfileJson] : [rideId, baselineProfileJson, bike], () => {
       if (!this.nextResult) throw new FakeEngineError('NOT_FOUND');
-      return this.nextResult;
+      return bike === undefined ? this.nextResult : { ...this.nextResult, summary: { ...this.nextResult.summary, bikeId: bike.bikeId } };
     });
   }
   aggregateStyleProfiles(entries: { endedAtUtcMs: number; profileJson: string }[], nowUtcMs: number) {

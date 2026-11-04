@@ -99,6 +99,19 @@ export interface BikeGeometry {
 }
 
 /**
+ * The bike override of `reanalyzeRide` (PHASE2_PLAN §1.2, additive; research engine.md §14): the ride's bike was
+ * changed after recording. The replay uses this `bikeId` and geometry instead of the ones recorded at start, and the
+ * engine keeps them in the ride journal (so a later plain re-analysis and the debug bundle agree). `bike: null` means
+ * "no tyre geometry" (core's default k, wider ±), which is not the same as omitting the override ("keep the bike the
+ * journal has"). Widths must be finite and 40–350 mm, `leanClass` one of the classes or null; anything else rejects
+ * `INVALID_ARGUMENT`.
+ */
+export interface ReanalyzeBike {
+  bikeId: string | null;
+  bike: BikeGeometry | null;
+}
+
+/**
  * A ride for `compareSameRoad` (CONTRACTS §5.6): the `summary` and `corners` of a stored ride, either as objects or
  * as one JSON string of `{"summary":…,"corners":[…]}` (cheapest from SQLite: concatenate the stored JSON columns, no
  * parse). Extras are not needed and are never sent.
@@ -272,7 +285,8 @@ export interface RideEngineApi {
   discardUnfinishedRide(rideId: string): Promise<void>;
 
   // analysis helpers (core on the JVM)
-  reanalyzeRide(rideId: string, baselineProfileJson: string | null): Promise<RideResult>;
+  /** Omit [bike] to keep the journal's bike; pass it after the ride's bike was changed (see [ReanalyzeBike]). */
+  reanalyzeRide(rideId: string, baselineProfileJson: string | null, bike?: ReanalyzeBike): Promise<RideResult>;
   aggregateStyleProfiles(
     entries: { endedAtUtcMs: number; profileJson: string }[],
     nowUtcMs: number,

@@ -1,7 +1,9 @@
 package app.ridebuddy.engine.session
 
 import app.ridebuddy.core.CORE_VERSION
+import app.ridebuddy.core.model.BikeGeometry
 import app.ridebuddy.core.model.DeviceInfo
+import app.ridebuddy.core.model.LeanClass
 import app.ridebuddy.core.model.Placement
 import app.ridebuddy.core.rbr.RbrDevice
 import app.ridebuddy.core.rbr.RbrReader
@@ -12,6 +14,7 @@ import app.ridebuddy.core.sensor.GyroSample
 import app.ridebuddy.core.sensor.SensorAccuracy
 import app.ridebuddy.core.sensor.SensorAccuracyEvent
 import app.ridebuddy.core.sensor.SensorKind
+import app.ridebuddy.engine.logic.BikeOverride
 import app.ridebuddy.engine.logic.EngineState
 import app.ridebuddy.engine.logic.FeatureFlags
 import app.ridebuddy.engine.logic.J
@@ -19,6 +22,8 @@ import app.ridebuddy.engine.logic.SegmentPolicy
 import app.ridebuddy.engine.logic.StartRideOptions
 import app.ridebuddy.engine.logic.WarningCode
 import app.ridebuddy.engine.logic.bool
+import app.ridebuddy.engine.logic.double
+import app.ridebuddy.engine.logic.obj
 import app.ridebuddy.engine.logic.str
 import app.ridebuddy.engine.record.IoWriter
 import app.ridebuddy.engine.record.JournalState
@@ -192,6 +197,58 @@ class RideSessionTest {
         assertEquals(contract(before!!), contract(again))
         assertEquals(before, store.readResult(id))
         assertNotNull(store.reanalysisFile(id).takeIf { it.isFile })
+    }
+
+    private fun tyreK(json: String): Double? = J.parseObject(json).obj("summary")?.obj("lean")?.obj("bike")?.double("tyreK")
+
+    private fun summaryBikeId(json: String): String? = J.parseObject(json).obj("summary")?.str("bikeId")
+
+    @Test
+    fun reanalysisWithAChangedBikeUsesAndKeepsItsGeometry() {
+        val host = FakeHost(5_000_000_000L, bootToUtc)
+        val id = "01928f3e-7c1a-7b4e-9a2d-3f5e6a7b8c0a"
+        // Recorded with the wrong bike (wide tyres), then corrected to a commuter with narrow ones (engine.md §14).
+        val wrong = BikeGeometry(120.0, 160.0, LeanClass.RETRO)
+        val right = BikeGeometry(80.0, 100.0, LeanClass.COMMUTER)
+        val s = start(host, id, options().copy(bikeId = "bike-wrong", bike = wrong, baselineProfileJson = null))
+        ride(s, host, 40)
+        RideRecovery.finish(s.stop()!!, store) { host.utcMs() }
+        val original = store.readResult(id)!!
+        val kWrong = tyreK(original)
+        assertNotNull("the synthetic ride has a bike lean", kWrong)
+        assertEquals("bike-wrong", summaryBikeId(original))
+
+        val changed = RideRecovery.reanalyze(store, store.readJournal(id)!!, null, BikeOverride("bike-right", right))
+        val kRight = tyreK(changed)!!
+        assertTrue("narrower tyres, smaller k: $kRight vs $kWrong", kRight < kWrong!! - 0.005)
+        assertEquals("bike-right", summaryBikeId(changed))
+        assertEquals(original, store.readResult(id)) // result.json is never rewritten by a re-analysis
+        val j = store.readJournal(id)!!
+        assertEquals("bike-right", j.options.bikeId)
+        assertEquals(right, j.options.bike)
+        assertEquals(right, j.rideConfig().bike)
+        assertNull(j.options.baselineProfileJson)
+        assertEquals(JournalState.FINALIZED, j.state)
+
+        // A later plain re-analysis keeps the corrected bike.
+        assertEquals(contract(changed), contract(RideRecovery.reanalyze(store, store.readJournal(id)!!, null)))
+
+        // "No bike": no geometry, core's default k; distinct from keeping the journal's bike.
+        val none = RideRecovery.reanalyze(store, store.readJournal(id)!!, null, BikeOverride(null, null))
+        assertEquals(0.10, tyreK(none)!!, 1e-9)
+        assertNull(summaryBikeId(none))
+        assertNull(store.readJournal(id)!!.options.bike)
+        assertNull(store.readJournal(id)!!.options.bikeId)
+
+        // A failed replay (no raw data left) leaves the journal as it was.
+        store.segmentFiles(id).forEach { it.delete() }
+        val before = store.readJournal(id)
+        try {
+            RideRecovery.reanalyze(store, before!!, null, BikeOverride("bike-wrong", wrong))
+            org.junit.Assert.fail("re-analysed without raw data")
+        } catch (e: NoSuchElementException) {
+            assertEquals(before, store.readJournal(id))
+        }
     }
 
     @Test
