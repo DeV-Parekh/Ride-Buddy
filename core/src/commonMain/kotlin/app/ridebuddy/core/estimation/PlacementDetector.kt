@@ -7,28 +7,29 @@ import kotlin.math.acos
 import kotlin.math.sqrt
 
 /**
- * Classifies where the phone is (research §3.2, field test 1) from 10 s windows of riding (v ≥ 5 m/s):
+ * Classifies where the phone is (research §3.2, docs/research/field-test-1.md) from 10 s windows of riding (v ≥ 5 m/s):
  *
- *  - F2, residual rotation on straights: RMS of the horizontal angular rate (tick means, so engine vibration above
- *    ≈ 20 Hz averages out) when the bike neither yaws nor rolls. A rigid mount rotates only with the chassis
- *    (pitch on the suspension, steering corrections); a thigh pocket sways and resonates (field test 1: 0.11–0.46
- *    rad/s, median 0.19, with most energy at 5–10 Hz, the seated body's vertical resonance); a backpack swings like a
- *    pendulum (≥ 0.6 rad/s).
- *  - F4, orientation stationarity on straights: angular spread of the down vector in the phone frame. Not specific
- *    on its own: a thigh pressed on the tank of a commuter showed 0.7–2.7°.
+ *  - F2, residual rotation on straights: median |ω_h| of the horizontal angular rate (tick means, so engine vibration
+ *    above ≈ 20 Hz averages out) minus the bike's kinematic roll rate, over ticks on a straight road. Medians, because
+ *    a straight still holds the first tenths of a second of each turn-in, where a mount rolls with the bike. A rigid
+ *    mount rotates only with the chassis; a thigh pocket sways and resonates (field test 1: 0.070–0.25 rad/s, median
+ *    0.10, most energy at 5–10 Hz, the seated body's vertical resonance); a backpack swings like a pendulum.
+ *  - F4, orientation stationarity on straights: median angle of the down vector (phone frame) from its median
+ *    direction. Not specific on its own: a thigh pressed on a commuter's tank gave 0.5–2.4°, median 0.9°.
  *  - F1, high-frequency vibration (RMS of the accelerometer inside each 50 ms tick) is computed for diagnostics but
  *    does **not** vote (v0.3.2): it depends on the engine and on how hard the legs grip the tank. A 113 cc single
- *    gave 1.2–3.3 m/s² through the rider's thigh, as much as a handlebar mount (field test 1).
+ *    gave 1.2–3.4 m/s² through the rider's thigh, as much as a handlebar mount (field test 1).
  *
- * A MOUNTED vote needs rigidity evidence: F2 ≤ 0.08 rad/s **and** F4 ≤ 1.5° on the same window. A window with no
+ * A MOUNTED vote needs rigidity evidence: F2 ≤ 0.04 rad/s **and** F4 ≤ 1.5° on the same window. A window without
  * straight riding does not vote. A user declaration is overturned only by "clear" contrary windows (a mount: F2 ≤
- * 0.05 rad/s and F4 ≤ 1.0°; a body: F2 ≥ 0.15 rad/s or F4 ≥ 3°; a bag: its own thresholds) for 60 s in a row, so
- * the declaration wins whenever the evidence is ambiguous. Misreading a pocket as a mount makes lean and acceleration
- * look more certain than they are; the reverse only widens the error bars, so ambiguity resolves towards BODY.
+ * 0.025 rad/s and F4 ≤ 1.0°; a body: F2 ≥ 0.08 rad/s or F4 ≥ 3°; a bag: its own thresholds) for 60 s in a row, so
+ * the declaration wins while the evidence is ambiguous. Misreading a pocket as a mount makes lean and acceleration look
+ * more certain than they are; the reverse only widens the error bars, so ambiguity resolves towards BODY.
  *
- * The rotation thresholds are set with margin below the field pocket minimum (0.107 rad/s); no mount has been
- * recorded yet, so the mount side is from simulation and estimates. A decision needs 60 s of moving evidence before
- * leaving UNKNOWN and 30 s of consistent contrary evidence to change (60 s against a declaration).
+ * The mount threshold has a 43 % margin below the field pocket minimum (0.070 rad/s over 38 windows). No mount has
+ * been recorded yet: its side is from simulation (≤ 0.03 rad/s with chassis micro-motion) and must be checked on the
+ * first mounted field ride. A decision needs 60 s of moving evidence before leaving UNKNOWN and 30 s of consistent
+ * contrary evidence to change (60 s against a declaration).
  */
 class PlacementDetector(declared: Placement?) {
     var placement: Placement = declared ?: Placement.UNKNOWN
@@ -43,8 +44,7 @@ class PlacementDetector(declared: Placement?) {
     private var windowS = 0.0
     private var hfVarSum = 0.0
     private var dynTicks = 0
-    private var straightRotSq = 0.0
-    private var straightDownSum = Vec3.ZERO
+    private val straightRates = ArrayList<Double>()
     private val straightDowns = ArrayList<Vec3>()
     private var straightTicks = 0
 
@@ -92,8 +92,7 @@ class PlacementDetector(declared: Placement?) {
         hfVarSum += withinTickAccelVar
         dynTicks++
         if (straight) {
-            straightRotSq += omegaHorizontal.normSq()
-            straightDownSum += down
+            if (straightRates.size < MAX_DOWN_SAMPLES) straightRates.add(omegaHorizontal.norm())
             if (straightDowns.size < MAX_DOWN_SAMPLES) straightDowns.add(down)
             straightTicks++
         }
@@ -124,9 +123,11 @@ class PlacementDetector(declared: Placement?) {
         var rot: Double? = null
         var spread: Double? = null
         if (straightTicks >= MIN_STRAIGHT_TICKS) {
-            rot = sqrt(straightRotSq / straightTicks)
-            val meanDown = straightDownSum.normalized()
-            spread = sqrt(straightDowns.sumOf { val a = acos((it dot meanDown).coerceIn(-1.0, 1.0)); a * a } / straightDowns.size)
+            // Medians, not RMS (v0.3.2): a "straight" still contains the first tenths of a second of each turn-in,
+            // where a mount rolls with the bike at up to 0.5 rad/s; a sway or a resonance is present all the time.
+            rot = median(straightRates)
+            val ref = Vec3(median(straightDowns.map { it.x }), median(straightDowns.map { it.y }), median(straightDowns.map { it.z })).normalized()
+            spread = median(straightDowns.map { acos((it dot ref).coerceIn(-1.0, 1.0)) })
         }
         val features = Features(hfRms, rot, spread)
         lastFeatures = features
@@ -181,12 +182,17 @@ class PlacementDetector(declared: Placement?) {
         }
     }
 
+    private fun median(x: List<Double>): Double {
+        val sorted = x.sorted()
+        val m = sorted.size / 2
+        return if (sorted.size % 2 == 1) sorted[m] else 0.5 * (sorted[m - 1] + sorted[m])
+    }
+
     private fun resetWindow() {
         windowS = 0.0
         hfVarSum = 0.0
         dynTicks = 0
-        straightRotSq = 0.0
-        straightDownSum = Vec3.ZERO
+        straightRates.clear()
         straightDowns.clear()
         straightTicks = 0
     }
@@ -195,16 +201,16 @@ class PlacementDetector(declared: Placement?) {
         const val WINDOW_S = 10.0
         const val LEAVE_UNKNOWN_S = 60.0
         const val CHANGE_AFTER_S = 30.0
-        /** Rigidity for a MOUNTED vote (v0.3.2: 0.1 → 0.08 rad/s, 25 % below the field pocket minimum 0.107). */
-        const val MOUNTED_MAX_ROTATION = 0.08 // rad/s
+        /** Rigidity for a MOUNTED vote: median |ω_h| (v0.3.2; was an RMS ≤ 0.1 rad/s or vibration). */
+        const val MOUNTED_MAX_ROTATION = 0.04 // rad/s
         val MOUNTED_MAX_SPREAD = 1.5 * kotlin.math.PI / 180 // rad (estimate)
         /** Clear rigidity, needed to overturn a BODY/BAG declaration. */
-        const val CLEAR_MOUNT_ROTATION = 0.05 // rad/s
+        const val CLEAR_MOUNT_ROTATION = 0.025 // rad/s
         val CLEAR_MOUNT_SPREAD = 1.0 * kotlin.math.PI / 180 // rad
-        /** Clear non-rigidity, needed to overturn a MOUNTED declaration (field pocket median 0.19 rad/s). */
-        const val CLEAR_BODY_ROTATION = 0.15 // rad/s
+        /** Clear non-rigidity, needed to overturn a MOUNTED declaration (field pocket median 0.10 rad/s). */
+        const val CLEAR_BODY_ROTATION = 0.08 // rad/s
         val CLEAR_BODY_SPREAD = 3.0 * kotlin.math.PI / 180 // rad
-        const val BAG_ROTATION = 0.6 // rad/s (estimate)
+        const val BAG_ROTATION = 0.55 // rad/s, median (sim: thigh ≤ 0.47, bag ≥ 0.66)
         val BAG_SPREAD = 10.0 * kotlin.math.PI / 180 // rad (estimate)
         const val BAG_MIN_ROTATION_WITH_SPREAD = 0.4 // rad/s (estimate)
         private const val MIN_STRAIGHT_TICKS = 40

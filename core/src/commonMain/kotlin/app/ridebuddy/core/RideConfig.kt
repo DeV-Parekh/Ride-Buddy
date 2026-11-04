@@ -4,7 +4,7 @@ import app.ridebuddy.core.model.DeviceInfo
 import app.ridebuddy.core.model.Placement
 
 /** Version of the core maths. Scores and thresholds are versioned with it (CONTRACTS §5.3). */
-const val CORE_VERSION = "0.3.1"
+const val CORE_VERSION = "0.3.2"
 
 /**
  * Per-ride configuration supplied by the engine.

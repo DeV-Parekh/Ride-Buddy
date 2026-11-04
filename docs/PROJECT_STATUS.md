@@ -4,10 +4,11 @@
 > should read this file first, then `docs/ARCHITECTURE.md` and `docs/CONTRACTS.md`.
 > Keep it updated at the end of every work session (see "How to update this file" at the bottom).
 
-**Last updated:** 2026-11-03 — Phase 2: engine and app **audited and fixed** (docs/research/audit-engine.md, audit-app.md), feature research done
-(docs/research/features.md) and the on-device features built: fuel log + mileage, service/document reminders, ride journal + share card,
-day/twilight/night, climbs, corner replay + g-g plot, same road vs own past runs (flag off). Core 0.3.1 (contracts v1.9.2) also fixes two
-overconfident sd's. Published as **APK 0.2.9** (`internal-latest`, commit 53af95f, all five workflows green, android 30m9s). Next: founder's morning field test — checklist `docs/FIELD_TEST.md`; then debug from the bundles.
+**Last updated:** 2026-11-04 — **First field test done** (2 pocket rides, Hero Passion Pro, POCO X5 Pro): recording continuous (199.5 Hz,
+0 gaps, 0 restarts), replay equals the phone exactly, distance/speed/braking/lateral g agree with raw GNSS (`docs/research/field-test-1.md`).
+Fixed from it: thigh pocket misdetected as MOUNTED on a vibrating single (overconfident labels), lean hidden below 22 km/h in city corners,
+"Change bike" not recomputing bike lean, Passion Pro + 8 commuters added to the catalog. Core 0.3.2 / contracts v1.9.3. Next: APK 0.2.10 →
+founder re-checks (select Passion Pro, Change bike on the two rides), trip-meter distance check, a ride with a firm stop and a mounted ride.
 **Working branch:** `claude/lucid-pasteur-2ybaz7` (continues `claude/eager-ride-r298wf`; repo `DeV-Parekh/Ride-Buddy`, private).
 Any `claude/**` branch and `main` trigger CI.
 **Founder:** GitHub `DeV-Parekh` — rides a Royal Enfield Guerrilla 450 (2026), phone POCO X5 Pro 5G (Xiaomi HyperOS), Windows 11 laptop
@@ -182,6 +183,7 @@ Gradle 8.14 is at `/opt/gradle`.
 
 | Date | Change |
 |---|---|
+| 2026-11-04 | Field test 1 analysed (`docs/research/field-test-1.md`). Core 0.3.2: rigidity-based mount detection (vibration no longer votes), declaration kept through pocketing, steady-straight orientation references, lean from 3 m/s with roll-acceleration and steering sd terms, corner lean judged at its measured speed. Change bike re-analyses with the new tyres. Catalog +9 bikes. Core 197, engine 42, app 276, DB 373 tests green. |
 | 2026-11-03 | Feature research; engine + app adversarial audits with fixes; on-device features (fuel/mileage, reminders, journal/share, day-night, climbs, corner replay + g-g, same road); core 0.3.1 honesty fixes (early-ride braking peaks, mount reference sd). All local suites green (core 189, engine 40, app 271, DB 373). `docs/FIELD_TEST.md` for the morning ride. APK 0.2.9 published (CI run 41724233743 green). |
 | 2026-10-05 | Research report, architecture & contracts, Phase 1 modules built and audited (worker, db done; core finishing). This status file created. |
 | 2026-10-05 | Core audit fixes finished. Integration review: cross-module fixture (core → DB RPCs), Worker raw-upload consent gate, contracts v1.6, ARCHITECTURE budget/testing refreshed. Phase 1 done. |

@@ -114,11 +114,12 @@ class HonestyRegressionTest {
 
     @Test
     fun sameRoadNeverComparesEffectiveWithChassisLean() {
-        val o = SimOptions(placement = SimPlacement.MOUNTED, initialHeadingRad = 0.9)
-        val a = SimHarness.run(route, o, 111).result
-        val b = SimHarness.run(route, o, 112).result
+        // The same road on a mount (ATTITUDE, chassis lean) and in a trouser pocket (KINEMATIC, effective lean). Until
+        // core 0.3.2 this used a mounted seed with a spurious placement change; that change no longer happens.
+        val a = SimHarness.run(route, SimOptions(placement = SimPlacement.MOUNTED, initialHeadingRad = 0.9), 111).result
+        val b = SimHarness.run(route, SimOptions(placement = SimPlacement.THIGH, initialHeadingRad = 0.9), 112).result
         assertEquals(LeanMethod.ATTITUDE, a.summary.lean.method)
-        assertEquals(LeanMethod.KINEMATIC, b.summary.lean.method, "seed 112 detects a (spurious) placement change")
+        assertEquals(LeanMethod.KINEMATIC, b.summary.lean.method)
         val run = SameRoad.compare(SameRoad.rideOf(b.summary, b.corners), listOf(SameRoad.rideOf(a.summary, a.corners))).runs.single()
         assertTrue(run.corners.all { it.maxLeanRad.change == SameRoadChange.NOT_COMPARABLE })
         assertEquals(0, run.changedCornerCount, "no change flagged: ${run.corners.filter { it.changed }.map { it.cornerIndex }}")

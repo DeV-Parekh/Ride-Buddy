@@ -71,6 +71,8 @@ class RideSimulator(private val route: Route, private val o: SimOptions, seed: L
     private fun makeRider(p: SimPlacement) = RiderMotion(
         p, rng.fork(), o.bodyMotion, o.headChecks,
         route.events.filter { it.type == SimEventType.HEAD_CHECK }.map { it.atS },
+        mountMicroRotationRms = o.mountMicroRotationRms,
+        thighSwayScale = o.thighSwayScale,
     )
 
     fun run(sink: SimSink): SimTruth {

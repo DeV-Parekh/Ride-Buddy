@@ -13,8 +13,16 @@ object SimRuns {
             SimHarness.run(Scenarios.twisty(seed, corners), SimOptions(placement = placement), seed, livePollHz = 10.0)
         }
 
+    /**
+     * One 60 s steady turn between two 20 s straights. The mount is declared, as the app's placement setting does: since
+     * core 0.3.2 a mount is recognised from rigidity on straights only (≥ 60 s of evidence), which this ride is too short
+     * to give, and engine vibration no longer votes (docs/research/field-test-1.md).
+     */
     fun steadyTurn(placement: SimPlacement, seed: Long): SimRun =
         cache.getOrPut("turn/$placement/$seed") {
-            SimHarness.run(Scenarios.steadyTurn(15.0, 40.0, 60.0), SimOptions(placement = placement), seed, livePollHz = 10.0)
+            SimHarness.run(
+                Scenarios.steadyTurn(15.0, 40.0, 60.0), SimOptions(placement = placement), seed, livePollHz = 10.0,
+                declaredPlacement = if (placement == SimPlacement.MOUNTED) app.ridebuddy.core.model.Placement.MOUNTED else null,
+            )
         }
 }

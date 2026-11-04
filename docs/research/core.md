@@ -754,3 +754,103 @@ Every number below is from the seeded simulator (`core/src/commonTest/.../scenar
   ATTITUDE lean by the same-road comparison, which now compares effective lean only within one method.
 - **Remaining:** the spurious MOUNTED → BODY → MOUNTED placement change on seed 112 (with GNSS outliers) is a placement-detector false
   positive; it only lowers that ride's lean to MEDIUM effective lean, so it is left for calibration on recorded mounted rides.
+
+## 16. Field test 1: placement from rigidity, and lean at city speeds (2026-11-04, core 0.3.2)
+
+Context and field numbers: `docs/research/field-test-1.md` (113 cc single, thigh pocket, city riding).
+
+### 16.1 Placement: vibration is not a mount signature
+
+- **Finding.** The within-tick accelerometer RMS in a thigh pocket was 1.15–3.40 m/s² (median 2.0). Almost all of it
+  was one engine line at 65–67 Hz. That is as much as research §3.2 assumed for a handlebar mount (2–10 m/s²). How much
+  vibration reaches the phone depends on the engine (singles vibrate most), the rpm and how hard the legs grip the tank.
+  It cannot separate placements, so it no longer votes.
+- **Rigidity.** A rigid mount rotates with the chassis only. A seated body adds its own motion: field rotation energy
+  peaked at 5.8 Hz (5–10 Hz band 0.11 rad/s), the seated human's principal vertical resonance. That resonance is at
+  ≈ 5 Hz (4–6 Hz) and moves down as vibration magnitude grows (Fairley & Griffin 1989; Zhou & Griffin, University of
+  Southampton biodynamics work [S1, S2]). This makes residual rotation a body signature that does not depend on the bike.
+- **Statistic.** Medians per 10 s window, not RMS. A "straight" (1 s-averaged yaw < 0.05 rad/s for 2 s) still holds
+  the first 0.3–0.5 s of each turn-in, where a mount rolls with the bike at up to 0.5 rad/s. In simulation that put a
+  mount's RMS at 0.1–0.4 rad/s on half the windows, while its median stayed at 0.002–0.03 rad/s. A body's sway and
+  resonance are present on every tick, so its median stays high (field 0.073–0.241 rad/s).
+- **Thresholds and asymmetric cost.** MOUNTED needs median rotation ≤ 0.04 rad/s and spread ≤ 1.5°, a 45 % margin
+  below the lowest field pocket window. Reading a pocket as a mount lowers the process noise and raises the confidence
+  of acceleration and lean that a pocket cannot support. Reading a mount as a body only widens the error bars and gives
+  effective instead of chassis lean. So ambiguity resolves towards BODY, and a declaration is overturned only by clear
+  evidence (mount ≤ 0.025 rad/s and ≤ 1.0°, body ≥ 0.08 rad/s or ≥ 3°) for 60 s.
+- **Estimated mount side (not yet measured).** Chassis pitch on the suspension and steering corrections on straights
+  are estimated at 0.02–0.05 rad/s per axis. That gives a Rayleigh median of |ω_h| ≈ 0.024–0.06 rad/s, so a mount on a
+  rough road may read BODY. The first mounted field ride must calibrate this (`FieldRideProbe`).
+- **Considered, not adopted.** Vibration spectral coherence (a rigid path keeps a fixed vibration direction in the phone
+  frame) is plausible, but the 1× line is at ~65 Hz, close to the 100 Hz Nyquist limit of a 200 Hz phone, and at higher
+  rpm it aliases. It needs mount data first.
+
+### 16.2 Is φ = atan(v·ψ̇/g) valid at 10–22 km/h?
+
+**Steady turn.** For a steady turn, the moment balance of bike + rider about the contact line gives
+tan φ = a_lat/g exactly, at any speed. Tyre width (§5.3) and the small gyroscopic correction (≈ 2 %, bike-lean.md
+§1.5) apply as at higher speed. Low speed does not break the equilibrium relation. Cossalter, Lot & Peretto [S3]
+analyse steady turning "over a wide range of forward speeds"; the smartphone study of Stanglmayr et al. [S4] uses the
+same relation, with the tyre-width addition, as the "physically effective" roll angle.
+
+What grows at low speed, derived here for a point-mass-plus-inertia model:
+
+1. **Roll acceleration.** In a frame moving with the contact line, Newton–Euler about the CoM gives
+   tan φ = (a_track + L·φ̈)/g, with L = h·cos²φ + k²/h. Here h is the CoM height (0.62–0.70 m) and k the roll radius of
+   gyration about the CoM (≈ 0.25–0.3 m), so L ≈ 0.75 m. a_track = v·ψ̇ is what the gyro and GNSS give. So
+   φ_kin − φ ≈ −L·φ̈·cos φ/g. Junction turns are short and mostly transient: field ride A's 96° turn rolled from 5° to
+   12° in ≈ 1.2 s, φ̈ ≈ 0.5 rad/s² at the peak, a 2° error. At the peak (φ̈ < 0) the kinematic value overshoots. The
+   0.75 s sustained window for maxima biases the other way by a similar amount, but this is left as an uncertainty, not
+   a correction. **sd term:** L·|φ̈|·cos φ/g₀. φ̈ comes from a quadratic Savitzky–Golay fit (±0.5 s) of the lean
+   low-passed at 1 Hz. Unfiltered, a pocket's 1–2 Hz yaw wobble dominated φ̈ and inflated the sd to 6°.
+2. **Steering geometry.** At large steer angle δ ≈ wheelbase/R the front contact moves sideways by trail·sin δ, and
+   the line of support turns by ≈ trail·b/(R·h). With trail 0.09 m, CoM 0.6 m ahead of the rear axle and h 0.68 m this
+   is ≈ 0.08 m/R: 0.5° at R = 9 m, < 0.1° above 10 m/s. The CoM path radius differs from the rear-wheel radius by
+   √(1 + (b/R)²) − 1 < 0.3 % for R ≥ 7 m (negligible). **sd term:** 0.08 m·|ψ̇|/v.
+3. **Speed relative error.** dφ = sin φ·cos φ·dv/v. With a Doppler sd of 0.15–0.3 m/s at 4 m/s this is 0.5–1.0° at
+   15°. It is already in the sensor term. Below 3 m/s the relative error passes 10 %, and the Doppler fold near zero
+   (audit H5) adds bias.
+4. **Yaw-rate noise.** Its lean effect scales as v·σ_ψ̇/g, so it shrinks with speed. It is already in the sensor term.
+5. **Balancing regime.** A motorcycle is intrinsically unstable at low speed, where the gyroscopic contribution is
+   negligible and the capsize mode dominates [S5, S6]. The rider balances with steering corrections, and below walking
+   pace with the feet. A foot on the ground carries part of the weight outside the contact line, which breaks the moment
+   balance. This is why lean stays null below 3 m/s (11 km/h).
+6. **Posture (bike lean only).** Effective lean is the CoM inclination whatever the rider does. The chassis estimate
+   is not. Slow-turn technique teaches "lean the motorcycle, keep the body upright" (counter-weighting), in the
+   MSF-based state rider manuals and in riding-school material [S7, S8]. With a 75 kg rider on a ~110 kg commuter, a
+   fully upright rider would make the chassis lean ≈ 2× the effective lean. The posture term of the bike-lean sd is
+   therefore tripled below 5 m/s (18 % of φ), and ESTIMATED bike lean stays ≤ medium.
+
+**Thresholds adopted.** Lean is null below 3 m/s and `low` at 3–4 m/s. There the balancing regime starts and the
+simulator's equilibrium truth cannot test the transient terms. It is at most `medium` at 4–6 m/s, where the sd above
+decides (typically 2–3.5° in field junctions). Ride and corner maxima use ticks from 4 m/s.
+
+**Simulation** (`FieldTest1RegressionTest.cityJunctionLeanIsReportedWithHonestConfidence`): 20 × 90° junctions at
+3.5–6.5 m/s, R 6–15 m, thigh and jacket pockets, 3 seeds. The corner max effective lean RMS error is 0.37° over 119
+corners, 100 % within 2 sd. The simulator's truth is the equilibrium lean with a 50–150 ms lead, so it checks the
+sensor part only. The roll-acceleration term is an analytical bound, which is why the sd is conservative there. The
+existing steady-corner, twisty and all-moving lean tests (sd calibration, HIGH share) are unchanged.
+
+**Corner semantics.** Lean is judged where it is measured. Before, a corner had no lean when its slowest tick was below
+4 m/s, which in the field removed 8 of 10 junction corners measured at 13–16 km/h. Now the apex lean needs the apex
+region at ≥ 3 m/s, and `maxLeanRad` is the largest 0.75 s-sustained lean of the corner from 4 m/s. The apex-region
+mean applies the sd rule to its mean sd (the model error is systematic) and the caps to every tick. Bridged body-yaw
+spans add max(0.03 rad/s, 0.3·|Δψ̇|) to σ_ψ̇ and are capped at `medium`. In this pocket the detector fired on ≈ 10 %
+of cornering ticks, so a flat `low` made almost every corner `low`.
+
+**Sources.**
+- [S1] Univ. of Southampton, biodynamic responses of the seated body to vertical vibration (principal resonance ≈ 5 Hz,
+  falling from ≈ 6 to 4 Hz over 0.25–2.0 m/s² r.m.s.): https://eprints.soton.ac.uk/370518/1/2014_07_20_20final_20thesis_20v5_20ZZ_20July.pdf
+- [S2] Zhou & Griffin, response of the seated human body to whole-body vertical vibration — shocks:
+  https://eprints.soton.ac.uk/406279/1/14791_ZZ_MJG_2017_Biodynamic_responses_to_vertical_mechanical_shocks.pdf
+- [S3] Cossalter, Lot, Peretto, "Steady turning of motorcycles", Proc. IMechE D 2007 (abstract):
+  https://research.unipd.it/handle/11577/1774369
+- [S4] Stanglmayr, Bäumler, Büttner, Prokop, smartphones for motorcycle dynamics, IMC 2020:
+  https://www.ifz.de/IMC/Session8/IMC2020-Session8-IFZ_2020_TUD_Paper_Smartphones_MotorcycleDynamics.pdf
+- [S5] Cossalter, wobble and weave (motorcycle intrinsically unstable at low speed):
+  https://dynamotion.it/dinamoto/8_on-line_papers/wobble-weave/wobble-weave_eng.html
+- [S6] Capsize dominant at low speed (two-wheeler stability study): https://link.springer.com/article/10.1007/s12206-015-0711-z
+- [S7] Counter-weighting in slow tight turns: https://www.totalmotorcycle.com/counterweighting-tight-turns-tight-skills
+- [S8] Rider Magazine, "Which way do you lean?": https://ridermagazine.com/motor-school-with-quinn-redeker-which-way-do-you-lean/
+
+Only abstracts or excerpts of S1–S3 were read. The resonance figures and the steady-turn statement come from those.

@@ -49,6 +49,17 @@ data class SimOptions(
     val extraTailS: Double = 5.0,
     /** Initial heading (rad from north); null = drawn per seed. Fixed, the same program rides the same road. */
     val initialHeadingRad: Double? = null,
+    /**
+     * Engine vibration RMS at the phone (m/s²) instead of the per-placement draw; null = drawn. Field test 1: a 113 cc
+     * single gave 1.2–3.4 m/s² of within-tick RMS through the rider's thigh.
+     */
+    val vibrationRmsOverride: Double? = null,
+    /** Gyro vibration RMS (rad/s) instead of the per-placement value; null = default. */
+    val gyroVibrationRmsOverride: Double? = null,
+    /** See [RiderMotion]: rigid-mount micro-rotation (rad/s RMS per axis); 0 = an ideal rigid mount. */
+    val mountMicroRotationRms: Double = 0.0,
+    /** See [RiderMotion]: thigh sway amplitude scale. */
+    val thighSwayScale: Double = 1.0,
 )
 
 /** Sensor imperfections for one simulated ride (research note §11). */
@@ -111,8 +122,12 @@ data class SensorParams(
                 gnssAltSigma = 0.0, // set relative to position below
                 tyreK = r.uniform(o.tyreK.start, o.tyreK.endInclusive),
                 leanLeadS = r.uniform(o.leanLeadS.start, o.leanLeadS.endInclusive),
-                vibrationRms = if (o.engineVibration) vib else 0.0,
-                gyroVibrationRms = if (o.engineVibration) (if (placement == SimPlacement.MOUNTED) 0.03 else 0.005) else 0.0,
+                vibrationRms = if (o.engineVibration) o.vibrationRmsOverride ?: vib else 0.0,
+                gyroVibrationRms = if (o.engineVibration) {
+                    o.gyroVibrationRmsOverride ?: if (placement == SimPlacement.MOUNTED) 0.03 else 0.005
+                } else {
+                    0.0
+                },
                 vibDir1 = r.unitVector(),
                 vibDir2 = r.unitVector(),
                 bodyAccelRms = if (o.bodyMotion) body else 0.0,

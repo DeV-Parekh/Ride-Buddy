@@ -289,6 +289,26 @@ Each belongs in `core/src/commonTest/.../scenario/` and should run with ≥ 3 se
 
 ---
 
+## 5b. Field test 1 findings (2026-11-04, core 0.3.2)
+
+The first real rides (docs/research/field-test-1.md) found four accuracy and honesty defects the simulator had not
+shown. All four are fixed in 0.3.2 (CONTRACTS v1.9.3):
+
+| ID | Finding | Fix | Test |
+|---|---|---|---|
+| F1 | Engine vibration (1.2–3.4 m/s² within-tick, a 113 cc single) reached a thigh pocket and voted twice for MOUNTED. A declared BODY ride ran on MOUNTED parameters for 90 % of its time: braking and lean were HIGH from a pocket. | Vibration no longer votes. MOUNTED needs rigidity (median rotation ≤ 0.04 rad/s and spread ≤ 1.5°). A declaration is overturned only by clear evidence. | `FieldTest1RegressionTest.thighPocketWithStrongEngineVibrationStaysBody`, `rigidMountWithChassisMotionIsStillMounted`, `aMountDeclaredAsPocketIsFoundFromClearRigidity`, `aPocketDeclaredAsMountIsFoundFromClearSway` |
+| F2 | Pocketing the phone after pressing start was a placement change that dropped the declaration (a short ride never left UNKNOWN). Taking it out at the end counted as a second change. | A change before riding keeps the declaration; `changes` counts only changes between the first and last moving tick. | `phonePocketedAfterPressingStartKeepsTheDeclaration` |
+| F3 | Stops were orientation references; a pocket tilts with the leg when a foot goes down (26°): a false change. | References are steady straights only. | field replay (0 changes while riding) |
+| F4 | Corner lean was suppressed whenever the corner's slowest tick was < 4 m/s, and lean was LOW below 6 m/s: 8 of 10 city corners had no lean and all were LOW. A bridged body-yaw tick also made corners LOW. | Lean from 3 m/s (LOW < 4, ≤ MEDIUM < 6), roll-acceleration and steering-geometry sd terms, lean judged where measured, interpolation sd with a MEDIUM cap, apex-region sd rule on the mean sd (research core.md §16). | `cityJunctionLeanIsReportedWithHonestConfidence` |
+
+The seed 112 "spurious MOUNTED → BODY → MOUNTED placement change" left open under H7/H8 no longer occurs with 0.3.2.
+F1 and F3 changed the detector together; which one caused it was not isolated. `HonestyRegressionTest.sameRoadNeverComparesEffectiveWithChassisLean` now
+compares a mounted with a pocket ride of the same road.
+
+Still open: no mounted field ride yet (the mount side of the rigidity threshold is from simulation). The simulator's
+thigh model sways more at < 3 Hz than the field pocket and lacks its 5–10 Hz resonance; the regression tests use
+`thighSwayScale = 0.5` and `vibrationRmsOverride = 4.0` to match the field levels.
+
 ## 6. Appendix: raw probe output
 
 All probes ran in a scratch copy of `core/`; none of this code is in the repository. Seeds are noted per line.

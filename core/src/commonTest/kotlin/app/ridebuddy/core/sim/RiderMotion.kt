@@ -18,6 +18,10 @@ class RiderMotion(
     private val enabled: Boolean,
     headChecks: Boolean,
     extraHeadChecks: List<Double>,
+    /** MOUNTED: chassis/handlebar micro-rotation seen by a rigid mount (suspension pitch, steering corrections), rad/s RMS per axis. */
+    mountMicroRotationRms: Double = 0.0,
+    /** THIGH: scale of the sway amplitudes (field test 1's thigh swayed less than the default model). */
+    thighSwayScale: Double = 1.0,
 ) {
     private class Osc(val amp: Double, val freq: Double, val phase: Double) {
         fun at(t: Double) = amp * sin(2 * PI * freq * t + phase)
@@ -40,12 +44,22 @@ class RiderMotion(
             Osc(r.uniform(ampLo, ampHi), r.uniform(fLo, fHi), r.uniform(0.0, 2 * PI))
         when (placement) {
             SimPlacement.MOUNTED -> {
-                roll = emptyList(); pitch = emptyList(); yaw = emptyList()
+                if (mountMicroRotationRms > 0) {
+                    // Rate RMS per axis = amp·2πf/√2 → amp = rms·√2/(2πf), at 1.5–3 Hz.
+                    fun micro(): Osc {
+                        val f = r.uniform(1.5, 3.0)
+                        return Osc(mountMicroRotationRms * kotlin.math.sqrt(2.0) / (2 * PI * f), f, r.uniform(0.0, 2 * PI))
+                    }
+                    roll = listOf(micro()); pitch = listOf(micro())
+                } else {
+                    roll = emptyList(); pitch = emptyList()
+                }
+                yaw = emptyList()
                 leanCoupling = 0.0
             }
             SimPlacement.THIGH -> {
-                roll = listOf(osc(1.5 * deg, 3.0 * deg, 0.6, 1.8))
-                pitch = listOf(osc(1.5 * deg, 3.0 * deg, 0.6, 1.8))
+                roll = listOf(osc(1.5 * deg * thighSwayScale, 3.0 * deg * thighSwayScale, 0.6, 1.8))
+                pitch = listOf(osc(1.5 * deg * thighSwayScale, 3.0 * deg * thighSwayScale, 0.6, 1.8))
                 yaw = listOf(osc(0.1 * deg, 0.3 * deg, 0.6, 1.8))
                 leanCoupling = 0.0
             }

@@ -129,6 +129,8 @@ internal class RideAnalyzer(
     private lateinit var leanKin: DoubleArray
     private lateinit var movingOffset: DoubleArray
     private lateinit var bodyYawSpan: BooleanArray
+    /** Ticks of a short body-yaw span whose yaw was interpolated (a subset of [bodyYawSpan]). */
+    private lateinit var yawInterpolated: BooleanArray
     /** Yaw rate low-passed at [CornerDetector.APEX_REGION_YAW_HZ], used only to locate apex regions. */
     private lateinit var yawSmooth: DoubleArray
     private var leanMethod = LeanMethod.KINEMATIC
@@ -337,6 +339,26 @@ internal class RideAnalyzer(
         val yawIn = DoubleArray(n) { if (interpolate[it]) Double.NaN else tr.yawRaw[it] }
         yaw = SignalPrep.zeroPhaseLowPass(SignalPrep.fillShortGaps(yawIn, (3.0 * hz).toInt()), 1.5, hz)
         yawSd = DoubleArray(n) { tr.yawSd[it] }
+        // v0.3.2: an interpolated span is not measured, so its yaw gets an interpolation sd (the curvature a linear
+        // bridge cannot follow: ≥ 0.03 rad/s, or 30 % of the yaw change across the span) and its lean is at most MEDIUM
+        // instead of LOW. In a trouser pocket the detector fires on ≈ 10 % of cornering ticks (field test 1), so a
+        // flat LOW made almost every pocket corner LOW whatever the size of the bridged change.
+        yawInterpolated = interpolate
+        var s0 = 0
+        while (s0 < n) {
+            if (!interpolate[s0]) {
+                s0++
+                continue
+            }
+            var e = s0
+            while (e < n && interpolate[e]) e++
+            val before = if (s0 > 0) yaw[s0 - 1] else Double.NaN
+            val after = if (e < n) yaw[e] else Double.NaN
+            val delta = if (before.isFinite() && after.isFinite()) abs(after - before) else 0.0
+            val extra = max(INTERPOLATED_YAW_SD_FLOOR, INTERPOLATED_YAW_SD_SHARE * delta)
+            for (k in s0 until e) yawSd[k] = sqrt(sq(yawSd[k]) + sq(extra))
+            s0 = e
+        }
         yawSmooth = SignalPrep.zeroPhaseLowPass(
             SignalPrep.fillShortGaps(yaw, (3.0 * hz).toInt()), CornerDetector.APEX_REGION_YAW_HZ, hz,
         )
@@ -365,7 +387,11 @@ internal class RideAnalyzer(
         // steps (a jump to 0 at MIN_SPEED_MPS would read as a large roll rate and acceleration).
         val leanAll = DoubleArray(n) { if (aLat[it].isNaN()) 0.0 else atan(aLat[it] / G0) }
         val leanRate = savitzkyGolayDerivative(leanAll, 1.0 / hz, 4)
-        val leanAccel = savitzkyGolaySecondDerivative(leanAll, 1.0 / hz, (ROLL_ACCEL_HALF_S * hz).roundToInt())
+        // φ̈ of the rider's roll, not of yaw noise: a pocket's sway leaks ≈ 1–2 Hz wobble into the yaw, whose second
+        // derivative would dominate. Junction and corner roll-in/out is below ≈ 1 Hz (field test 1: 1–1.5 s roll-in).
+        val leanAccel = savitzkyGolaySecondDerivative(
+            SignalPrep.zeroPhaseLowPass(leanAll, ROLL_ACCEL_LPF_HZ, hz), 1.0 / hz, (ROLL_ACCEL_HALF_S * hz).roundToInt(),
+        )
         val kinSd = DoubleArray(n) {
             if (leanKin[it].isNaN()) Double.NaN else LeanModel.leanSd(v[it], yaw[it], vSd[it], yawSd[it], leanRate[it], leanAccel[it])
         }
@@ -437,13 +463,19 @@ internal class RideAnalyzer(
     }
 
     private fun leanMv(i: Int): MeasuredValue {
-        if (i !in 0 until n || lean[i].isNaN() || v[i].isNaN() || v[i] < LeanModel.MIN_SPEED_MPS) return MeasuredValue.UNAVAILABLE
-        var c = ConfidenceRules.lean(leanSd[i]).cap(cap(i)).cap(LeanModel.speedCap(v[i]))
-        if (bodyYawSpan[i] && leanMethod == LeanMethod.KINEMATIC) c = c.cap(Confidence.LOW)
+        val c = leanCap(i) ?: return MeasuredValue.UNAVAILABLE
+        return MeasuredValue.of(round4(lean[i]), ConfidenceRules.lean(leanSd[i]).cap(c), round4(leanSd[i]))
+    }
+
+    /** The confidence caps of lean at tick i (everything but the sd rule); null when lean is unavailable there. */
+    private fun leanCap(i: Int): Confidence? {
+        if (i !in 0 until n || lean[i].isNaN() || v[i].isNaN() || v[i] < LeanModel.MIN_SPEED_MPS) return null
+        var c = cap(i).cap(LeanModel.speedCap(v[i]))
+        if (bodyYawSpan[i] && leanMethod == LeanMethod.KINEMATIC) c = c.cap(if (yawInterpolated[i]) Confidence.MEDIUM else Confidence.LOW)
         if (leanMethod == LeanMethod.ATTITUDE && config.mountIsHandlebar && v[i] < 8.0) c = c.cap(Confidence.MEDIUM)
         // A bag swings and twists on the rider's back: its yaw is not the bike's (audit H6, CONTRACTS §3.4).
         if (placementPost(i) == Placement.BAG || dominantIsBag) c = c.cap(Confidence.LOW)
-        return MeasuredValue.of(round4(lean[i]), c, round4(leanSd[i]))
+        return c
     }
 
     private fun accelMv(value: Double, sd: Double, i: Int): MeasuredValue {
@@ -750,7 +782,7 @@ internal class RideAnalyzer(
     private fun leanEligible(i: Int): Boolean =
         tr.has(i, TickFlags.MOVING) && !lean[i].isNaN() && abs(lean[i]) <= Plausibility.MAX_LEAN_RAD &&
             !v[i].isNaN() && v[i] >= LeanModel.LOW_CONFIDENCE_SPEED_MPS &&
-            leanSd[i] <= 0.087 && !bodyYawSpan[i]
+            leanSd[i] <= 0.087 && (!bodyYawSpan[i] || yawInterpolated[i])
 
     /**
      * Lean sustained on one side ([sign] +1 right, −1 left): at each tick the minimum of the eligible signed lean over
@@ -1005,7 +1037,6 @@ internal class RideAnalyzer(
             val maxLeanMv = cornerMaxLean(s, apexLeanMv).let {
                 if (it.value == null) MeasuredValue.UNAVAILABLE else MeasuredValue.of(it.value, it.confidence?.cap(cornerCap), it.sd)
             }
-            val lowSpeed = maxLeanMv.value == null
             val confidence = minOf(
                 apexSpeedMv.confidence ?: Confidence.LOW,
                 (if (apexLeanMv.value != null) apexLeanMv.confidence else maxLeanMv.confidence) ?: Confidence.LOW,
@@ -1110,7 +1141,7 @@ internal class RideAnalyzer(
         val sd = aLatSd[i]
         if (!aLat[i].isFinite() || !sd.isFinite()) return null
         var c = ConfidenceRules.acceleration(sd).cap(cap(i))
-        if (bodyYawSpan[i] && leanMethod == LeanMethod.KINEMATIC) c = c.cap(Confidence.LOW)
+        if (bodyYawSpan[i] && leanMethod == LeanMethod.KINEMATIC) c = c.cap(if (yawInterpolated[i]) Confidence.MEDIUM else Confidence.LOW)
         if (placementPost(i) == Placement.BAG || dominantIsBag) c = c.cap(Confidence.LOW)
         return c
     }
@@ -1262,15 +1293,17 @@ internal class RideAnalyzer(
         var count = 0
         var confidence = Confidence.HIGH
         for (i in region) {
-            val mv = leanMv(i)
-            val c = mv.confidence ?: continue
+            val c = leanCap(i) ?: continue
             sum += lean[i]
             sdSum += leanSd[i]
             count++
             confidence = confidence.cap(c)
         }
         if (count == 0) return MeasuredValue.UNAVAILABLE
-        return MeasuredValue.of(round4(sum / count), confidence, round4(sdSum / count))
+        // v0.3.2: the sd rule applies to the reported (mean) sd, the caps to every tick; before, one roll-in tick at
+        // the region's edge with a large transient sd made the whole apex lean LOW.
+        val sd = sdSum / count
+        return MeasuredValue.of(round4(sum / count), ConfidenceRules.lean(sd).cap(confidence), round4(sd))
     }
 
     /**
@@ -1410,6 +1443,8 @@ internal class RideAnalyzer(
         const val UNRESOLVED_PEAK_REL_SD = 0.5
         const val EVENT_PEAK_REL_SD = 0.10
         const val MAX_INTERPOLATED_BODY_YAW_S = 2.5
+        const val INTERPOLATED_YAW_SD_FLOOR = 0.03 // rad/s
+        const val INTERPOLATED_YAW_SD_SHARE = 0.3
         const val DISTANCE_SCALE_SD = 0.003 // Doppler scale/latency/grade residual (research §4.3, estimate)
         /** Share of the Doppler σ that can remain as a bias through a crawl after the fold correction (simulation). */
         const val CRAWL_RESIDUAL_FRACTION = 0.6
@@ -1431,6 +1466,7 @@ internal class RideAnalyzer(
         const val LEAN_SUSTAIN_HALF_S = 0.35 // ± 7 ticks at 20 Hz: a 0.75 s window
         /** Half window of the quadratic fit for the roll acceleration φ̈ (± 0.5 s: smooths yaw noise, keeps a 2 s turn). */
         const val ROLL_ACCEL_HALF_S = 0.5
+        const val ROLL_ACCEL_LPF_HZ = 1.0
         /** Corners slower than this anywhere are left out of the smoothness and consistency scores (unchanged in 0.3.2). */
         const val STYLE_MIN_SPEED_MPS = 4.0
         const val HIST_BIN_DEG = 5.0

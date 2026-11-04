@@ -170,6 +170,7 @@ Confidence is the **minimum** of the metric rule below and every applicable cap.
 
 Caps:
 - `placement = UNKNOWN`, or a placement change within the evaluation window → at most `medium`.
+- Lean speed caps (v1.9.3): lean is `null` below 3 m/s, at most `low` below 4 m/s and at most `medium` below 6 m/s (§3.3).
 - A GNSS gap over 3 s within the window used by a GNSS-dependent metric → at most `low`.
 - IMU rate below 50 Hz → IMU-derived metrics at most `low`.
 - `isMock` GNSS → everything `low`, and `dataQuality.mockLocation = true`.
@@ -182,6 +183,16 @@ Caps:
 - `FUSED`: a weighted combination of the two. Mounted only.
 
 The UI MUST label pocket lean as "effective lean (bike + rider)".
+
+**Low speed (v1.9.3).** KINEMATIC lean is reported from 3 m/s (was 4), `low` below 4 m/s and at most `medium` below
+6 m/s (was `low` below 6). Its sd adds, in quadrature, the roll-acceleration term L·|φ̈|·cos φ/g₀ (L = 0.75 m, φ̈ from
+the lean low-passed at 1 Hz) and the low-speed steering-geometry term 0.08 m·|ψ̇|/v (docs/research/core.md §16). A
+corner's lean is judged where it is measured: the apex lean needs the apex region at ≥ 3 m/s, and `maxLeanRad` is the
+largest 0.75 s-sustained lean inside the corner from 4 m/s, whatever the corner's slowest speed (stop line, pull-away).
+The ride maxima use ticks from 4 m/s (was 6). Smoothness and consistency scores still leave out corners slower than
+4 m/s anywhere. The posture term of an ESTIMATED bike lean is tripled below 5 m/s (riders counter-weight in slow turns).
+A yaw span bridged across a short body-motion transient adds max(0.03 rad/s, 0.3·|Δψ̇|) to the yaw sd and caps lean and
+lateral acceleration at `medium` (was `low`); longer spans stay `low`.
 
 **Bike (chassis) lean (v1.8).** Riders mean the bike's own lean. Core adds it next to `leanRad`, which keeps the meaning above:
 - `bikeLeanMethod = MEASURED` when `leanMethod = ATTITUDE` (a rigid mount measures the chassis); the value equals `leanRad`.
@@ -199,6 +210,12 @@ The UI MUST label pocket lean as "effective lean (bike + rider)".
 - `UNKNOWN`.
 
 Placement comes with a `placementConfidence`. A placement change starts re-estimation of `R_vp`.
+
+Detection (v1.9.3, docs/research/field-test-1.md): `MOUNTED` needs rigidity evidence on straights (median residual
+rotation ≤ 0.04 rad/s and median down-vector spread ≤ 1.5° in a 10 s window); engine vibration level does not vote.
+A user declaration is overturned only by clear contrary evidence for 60 s. A change found before the bike first moved
+(the phone pocketed or mounted after pressing start) keeps the declaration; `summary.placement.changes` and
+`PLACEMENT_CHANGED` count only changes between the first and the last moving tick.
 
 ---
 
@@ -465,7 +482,7 @@ budget stopped before the last corner. `extras.analysisNotes` lists v1.9 analyse
   most 40,000 samples (≈ 1.5 MB of JSON, 36.7 B per sample measured): above that every corner is sampled at 5 Hz,
   and corners beyond the budget get no trace. Measured on a simulated 2.8 h ride with 480 corners: 31,811 samples,
   1.17 MB, 2.4 KB per corner.
-- Channels are parallel arrays, `null` where not estimable (lean below 4 m/s). Signs follow §1.4. `leanRad` is the
+- Channels are parallel arrays, `null` where not estimable (lean below 3 m/s since v1.9.3; 4 m/s before). Signs follow §1.4. `leanRad` is the
   effective lean (§3.3), `bikeLeanRad` the bike lean with `summary.lean.bike.method`.
 - `confidence` has one character per sample: `h`, `m`, `l` for the lowest confidence of that sample's channels, or
   `-` for no data. The lateral channel (v·ψ̇) is `l` from a bag or during a head check, like lean; longitudinal
@@ -1140,3 +1157,16 @@ WebSocket-only codes:
     ≈ 0.9° → 1.15°.
   - §5.6: `maxLeanRad` is compared only between rides with the same `summary.lean.method` (ATTITUDE is chassis lean, KINEMATIC effective
     lean); `maxBikeLeanRad` is compared across methods.
+- **v1.9.3 (2026-11-04)**: First field rides (docs/research/field-test-1.md; 113 cc single, phone in the thigh pocket, city). No field
+  added or removed; values, sd and confidence change; `coreVersion` 0.3.2.
+  - §3.4: placement detection from rigidity only (vibration no longer votes; medians on straights; MOUNTED ≤ 0.04 rad/s and ≤ 1.5°);
+    declarations overturned only by clear evidence; a change before the first moving tick keeps the declaration; `placement.changes`
+    and `PLACEMENT_CHANGED` count only changes between the first and last moving tick; stops are no longer orientation references (a
+    pocket tilts with the leg when a foot goes down: a 26° false change in the field).
+  - §3.2/§3.3: lean null below 3 m/s (was 4), `low` below 4 (was 6), at most `medium` below 6; roll-acceleration and steering-geometry
+    sd terms; ride maxima from 4 m/s (was 6); corner lean no longer suppressed by the corner's slowest speed; bike-lean posture term ×3
+    below 5 m/s; bridged body-yaw spans `medium` with an interpolation sd (was `low`).
+  - §5.2: corner `confidence` uses `maxLeanRad`'s confidence when the apex lean is unavailable; the apex-region lean takes the sd rule on
+    its mean sd and the caps of every tick (one roll-in tick no longer makes it `low`).
+  - Effect on the field ride (15 min): placement BODY 100 % (was MOUNTED 89.6 %), corners with lean 8 of 9 (was 2 of 10), corners
+    ≥ medium 5 of 9 (was 0 of 10), braking/acceleration maxima `medium` (were `high` from MOUNTED parameters); distance −0.08 %.

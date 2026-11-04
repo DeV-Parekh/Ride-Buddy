@@ -39,7 +39,7 @@ object LeanModel {
      */
     const val MEDIUM_CONFIDENCE_SPEED_MPS = 6.0
 
-    /** Confidence cap of an effective lean measured at [speedMps] (CONTRACTS §3.3, v1.11). */
+    /** Confidence cap of an effective lean measured at [speedMps] (CONTRACTS §3.2/§3.3, v1.9.3). */
     fun speedCap(speedMps: Double): Confidence = when {
         speedMps.isNaN() || speedMps < LOW_CONFIDENCE_SPEED_MPS -> Confidence.LOW
         speedMps < MEDIUM_CONFIDENCE_SPEED_MPS -> Confidence.MEDIUM

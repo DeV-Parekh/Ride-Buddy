@@ -7,7 +7,7 @@ rationale is in `docs/research/core.md`; this README documents what is implement
 the measured accuracy, and the limits.
 
 - Package: `app.ridebuddy.core` (see [Contract interpretations](#contract-interpretations)).
-- Version: `CORE_VERSION = "0.3.1"` (v1.9.2 contracts). Scores and thresholds are versioned with it.
+- Version: `CORE_VERSION = "0.3.2"` (v1.9.3 contracts). Scores and thresholds are versioned with it.
 - Build and test: `./gradlew check` (JDK 17+; the Gradle 8.14.3 wrapper is included). No Android SDK is needed.
 
 ---
@@ -201,11 +201,17 @@ Joint recursive least squares over each GNSS interval:
 
       φ = atan(v·ψ̇ / g₀)
       σ_φ² = (cos²φ/g₀)²·((ψ̇·σ_v)² + (v·σ_ψ̇)²) + (0.5° + 3 %·|φ|)² + (0.15 s·|φ̇|)²
+             + (0.75 m·|φ̈|·cos φ/g₀)² + (0.08 m·|ψ̇|/v)²
 
-  - The last two terms are the steady-state model error and the transient lag of the equilibrium relation.
+  - The 3rd and 4th terms are the steady-state model error and the transient lag of the equilibrium relation; the
+    last two (0.3.2, research §16) the roll acceleration (post-ride, φ̈ from the lean low-passed at 1 Hz) and the
+    low-speed steering geometry.
   - σ_ψ̇ comes from a robust yaw-noise estimator: the MAD of the residual yaw rate on straights over the last
     minute.
-  - Lean is null below 4 m/s and LOW below 6 m/s.
+  - Lean is null below 3 m/s, LOW below 4 m/s and at most MEDIUM below 6 m/s (0.3.2; was null < 4, LOW < 6).
+    Ride and corner maxima use ticks from 4 m/s. A corner's lean is judged where it is measured, not by the
+    corner's slowest speed. A bridged body-yaw span (≤ 2.5 s) adds max(0.03 rad/s, 0.3·|Δψ̇|) to σ_ψ̇ and caps lean
+    at MEDIUM; longer spans stay LOW.
 - **Attitude lean** (mounted phones only).
   - The roll of the current down vector relative to a *mount reference* down vector learnt on steady straights:
     φ = atan2(d̂·ŷ₀, d̂·ẑ₀), with ŷ₀ = ẑ₀ × x̂.
@@ -278,17 +284,24 @@ Joint recursive least squares over each GNSS interval:
 
 **Classification**
 
-- Uses 10 s windows of riding at ≥ 5 m/s, with three features:
-  - high-frequency vibration RMS inside each 50 ms tick;
-  - residual horizontal rotation on straight roads (|yaw| < 0.05 rad/s held 2 s), minus the kinematic roll rate;
-  - spread of the down vector on straights.
+- Uses 10 s windows of riding at ≥ 5 m/s (core 0.3.2, docs/research/field-test-1.md):
+  - residual horizontal rotation on straight roads (|yaw| < 0.05 rad/s held 2 s), minus the kinematic roll rate:
+    the **median** |ω_h| of the window's straight ticks (turn-in tenths of a second do not dominate it);
+  - spread of the down vector on straights: the median angle from the median direction;
+  - high-frequency vibration RMS inside each 50 ms tick — diagnostics only, it does **not** vote (a 113 cc single
+    gave 1.2–3.4 m/s² through the rider's thigh, as much as a handlebar mount).
 - **Rules:**
-  - **MOUNTED:** vibration ≥ 0.9 m/s², rotation < 0.1 rad/s and spread < 1.5°. Strong vibration (≥ 1.2 m/s²)
-    counts as two votes.
-  - **BAG:** rotation ≥ 0.6 rad/s, or spread ≥ 10° together with rotation ≥ 0.4 rad/s.
-  - **BODY:** otherwise.
+  - **MOUNTED:** rotation ≤ 0.04 rad/s and spread ≤ 1.5° (rigidity; the field pocket minimum was 0.073 rad/s).
+  - **BAG:** rotation ≥ 0.55 rad/s, or spread ≥ 10° together with rotation ≥ 0.4 rad/s.
+  - **BODY:** otherwise. A window without straight riding does not vote.
 - Leaving UNKNOWN needs 60 s of moving evidence. Changing class needs 30 s of contrary evidence.
+- A declaration is overturned only by **clear** windows for 60 s in a row: a mount needs rotation ≤ 0.025 rad/s
+  and spread ≤ 1.0°, a body rotation ≥ 0.08 rad/s or spread ≥ 3°; ambiguous windows neither count nor reset.
+- A change found before one window of riding (the phone pocketed after pressing start) keeps the declaration.
+  `summary.placement.changes` and `PLACEMENT_CHANGED` count only changes between the first and last moving tick.
 - `PLACEMENT_UNSETTLED` (UNKNOWN, or within 60 s of a change) caps IMU metrics at MEDIUM.
+- Field and simulation features: `FieldRideProbe` (replays a recorded ride, prints window features, no positions)
+  and `PlacementSurvey` (simulation), both env-gated development tools in `src/jvmTest`.
 
 **Change detection** — two independent criteria, both averaged over ≈ 1 s so that a swinging bag or a head check
 does not count:
@@ -297,7 +310,8 @@ does not count:
   accumulated. A change is declared when the mean of the newest second differs from the mean of the second
   4–5 s earlier by more than 40°, held for 0.5 s, with the bike upright (|φ| < 0.1 rad) in both seconds.
 - **Orientation criterion.** The down vector smoothed with τ = 1.5 s, sampled in upright reference states
-  (stable for 2 s), differs by more than 25° between two reference states.
+  (steady straight riding, stable for 2 s; since 0.3.2 no longer stops, where a pocket tilts with the leg),
+  differs by more than 25° between two reference states.
 - **After a change:**
   - the ESKF tilt variance is inflated by 0.1 rad;
   - the forward axis is reset to a weak prior;
@@ -529,7 +543,7 @@ gets `LIGHT_FAILED`, `CLIMBS_FAILED` or `CORNER_TRACES_FAILED` (closed set `Anal
 | Note | Meaning |
 |---|---|
 | `GNSS_GAP_TUNNEL` | A GNSS gap > 10 s while moving |
-| `PLACEMENT_CHANGED` | A placement change was detected |
+| `PLACEMENT_CHANGED` | A placement change was detected between the first and the last moving tick (0.3.2) |
 | `LOW_IMU_RATE` | Some ticks had IMU delivery below 50 Hz |
 | `SERVICE_RESTART` | The engine service restarted |
 | `NO_GYRO`, `NO_ACCEL`, `NO_GNSS` | The stream was absent |
@@ -537,7 +551,7 @@ gets `LIGHT_FAILED`, `CLIMBS_FAILED` or `CORNER_TRACES_FAILED` (closed set `Anal
 | `DISTANCE_SOURCE_DISAGREE` | Fused distance and GNSS-polyline or OBD distance differ beyond their uncertainty |
 | `GNSS_SPEED_LAG_ESTIMATED` | A Doppler lag ≥ 0.1 s was adopted |
 | `BARO_DYNAMIC_PRESSURE` | Airflow pressure was detected in the barometer and removed |
-| `LOW_SPEED_LEAN_SUPPRESSED` | Lean was suppressed in corners taken below 4 m/s |
+| `LOW_SPEED_LEAN_SUPPRESSED` | A corner has no lean: no tick of it at ≥ 4 m/s and no apex region at ≥ 3 m/s (0.3.2) |
 | `LATE_SAMPLES_DROPPED` | Samples arrived later than the lateness bound |
 | `GNSS_OUTLIERS_REJECTED` | ≥ 1 % of positions failed the plausibility gate |
 | `MOCK_LOCATION` | Mock GNSS: everything is LOW and crash detection is off |
