@@ -9,10 +9,11 @@ import { fonts, palettes } from '@/design/tokens';
 
 import { AppThemeProvider } from './AppThemeProvider';
 import { ReminderHost } from '@/features/garage/ReminderHost';
+import { VoiceSyncHost } from '@/features/voice/VoiceSyncHost';
 
 import { EngineBridgeHost } from './EngineBridgeHost';
 
-const SETTINGS_SCREENS = ['units', 'theme', 'display', 'placement', 'bikes', 'bike/[id]', 'battery', 'reliability', 'privacy', 'debug', 'flags', 'about'] as const;
+const SETTINGS_SCREENS = ['units', 'theme', 'display', 'placement', 'bikes', 'bike/[id]', 'battery', 'reliability', 'privacy', 'debug', 'flags', 'about', 'emergency', 'bike-health', 'breaks'] as const;
 
 /**
  * The root stack with the onboarding gate (`Stack.Protected`): until onboarding is finished only the onboarding
@@ -62,6 +63,9 @@ export function RootNavigator() {
           <Stack.Screen name="garage/[bikeId]/care" options={{ title: 'Care & documents' }} />
           <Stack.Screen name="garage/documents" options={{ title: 'Documents' }} />
           <Stack.Screen name="self-test" options={{ title: 'Battery self-check' }} />
+          <Stack.Screen name="drills/index" options={{ title: 'Braking practice' }} />
+          <Stack.Screen name="drills/braking" options={{ title: 'Braking drill', gestureEnabled: false }} />
+          <Stack.Screen name="drills/[sessionId]" options={{ title: 'Drill result' }} />
           {SETTINGS_SCREENS.map((name) => (
             <Stack.Screen key={name} name={`settings/${name}`} />
           ))}
@@ -69,6 +73,7 @@ export function RootNavigator() {
       </Stack>
       <EngineBridgeHost enabled={onboarded} />
       <ReminderHost enabled={onboarded} />
+      <VoiceSyncHost enabled={onboarded} />
     </AppThemeProvider>
   );
 }

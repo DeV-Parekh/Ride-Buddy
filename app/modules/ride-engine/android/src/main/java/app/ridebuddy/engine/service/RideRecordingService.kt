@@ -23,6 +23,7 @@ import app.ridebuddy.core.sensor.BaroSample
 import app.ridebuddy.core.sensor.GnssFix
 import app.ridebuddy.core.sensor.GyroSample
 import app.ridebuddy.core.sensor.SensorAccuracyEvent
+import app.ridebuddy.engine.crash.CrashAlarmController
 import app.ridebuddy.engine.ipc.Ipc
 import app.ridebuddy.engine.logic.BikeOverride
 import app.ridebuddy.engine.logic.EngineException
@@ -46,6 +47,7 @@ import app.ridebuddy.engine.record.IoWriter
 import app.ridebuddy.engine.record.JournalState
 import app.ridebuddy.engine.record.RideJournal
 import app.ridebuddy.engine.record.RideStore
+import app.ridebuddy.engine.record.SosStore
 import app.ridebuddy.engine.sensors.SensorHub
 import app.ridebuddy.engine.session.RideRecovery
 import app.ridebuddy.engine.session.RideSession
@@ -109,6 +111,12 @@ class RideRecordingService : Service() {
     private var foreground = false
     private var obd: ObdManager? = null
 
+    /** Break reminder + voice prompts (feature A6, engine.md §17); engine thread. */
+    private var voice: app.ridebuddy.engine.voice.VoicePrompter? = null
+
+    /** Crash alarm + SOS (flag `crash_detection`, off by default; research engine.md §15). Engine thread. */
+    private lateinit var crash: CrashAlarmController
+
     // ------------------------------------------------------------------------------------------------ lifecycle
 
     override fun onCreate() {
@@ -131,6 +139,16 @@ class RideRecordingService : Service() {
         }.apply { start() }
         engine = Handler(engineThread.looper)
         notif = RideNotification(this).apply { ensureChannels() }
+        crash = CrashAlarmController(
+            this, engine, SosStore(root),
+            crashStatus = { session?.crashStatus() },
+            lastLive = { session?.lastLive() },
+            rideId = { activeRideId?.takeIf { it != PENDING_ID } },
+            rbrEvent = { type, fields -> session?.event(type, fields) },
+            noteSosSent = { session?.noteSosSent() },
+            log = { event, rideId, fields -> diag(event, rideId, fields) },
+            broadcast = { state -> broadcast(Ipc.EVENT_CRASH, state) },
+        )
         wake = WakeLockHolder(this) { e, f -> diag(e, activeRideId, f) }
         messenger = Messenger(IncomingHandler(Looper.getMainLooper()))
         diag("service_create", null, mapOf("pid" to Process.myPid(), "sdk" to Build.VERSION.SDK_INT))
@@ -147,6 +165,10 @@ class RideRecordingService : Service() {
             Ipc.ACTION_REFRESH -> if (activeRideId != null) startFg() else stopSelfIfIdle()
             Ipc.ACTION_NOTIF_PAUSE -> engine.post { guard.run("notif_pause") { session?.pause() } }
             Ipc.ACTION_NOTIF_RESUME -> engine.post { guard.run("notif_resume") { session?.resume() } }
+            Ipc.ACTION_CRASH_OK -> {
+                crash.userOk("notification")
+                main.postDelayed({ stopSelfIfIdle() }, 2_000)
+            }
             null -> stickyRestart()
             else -> stopSelfIfIdle()
         }
@@ -177,6 +199,7 @@ class RideRecordingService : Service() {
             hub?.unregister()
             session?.abandon("service_destroyed")
             session = null
+            guard.run("crash_shutdown") { crash.shutdown() }
             obd?.shutdown()
             io.shutdown()
             diagExecutor.shutdown() // queued lines are still written
@@ -257,6 +280,12 @@ class RideRecordingService : Service() {
         }
         val settings = files.readSettings()
         if (settings.flags.obdBikeHealth) diag("obd_flag_on", s.rideId, emptyMap())
+        // Armed only with the flag on at start and consent (d) in sos.json; reads core's crash state, never writes it.
+        guard.run("crash_arm") { crash.rideStarted(s.options.featureFlags.crashDetection && settings.flags.crashDetection, s.rideId) }
+        guard.run("voice_start") {
+            voice?.shutdown()
+            voice = app.ridebuddy.engine.voice.VoicePrompter(this, files.dir, s.rideId, background) { e, f -> diag(e, s.rideId, f) }.also { it.start() }
+        }
         startLoops()
         updateNotification()
     }
@@ -357,6 +386,7 @@ class RideRecordingService : Service() {
                         if (session === s) {
                             stopLoops()
                             hub?.unregister()
+                            guard.run("crash_disarm") { crash.rideEnded("recovery_failed") }
                             s.abandon("recovery_failed")
                             session = null
                             hub = null
@@ -420,6 +450,7 @@ class RideRecordingService : Service() {
                 return@finish
             }
             stopLoops()
+            guard.run("crash_disarm") { crash.rideEnded("stop") }
             session = null
             hub = null
             updateNotification(EngineState.FINALIZING)
@@ -513,6 +544,7 @@ class RideRecordingService : Service() {
             val s = session
             // Each step is guarded on its own: one failing step must neither kill the process nor skip the others.
             guard.run("tick") { s?.tick() }
+            if (s != null) guard.run("voice") { voice?.onTick(s.lastLive()) }
             if (tickCount % 5 == 0L) guard.run("notification") { updateNotification() }
             if (tickCount % 10 == 0L && s != null) guard.run("environment") { checkEnvironment(s) }
             if (tickCount % 60 == 0L && s != null) guard.run("health_log") { logHealth(s, "sensor_health") }
@@ -531,6 +563,8 @@ class RideRecordingService : Service() {
     }
 
     private fun stopLoops() {
+        voice?.shutdown()
+        voice = null
         loopsRunning = false
         engine.removeCallbacks(pollRunnable)
         engine.removeCallbacks(tickRunnable)
@@ -835,6 +869,7 @@ class RideRecordingService : Service() {
                 val flags = FeatureFlags.fromJson(J.parseObject(arg.orEmpty()))
                 files.writeSettings(files.readSettings().copy(flags = flags))
                 if (!flags.obdBikeHealth) obd?.disconnect()
+                engine.post { guard.run("crash_flag") { crash.setFlag(flags.crashDetection) } }
                 null
             }
             Ipc.OP_ACK -> answer(id, onFinalizer) {
@@ -902,6 +937,13 @@ class RideRecordingService : Service() {
                 engine.post { guard.run("dtcs") { session?.onDtcs(stored) } }
                 J.obj("stored" to stored, "pending" to pending).toString()
             }
+            Ipc.OP_OBD_LIVE -> answer(id, onBackground) { obdManager().liveSnapshot().toString() }
+            Ipc.OP_CRASH_TEST -> answer(id, onEngine) { crash.startTest().toString() }
+            Ipc.OP_CRASH_OK -> answer(id, onEngine) {
+                crash.userOk("app")
+                null
+            }
+            Ipc.OP_CRASH_STATE -> answer(id, onEngine) { crash.state().toString() }
             else -> replyError(id, EngineException(ErrorCode.INVALID_ARGUMENT, "unknown operation $op"))
         }
     }

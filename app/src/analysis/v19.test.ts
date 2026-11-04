@@ -278,17 +278,17 @@ describe('same road (A3)', () => {
 describe('v1.9 flags', () => {
   it('internal APK defaults: daylight, climbs and replay on; same road off', () => {
     expect(FLAG_DEFAULTS).toMatchObject({ daylight_stats: true, climbs: true, corner_replay: true, matched_runs: false });
-    expect(RIDER_TOGGLES).toEqual(['daylight_stats', 'climbs', 'corner_replay', 'matched_runs']);
+    expect(RIDER_TOGGLES).toEqual(['daylight_stats', 'climbs', 'corner_replay', 'matched_runs', 'braking_drills', 'break_reminder', 'voice_prompts']);
   });
 
-  it('the rider can switch them without developer mode; obd stays developer-only', async () => {
+  it('the rider can switch them without developer mode (obd is an experimental toggle since 2026-11-04)', async () => {
     const rows = [
       { key: 'matched_runs', enabled: 1, source: 'local_override' as const },
       { key: 'obd_bike_health', enabled: 1, source: 'local_override' as const },
     ];
     const states = resolveFlags(rows, false);
     expect(states.find((f) => f.key === 'matched_runs')).toMatchObject({ enabled: true, source: 'local_override' });
-    expect(states.find((f) => f.key === 'obd_bike_health')).toMatchObject({ enabled: false, source: 'default' });
+    expect(states.find((f) => f.key === 'obd_bike_health')).toMatchObject({ enabled: true, source: 'local_override' });
 
     const db = createTestDb();
     await migrate(db);

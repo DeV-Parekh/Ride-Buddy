@@ -6,9 +6,11 @@ import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.os.StatFs
+import android.net.Uri
 import app.ridebuddy.core.WireJson
 import app.ridebuddy.core.analysis.StyleAggregator
 import app.ridebuddy.core.math.IsoTime
+import app.ridebuddy.engine.crash.CrashAlarmEffects
 import app.ridebuddy.engine.export.DebugBundleExporter
 import app.ridebuddy.engine.ipc.EngineClient
 import app.ridebuddy.engine.ipc.Ipc
@@ -18,6 +20,7 @@ import app.ridebuddy.engine.logic.ErrorCode
 import app.ridebuddy.engine.logic.FeatureFlags
 import app.ridebuddy.engine.logic.J
 import app.ridebuddy.engine.logic.SameRoadCall
+import app.ridebuddy.engine.logic.SosConfig
 import app.ridebuddy.engine.logic.Severity
 import app.ridebuddy.engine.logic.StartRideOptions
 import app.ridebuddy.engine.logic.StorageBudget
@@ -32,6 +35,7 @@ import app.ridebuddy.engine.record.AtomicFile
 import app.ridebuddy.engine.record.EngineFiles
 import app.ridebuddy.engine.record.JournalState
 import app.ridebuddy.engine.record.RideStore
+import app.ridebuddy.engine.record.SosStore
 import app.ridebuddy.engine.session.RideRecovery
 import expo.modules.interfaces.permissions.PermissionsResponse
 import expo.modules.interfaces.permissions.PermissionsStatus
@@ -53,6 +57,7 @@ import java.io.File
  */
 class RideEngineModule : Module() {
     private var client: EngineClient? = null
+    private var testPrompter: app.ridebuddy.engine.voice.VoicePrompter? = null
 
     private val context: Context
         get() = appContext.reactContext ?: throw CodedException(ErrorCode.ENGINE_UNAVAILABLE.name, "React context not available", null)
@@ -108,6 +113,7 @@ class RideEngineModule : Module() {
         "backgroundLocation" -> arrayOf(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
         "notifications" -> if (Build.VERSION.SDK_INT >= 33) arrayOf("android.permission.POST_NOTIFICATIONS") else emptyArray()
         "bluetooth" -> if (Build.VERSION.SDK_INT >= 31) arrayOf("android.permission.BLUETOOTH_SCAN", "android.permission.BLUETOOTH_CONNECT") else emptyArray()
+        "sms" -> arrayOf(Manifest.permission.SEND_SMS) // crash SOS (engine.md §15); never asked unless the rider taps it
         else -> throw EngineException(ErrorCode.INVALID_ARGUMENT, "unknown permission kind $kind")
     }
 
@@ -154,13 +160,15 @@ class RideEngineModule : Module() {
     override fun definition() = ModuleDefinition {
         Name("RideEngine")
 
-        Events(Ipc.EVENT_LIVE, Ipc.EVENT_STATE, Ipc.EVENT_WARNING, Ipc.EVENT_FINISHED, Ipc.EVENT_OBD)
+        Events(Ipc.EVENT_LIVE, Ipc.EVENT_STATE, Ipc.EVENT_WARNING, Ipc.EVENT_FINISHED, Ipc.EVENT_OBD, Ipc.EVENT_CRASH)
 
         // Live metrics flow only while JS listens (PHASE2_PLAN §1.3); the other events need the binding anyway.
         OnStartObserving(Ipc.EVENT_LIVE) { client().setLive(true) }
         OnStopObserving(Ipc.EVENT_LIVE) { client?.setLive(false) }
 
         OnDestroy {
+            testPrompter?.shutdown()
+            testPrompter = null
             client?.close() // unbind only: a recording keeps running
             client = null
         }
@@ -316,6 +324,43 @@ class RideEngineModule : Module() {
             guard { withContext(Dispatchers.Default) { SameRoadCall.compare(currentJson, previousJsons) } }
         }
 
+        // Feature A5 (CONTRACTS §5.7): replays a finished drill ride read-only in this process, off the JS thread.
+        AsyncFunction("analyzeBrakingDrill") Coroutine { id: String, optionsJson: String ->
+            guard { withContext(Dispatchers.Default) { app.ridebuddy.engine.drill.BrakingDrillCall.analyze(store, rideId(id), optionsJson) } }
+        }
+
+        // Feature A6 (engine.md §17): break-reminder and voice settings for the service (re-read every 30 s mid-ride).
+        AsyncFunction("setVoiceSettings") Coroutine { settingsJson: String ->
+            guard {
+                val v = try {
+                    app.ridebuddy.engine.voice.VoiceSettings.fromJson(J.parseObject(settingsJson))
+                } catch (e: IllegalArgumentException) {
+                    throw EngineException(ErrorCode.INVALID_ARGUMENT, e.message ?: "bad voice settings", cause = e)
+                }
+                withContext(Dispatchers.IO) { app.ridebuddy.engine.voice.VoicePrompter.writeSettings(files.dir, v) }
+                v.toJson().toString()
+            }
+        }
+
+        AsyncFunction("getVoiceSettings") Coroutine { ->
+            guard { withContext(Dispatchers.IO) { app.ridebuddy.engine.voice.VoicePrompter.readSettings(files.dir).toJson().toString() } }
+        }
+
+        // Plays one break prompt now with the given settings (same checks and audio focus as during a ride).
+        AsyncFunction("testVoicePrompt") Coroutine { settingsJson: String ->
+            guard {
+                val v = try {
+                    app.ridebuddy.engine.voice.VoiceSettings.fromJson(J.parseObject(settingsJson))
+                } catch (e: IllegalArgumentException) {
+                    throw EngineException(ErrorCode.INVALID_ARGUMENT, e.message ?: "bad voice settings", cause = e)
+                }
+                val outcome = CompletableDeferred<String>()
+                val prompter = testPrompter ?: app.ridebuddy.engine.voice.VoicePrompter(context, files.dir, "test", { it.run() }) { _, _ -> }.also { testPrompter = it }
+                prompter.test(v) { outcome.complete(it) }
+                J.obj("outcome" to (kotlinx.coroutines.withTimeoutOrNull(8_000) { outcome.await() } ?: "TTS_UNAVAILABLE")).toString()
+            }
+        }
+
         AsyncFunction("listRawRides") Coroutine { -> guard { J.arr(store.rawRideInfos()).toString() } }
 
         AsyncFunction("exportDebugBundle") Coroutine { id: String, notes: String, includeRaw: Boolean ->
@@ -379,6 +424,100 @@ class RideEngineModule : Module() {
                 } else {
                     client().request(Ipc.OP_OBD_STATUS) ?: throw EngineException(ErrorCode.INTERNAL, "no OBD status")
                 }
+            }
+        }
+
+        AsyncFunction("obdGetLive") Coroutine { ->
+            guard {
+                obdEnabledOrThrow()
+                client().request(Ipc.OP_OBD_LIVE) ?: throw EngineException(ErrorCode.INTERNAL, "no OBD snapshot")
+            }
+        }
+
+        // ---- crash alarm + SOS (flag crash_detection; research engine.md §15). Additive, 2026-11-04.
+
+        AsyncFunction("setEmergencyContacts") Coroutine { configJson: String ->
+            guard {
+                val c = SosConfig.fromJson(J.parseObject(configJson), System.currentTimeMillis())
+                SosStore(root).write(c)
+                c.toJson().toString()
+            }
+        }
+
+        AsyncFunction("getEmergencyContacts") Coroutine { -> guard { SosStore(root).read().toJson().toString() } }
+
+        AsyncFunction("getCrashAlarmStatus") Coroutine { ->
+            guard {
+                val ctx = context
+                val sos = SosStore(root).read()
+                val vol = CrashAlarmEffects.alarmVolumeOf(ctx)
+                val nm = ctx.getSystemService(android.app.NotificationManager::class.java)
+                val pm = ctx.packageManager
+                val telephony = if (Build.VERSION.SDK_INT >= 33) pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_TELEPHONY_MESSAGING)
+                else pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_TELEPHONY)
+                val alarm = if (client?.isConnected == true) client?.request(Ipc.OP_CRASH_STATE)?.let { J.parseObject(it) } else null
+                J.obj(
+                    "setup" to J.obj(
+                        "smsPermission" to permissionStatus("sms", false),
+                        "telephony" to telephony,
+                        "fullScreenIntent" to CrashAlarmEffects.canUseFullScreenIntent(ctx),
+                        "notifications" to (nm?.areNotificationsEnabled() ?: false),
+                        "alarmChannelEnabled" to CrashAlarmEffects.channelEnabled(ctx),
+                        "alarmVolume" to vol["volume"],
+                        "alarmVolumeMax" to vol["max"],
+                        "sdkInt" to Build.VERSION.SDK_INT,
+                        "contacts" to sos.contacts.size,
+                        "consentGranted" to sos.consentGranted,
+                        "crashDetectionFlag" to files.readSettings().flags.crashDetection,
+                    ),
+                    "alarm" to alarm,
+                ).toString()
+            }
+        }
+
+        AsyncFunction("testCrashAlarm") Coroutine { ->
+            guard {
+                requireVisible()
+                CrashAlarmEffects.ensureChannel(context)
+                client().request(Ipc.OP_CRASH_TEST) ?: throw EngineException(ErrorCode.INTERNAL, "no alarm state")
+            }
+        }
+
+        AsyncFunction("crashAlarmOk") Coroutine { ->
+            guard {
+                if (client?.isConnected == true || mayBeActive()) client().request(Ipc.OP_CRASH_OK)
+                Unit
+            }
+        }
+
+        AsyncFunction("openCrashAlarmSettings") Coroutine { target: String ->
+            guard {
+                val ctx = context
+                val pkg = Uri.fromParts("package", ctx.packageName, null)
+                val i = when (target) {
+                    "FULL_SCREEN_INTENT" -> if (Build.VERSION.SDK_INT >= 34) Intent(android.provider.Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, pkg) else null
+                    "ALARM_CHANNEL" -> {
+                        CrashAlarmEffects.ensureChannel(ctx)
+                        Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                            .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, ctx.packageName)
+                            .putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, CrashAlarmEffects.CHANNEL)
+                    }
+                    "APP_DETAILS" -> Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkg)
+                    else -> throw EngineException(ErrorCode.INVALID_ARGUMENT, "unknown crash alarm settings target $target")
+                }
+                val launcher = appContext.currentActivity
+                var opened = false
+                for (intent in listOfNotNull(i, Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkg))) {
+                    if (launcher == null) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    try {
+                        (launcher ?: ctx).startActivity(intent)
+                        opened = true
+                        break
+                    } catch (e: Exception) {
+                        // try the app details page next
+                    }
+                }
+                opened
             }
         }
 

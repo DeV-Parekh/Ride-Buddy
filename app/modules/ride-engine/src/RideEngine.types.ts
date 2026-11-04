@@ -5,6 +5,16 @@
  * nullable (engine_disconnected), and `details.cleared` on the clear edge of a condition warning.
  */
 import type { Corner, LiveMetrics, Placement, RideResult, RideSummary, RidingStyleProfile, SameRoadResult } from './contracts';
+import type { BrakingDrillOptions, BrakingDrillResult, VoiceSettings, VoiceTestOutcome } from './DrillVoice.types';
+import type {
+  CrashAlarmSettingsTarget,
+  CrashAlarmState,
+  CrashAlarmStatus,
+  EmergencyContactsConfig,
+  ObdLiveSnapshot,
+} from './SafetyEngine.types';
+
+export type * from './SafetyEngine.types';
 
 
 export type EngineState = 'IDLE' | 'STARTING' | 'RECORDING' | 'PAUSED' | 'STOPPING' | 'FINALIZING' | 'RECOVERING';
@@ -34,7 +44,8 @@ export interface Capabilities {
   coreVersion: string;
 }
 
-export type PermissionKind = 'location' | 'backgroundLocation' | 'notifications' | 'bluetooth';
+/** `sms` (SEND_SMS, crash SOS; 2026-11-04) is only requested from the Emergency contacts screen. */
+export type PermissionKind = 'location' | 'backgroundLocation' | 'notifications' | 'bluetooth' | 'sms';
 /** `blocked` = "don't ask again": only the app settings screen can change it. */
 export type PermissionStatus = 'granted' | 'denied' | 'blocked' | 'undetermined';
 
@@ -246,6 +257,8 @@ export interface RideEngineEvents {
   onWarning: WarningEvent;
   onRideFinished: { rideId: string };
   onObdStatus: ObdStatus;
+  /** Crash alarm state changes (flag `crash_detection` or a test; 2026-11-04). */
+  onCrashAlarm: CrashAlarmState;
 }
 
 export type RideEngineEventName = keyof RideEngineEvents;
@@ -312,6 +325,26 @@ export interface RideEngineApi {
   obdDisconnect(): Promise<void>;
   obdGetStatus(): Promise<ObdStatus>;
   obdReadDtcs(): Promise<{ stored: string[]; pending: string[] }>;
+  /** The newest values (and the adapter voltage) for the Bike Health screen, in or out of a ride (engine.md §16). */
+  obdGetLive(): Promise<ObdLiveSnapshot>;
+
+  // Crash alarm + SOS (flag `crash_detection`, off by default; engine.md §15; additive 2026-11-04)
+  /** Validates and stores the contacts + consent (d) in the engine (INVALID_ARGUMENT with `details.field`). */
+  setEmergencyContacts(config: EmergencyContactsConfig): Promise<EmergencyContactsConfig>;
+  getEmergencyContacts(): Promise<EmergencyContactsConfig>;
+  getCrashAlarmStatus(): Promise<CrashAlarmStatus>;
+  /** Runs the whole alarm (30 s, sound, screen) without sending; only while the app is visible. */
+  testCrashAlarm(): Promise<CrashAlarmState>;
+  /** "I'm OK" from the app (the alarm screen and notification have their own). */
+  crashAlarmOk(): Promise<void>;
+  /** Opens the system page for the full-screen permission, the alarm channel or the app; false if nothing opened. */
+  openCrashAlarmSettings(target: CrashAlarmSettingsTarget): Promise<boolean>;
+
+  // Braking drills (A5) and break/voice prompts (A6) — additive 2026-11-04; DrillVoice.types.ts, CONTRACTS §5.7
+  analyzeBrakingDrill(rideId: string, options: BrakingDrillOptions): Promise<BrakingDrillResult>;
+  setVoiceSettings(settings: VoiceSettings): Promise<VoiceSettings>;
+  getVoiceSettings(): Promise<VoiceSettings>;
+  testVoicePrompt(settings: VoiceSettings): Promise<{ outcome: VoiceTestOutcome }>;
 
   // events
   addListener<E extends RideEngineEventName>(event: E, cb: (p: RideEngineEvents[E]) => void): Subscription;

@@ -96,6 +96,9 @@ class ObdClient(private val link: ElmLink, private val log: (String) -> Unit = {
         return out
     }
 
+    /** The adapter's own voltage reading at the OBD socket (`ATRV`, ≈ battery voltage), or null. */
+    fun readAdapterVoltage(): Double? = send("ATRV").lines.firstOrNull()?.trim()?.removeSuffix("V")?.toDoubleOrNull()
+
     /** Stored (Mode 03) and pending (Mode 07) trouble codes of the engine ECU. */
     fun readDtcs(): Pair<List<String>, List<String>> {
         val i = info ?: obdError(ErrorCode.OBD_NOT_CONNECTED, "adapter not initialized")

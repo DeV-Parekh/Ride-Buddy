@@ -22,6 +22,8 @@ val purePackages = listOf(
     "app/ridebuddy/engine/record/**",
     "app/ridebuddy/engine/session/**",
     "app/ridebuddy/engine/obd/*.kt",
+    "app/ridebuddy/engine/drill/**",
+    "app/ridebuddy/engine/voice/VoicePolicy.kt",
 )
 val expoFiles = listOf("app/ridebuddy/engine/RideEngineModule.kt")
 

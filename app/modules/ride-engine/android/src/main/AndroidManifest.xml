@@ -20,12 +20,19 @@
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+    <!-- Crash alarm + SOS (flag crash_detection, off by default; research engine.md §15). SEND_SMS is asked for only
+         from Settings → Emergency contacts; USE_FULL_SCREEN_INTENT shows the alarm over the lock screen (Android 14+:
+         the user may have to allow it, the app checks canUseFullScreenIntent). -->
+    <uses-permission android:name="android.permission.SEND_SMS" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <uses-permission android:name="android.permission.VIBRATE" />
 
     <!-- Never filter friends' phones out on install. -->
     <uses-feature android:name="android.hardware.location.gps" android:required="false" />
     <uses-feature android:name="android.hardware.sensor.gyroscope" android:required="false" />
     <uses-feature android:name="android.hardware.sensor.accelerometer" android:required="false" />
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
+    <uses-feature android:name="android.hardware.telephony" android:required="false" />
 
     <!-- OEM battery/autostart screens the battery guide may open (research §2.2). -->
     <queries>
@@ -40,6 +47,10 @@
         <package android:name="com.vivo.permissionmanager" />
         <package android:name="com.iqoo.secure" />
         <package android:name="com.vivo.abe" />
+        <!-- Text-to-speech engines for spoken break prompts (feature A6; package visibility on Android 11+). -->
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
     </queries>
 
     <application>
@@ -49,6 +60,20 @@
             android:exported="false"
             android:foregroundServiceType="location|connectedDevice"
             android:process=":engine" />
+
+        <!-- The crash alarm screen: same process as the recorder (works while the UI process is dead), over the lock
+             screen, its own task so it never brings the React Native screens forward. -->
+        <activity
+            android:name="app.ridebuddy.engine.crash.CrashAlarmActivity"
+            android:exported="false"
+            android:process=":engine"
+            android:taskAffinity="${applicationId}.crashalarm"
+            android:launchMode="singleTask"
+            android:excludeFromRecents="true"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:screenOrientation="portrait"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
 
         <!-- Debug bundle sharing (cache files only, read-only; access via the share intent's URI grant). -->
         <provider

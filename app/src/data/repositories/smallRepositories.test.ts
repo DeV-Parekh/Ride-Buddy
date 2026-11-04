@@ -93,7 +93,12 @@ describe('feature flags', () => {
     expect(withDev.find((f) => f.key === 'obd_bike_health')).toMatchObject({ enabled: true, source: 'local_override' });
     expect(withDev.find((f) => f.key === 'crash_detection')).toMatchObject({ enabled: false, source: 'default' });
     expect(withDev.find((f) => f.key === 'style_insights')).toMatchObject({ enabled: false, source: 'remote' });
-    expect(resolveFlags(rows, false).find((f) => f.key === 'obd_bike_health')).toMatchObject({ enabled: false, source: 'default' });
+    // 2026-11-04: obd_bike_health and crash_detection are experimental rider toggles (no developer mode needed),
+    // and a remote value still never turns crash_detection on.
+    expect(resolveFlags(rows, false).find((f) => f.key === 'obd_bike_health')).toMatchObject({ enabled: true, source: 'local_override' });
+    expect(resolveFlags(rows, false).find((f) => f.key === 'crash_detection')).toMatchObject({ enabled: false, source: 'default' });
+    const local = resolveFlags([{ key: 'crash_detection', enabled: 1, source: 'local_override' as const }], false);
+    expect(local.find((f) => f.key === 'crash_detection')).toMatchObject({ enabled: true, source: 'local_override' });
   });
 
   it('seeds defaults and applies the developer override for obd_bike_health only', async () => {
@@ -108,7 +113,11 @@ describe('feature flags', () => {
     expect(flags.isOn('obd_bike_health')).toBe(true);
     await flags.setLocalOverride('obd_bike_health', null);
     expect(flags.isOn('obd_bike_health')).toBe(false);
-    await expect(flags.setLocalOverride('crash_detection' as 'obd_bike_health', true)).rejects.toThrow('cannot be overridden');
+    await flags.setLocalOverride('crash_detection', true);
+    expect(flags.isOn('crash_detection')).toBe(true);
+    await flags.setLocalOverride('crash_detection', null);
+    expect(flags.isOn('crash_detection')).toBe(false);
+    await expect(flags.setLocalOverride('style_insights' as 'obd_bike_health', true)).rejects.toThrow('cannot be overridden');
     db.close();
   });
 });

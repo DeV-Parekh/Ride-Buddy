@@ -25,6 +25,8 @@ import {
   warningEventSchema,
 } from './engineSchemas';
 import { EngineError, toEngineError } from './errors';
+import { crashAlarmStateSchema, crashAlarmStatusSchema, emergencyContactsConfigSchema, obdLiveSnapshotSchema } from './safetySchemas';
+import { brakingDrillResultSchema, voiceSettingsSchema, voiceTestResultSchema } from './drillVoiceSchemas';
 import { loadNativeModule, type NativeRideEngineModule } from './native';
 import type {
   BikeGeometry,
@@ -104,6 +106,7 @@ const EVENT_SCHEMAS: { [E in RideEngineEventName]: z.ZodType<RideEngineEvents[E]
   onWarning: warningEventSchema,
   onRideFinished: rideFinishedSchema,
   onObdStatus: obdStatusSchema,
+  onCrashAlarm: crashAlarmStateSchema,
 };
 
 /**
@@ -223,6 +226,21 @@ export function createRideEngine(
     obdDisconnect: () => nothing('obdDisconnect', () => native.obdDisconnect()),
     obdGetStatus: () => json('obdGetStatus', obdStatusSchema, () => native.obdGetStatus()),
     obdReadDtcs: () => json('obdReadDtcs', dtcsSchema, () => native.obdReadDtcs()),
+    obdGetLive: () => json('obdGetLive', obdLiveSnapshotSchema, () => native.obdGetLive()),
+
+    setEmergencyContacts: (config) =>
+      json('setEmergencyContacts', emergencyContactsConfigSchema, () => native.setEmergencyContacts(JSON.stringify(config))),
+    getEmergencyContacts: () => json('getEmergencyContacts', emergencyContactsConfigSchema, () => native.getEmergencyContacts()),
+    getCrashAlarmStatus: () => json('getCrashAlarmStatus', crashAlarmStatusSchema, () => native.getCrashAlarmStatus()),
+    testCrashAlarm: () => json('testCrashAlarm', crashAlarmStateSchema, () => native.testCrashAlarm()),
+    crashAlarmOk: () => nothing('crashAlarmOk', () => native.crashAlarmOk()),
+    openCrashAlarmSettings: (target) => call('openCrashAlarmSettings', () => native.openCrashAlarmSettings(target)),
+
+    analyzeBrakingDrill: (rideId, options) =>
+      json('analyzeBrakingDrill', brakingDrillResultSchema, () => native.analyzeBrakingDrill(rideId, JSON.stringify(options))),
+    setVoiceSettings: (settings) => json('setVoiceSettings', voiceSettingsSchema, () => native.setVoiceSettings(JSON.stringify(settings))),
+    getVoiceSettings: () => json('getVoiceSettings', voiceSettingsSchema, () => native.getVoiceSettings()),
+    testVoicePrompt: (settings) => json('testVoicePrompt', voiceTestResultSchema, () => native.testVoicePrompt(JSON.stringify(settings))),
 
     addListener<E extends RideEngineEventName>(event: E, cb: (p: RideEngineEvents[E]) => void): Subscription {
       const schema = EVENT_SCHEMAS[event];
@@ -286,6 +304,17 @@ export function unavailableRideEngine(): RideEngineApi {
     obdGetStatus: () =>
       Promise.resolve({ state: 'DISABLED', adapter: null, protocol: null, supportedSignals: [], lastError: null }),
     obdReadDtcs: reject,
+    obdGetLive: reject,
+    setEmergencyContacts: reject,
+    getEmergencyContacts: reject,
+    getCrashAlarmStatus: reject,
+    testCrashAlarm: reject,
+    crashAlarmOk: () => Promise.resolve(),
+    openCrashAlarmSettings: () => Promise.resolve(false),
+    analyzeBrakingDrill: reject,
+    setVoiceSettings: reject,
+    getVoiceSettings: reject,
+    testVoicePrompt: reject,
     addListener: () => ({ remove: () => undefined }),
   };
 }

@@ -217,6 +217,6 @@ class BleElmTransport(private val context: Context, private val address: String,
         private val GENERIC_SERVICES = setOf(u16(0x1800), u16(0x1801), u16(0x180A), u16(0x180F))
 
         /** Name patterns of OBD adapters (many do not advertise their service UUID). */
-        val NAME_PATTERNS = listOf("OBD", "OBDII", "V-LINK", "VGATE", "IOS-VLINK", "OBDLINK", "VEEPEAK", "ELM327")
+        val NAME_PATTERNS = listOf("OBD", "OBDII", "V-LINK", "VLINK", "VGATE", "IOS-VLINK", "OBDLINK", "VEEPEAK", "ELM327", "KONNWEI", "VIECAR")
     }
 }

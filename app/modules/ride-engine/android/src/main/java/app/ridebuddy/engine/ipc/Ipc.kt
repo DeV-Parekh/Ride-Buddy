@@ -37,6 +37,12 @@ object Ipc {
     const val OP_OBD_STATUS = "obdStatus"
     const val OP_OBD_DTCS = "obdDtcs"
 
+    // Crash alarm and OBD live snapshot (2026-11-04, additive; research engine.md §15–§16)
+    const val OP_CRASH_TEST = "crashTest"
+    const val OP_CRASH_OK = "crashOk"
+    const val OP_CRASH_STATE = "crashState"
+    const val OP_OBD_LIVE = "obdLive"
+
     // Bundle keys
     const val KEY_ID = "id"
     const val KEY_OP = "op"
@@ -57,6 +63,8 @@ object Ipc {
     const val ACTION_REFRESH = "app.ridebuddy.engine.action.REFRESH"
     const val ACTION_NOTIF_PAUSE = "app.ridebuddy.engine.action.NOTIF_PAUSE"
     const val ACTION_NOTIF_RESUME = "app.ridebuddy.engine.action.NOTIF_RESUME"
+    /** "I'm OK" on the crash alarm notification. */
+    const val ACTION_CRASH_OK = "app.ridebuddy.engine.action.CRASH_OK"
     const val EXTRA_REQUEST_ID = "app.ridebuddy.engine.extra.REQUEST_ID"
     const val EXTRA_OPTIONS = "app.ridebuddy.engine.extra.OPTIONS"
     const val EXTRA_RIDE_ID = "app.ridebuddy.engine.extra.RIDE_ID"
@@ -67,6 +75,7 @@ object Ipc {
     const val EVENT_WARNING = "onWarning"
     const val EVENT_FINISHED = "onRideFinished"
     const val EVENT_OBD = "onObdStatus"
+    const val EVENT_CRASH = "onCrashAlarm"
 
     /** Reply timeouts (research §5.2): 10 s, 120 s for analysis (a 3 h ride finishes in < 10 s on target phones). */
     const val TIMEOUT_MS = 10_000L

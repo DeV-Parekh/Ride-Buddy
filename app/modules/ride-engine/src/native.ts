@@ -5,7 +5,7 @@ export interface NativeEvent {
   json: string;
 }
 
-export type NativeEventName = 'onLiveMetrics' | 'onRideState' | 'onWarning' | 'onRideFinished' | 'onObdStatus';
+export type NativeEventName = 'onLiveMetrics' | 'onRideState' | 'onWarning' | 'onRideFinished' | 'onObdStatus' | 'onCrashAlarm';
 
 /**
  * The Kotlin module `RideEngine` (android/.../RideEngineModule.kt) as JS sees it: every function is async and returns
@@ -55,6 +55,21 @@ export interface NativeRideEngineModule {
   obdDisconnect(): Promise<void>;
   obdGetStatus(): Promise<string>;
   obdReadDtcs(): Promise<string>;
+  obdGetLive(): Promise<string>;
+
+  // crash alarm + SOS (2026-11-04): JSON strings as everywhere else
+  setEmergencyContacts(configJson: string): Promise<string>;
+  getEmergencyContacts(): Promise<string>;
+  getCrashAlarmStatus(): Promise<string>;
+  testCrashAlarm(): Promise<string>;
+  crashAlarmOk(): Promise<void>;
+  openCrashAlarmSettings(target: string): Promise<boolean>;
+
+  // braking drills + break/voice prompts (2026-11-04)
+  analyzeBrakingDrill(rideId: string, optionsJson: string): Promise<string>;
+  setVoiceSettings(settingsJson: string): Promise<string>;
+  getVoiceSettings(): Promise<string>;
+  testVoicePrompt(settingsJson: string): Promise<string>;
 
   addListener(eventName: NativeEventName, listener: (event: NativeEvent) => void): { remove(): void };
 }

@@ -1,5 +1,8 @@
 package app.ridebuddy.core
 
+import app.ridebuddy.core.analysis.BrakingDrill
+import app.ridebuddy.core.analysis.BrakingDrillOptions
+import app.ridebuddy.core.analysis.BrakingDrillResult
 import app.ridebuddy.core.analysis.SameRoad
 import app.ridebuddy.core.analysis.SameRoadResult
 import app.ridebuddy.core.model.Corner
@@ -60,6 +63,18 @@ object WireJson {
         val corners = o["corners"]?.let { RideJson.decodeFromJsonElement(ListSerializer(Corner.serializer()), it) } ?: emptyList()
         return SameRoad.rideOf(summary, corners)
     }
+
+    /**
+     * Braking drill (feature A5, CONTRACTS §5.7): [optionsJson] is a [BrakingDrillOptions] object (unknown keys
+     * ignored); [processor] must be finished. Returns the [BrakingDrillResult] JSON. Throws `SerializationException` /
+     * `IllegalArgumentException` for bad options.
+     */
+    fun analyzeBrakingDrill(processor: RideProcessor, optionsJson: String): String {
+        val options = RideJson.decodeFromString(BrakingDrillOptions.serializer(), optionsJson)
+        return encodeBrakingDrill(BrakingDrill.analyze(processor, options))
+    }
+
+    fun encodeBrakingDrill(r: BrakingDrillResult): String = RideJson.encodeToString(BrakingDrillResult.serializer(), r)
 
     const val RIDE_RESULT_SCHEMA_VERSION = 1
 }

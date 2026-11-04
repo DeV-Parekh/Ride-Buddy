@@ -24,9 +24,12 @@ export default function SettingsScreen() {
       { title: 'Phone placement', subtitle: s ? (s.defaultPlacement === 'AUTO' ? 'Detect automatically' : PLACEMENT_LABELS[s.defaultPlacement]) : undefined, icon: 'cellphone-arrow-down', href: '/settings/placement', testID: 'settings-placement' },
       { title: 'Bikes', subtitle: def ? bikeLabel(def) : 'No bike yet', icon: 'motorbike', href: '/settings/bikes', testID: 'settings-bikes' },
       { title: 'Live screen & display', subtitle: 'Sunlight mode, screen on, haptics', icon: 'monitor-dashboard', href: '/settings/display', testID: 'settings-display' },
+      { title: 'Breaks & voice prompts', subtitle: 'Break reminder, spoken prompts in the pocket', icon: 'coffee-outline', href: '/settings/breaks', testID: 'settings-breaks' },
     ],
     [
       { title: 'Recording reliability', subtitle: 'Battery guide, self-check, background GPS', icon: 'battery-heart-variant', href: '/settings/battery', testID: 'settings-battery' },
+      { title: 'Emergency & crash alarm', subtitle: 'Contacts, consent, test the alarm (experimental)', icon: 'alarm-light', href: '/settings/emergency', testID: 'settings-emergency' },
+      { title: 'Bike Health (OBD)', subtitle: 'Adapter, engine data, fault codes (experimental)', icon: 'engine', href: '/settings/bike-health', testID: 'settings-bike-health' },
       { title: 'Privacy & data', subtitle: 'Consents, export, delete everything', icon: 'shield-account', href: '/settings/privacy', testID: 'settings-privacy' },
       { title: 'Debug recordings', subtitle: 'Raw files, diagnostics, storage', icon: 'bug', href: '/settings/debug', testID: 'settings-debug' },
       { title: 'Feature flags', subtitle: 'What is on, off and coming soon', icon: 'flag-variant', href: '/settings/flags', testID: 'settings-flags' },

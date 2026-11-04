@@ -770,3 +770,60 @@ JSI transfer for 50 long rides (expected a few MB; measure before turning `match
 Commands (in `app/`): `npm run typecheck` → exit 0; `npm run lint` → exit 0; `npx jest --ci` → 30 suites, 271 tests passed
 (baseline before this work: 26 suites, 237 tests).
 
+## 16. Crash alarm screens and Bike Health (flags `crash_detection`, `obd_bike_health`, 2026-11-04)
+
+Both features stay **off by default**; Settings → Feature flags now lets the rider switch them on locally for testing
+after an "experimental" warning dialog (`EXPERIMENTAL_TOGGLES` in `data/flags.ts`; remote values still never turn
+`crash_detection` on). Switching sends `setFeatureFlags` to the engine at once; crash detection applies from the next ride.
+
+### 16.1 Emergency & crash alarm (`features/crash/`, Settings → Emergency & crash alarm)
+
+- Contacts (≤ 5, name + phone, validated exactly like the engine: optional `+`, 7–15 digits) and an optional rider name
+  live in `app_meta` (`emergency_contacts_v1`): on this phone only, included in "Export my data", removed by "Delete all
+  data" (which also clears the engine's copy). No migration was needed.
+- Consent (d) of ARCHITECTURE §6 is a separate, append-only `consents` row (`crash_detection`) with its own notice
+  (`SOS_NOTICE_VERSION`, SHA-256 of `SOS_NOTICE_TEXT`); withdrawing is as easy as giving. Only a consent for the current
+  notice version reaches the engine (`consentGranted`), and the engine arms nothing without it.
+- "What happens on this phone" is computed from the engine's `getCrashAlarmStatus` (SMS permission, telephony, full-screen
+  permission, notification channel, alarm volume) and says plainly whether the SOS is sent automatically or the SMS app
+  opens for someone to press Send (engine.md §15.3). Buttons open the SMS prompt (with the Android 13+ "Allow restricted
+  settings" hint when it is refused), the full-screen-intent page and the alarm channel.
+- "Test the alarm" runs the engine's full flow (30 s, sound, vibration, lock-screen activity) and ends with the SMS that
+  *would* have been sent; nothing is sent. The engine refuses a test while a real alarm runs.
+
+### 16.2 Bike Health (`features/obd/`, Settings → Bike Health)
+
+- Pairing: Bluetooth permission (Android 12+ `BLUETOOTH_SCAN` with `neverForLocation` + `BLUETOOTH_CONNECT`, via
+  `requestPermission('bluetooth')`; blocked → app settings), 8 s BLE scan filtered by adapter names, tap to connect
+  (ELM init with K-line fallbacks can take ≈ 40 s). Errors are mapped to plain causes (Bluetooth off, no ECU answer: cable /
+  ignition, timeout).
+- Live data at 2 Hz from `obdGetLive` (also during a ride) shows **only the signals in the bike's Mode 01 bitmaps**, the
+  rest listed as "Not supported by this bike"; stale values are "—". The riding screen gets one fixed line (RPM, coolant,
+  ECU volts, MIL) only when `LiveMetrics.obd` is present (`ObdLiveStrip`), so nothing changes for riders without an
+  adapter (the strip subscribes itself; the live-screen render budget is unchanged: `livePerf.perf.test` passes).
+- Gear (`gear.ts`): k = rpm / road speed is constant per gear with the clutch engaged; steady samples (consecutive k
+  within 3 %, ≥ 3 m/s, ≥ 1,000 rpm) feed a 1.5 % log-bin histogram, peaks ≥ 12 samples and ≥ 6 % apart are gears (largest
+  k = 1st). No gear (null) when stopped, shifting, clutch in or unmatched (> 4 %). The number is the position among gears
+  **seen so far** and the screen says "may be low until every gear has been used"; confidence `low` with < 4 learned
+  gears, ≤ `medium` with GPS speed (≈ 1 s lag vs RPM), `high` only with the bike's speed PID, ≥ 4 gears and ≤ 2 % match.
+  Learned ratios persist per bike in `app_meta`. Simulated 5-speed test: ratios within 2 %, gear 3 `high` with bike
+  speed, `medium` with GPS, null between gears; with only 3rd/4th seen it honestly reports "2 of 2 seen, low".
+- Fault codes (Mode 03 stored + Mode 07 pending, read-only, never cleared). Classification by SAE J2012 structure:
+  P0/P2/P34–P3F, C0/B0/U0 generic; P1, P30–P33, C1/C2/B1/B2/U1/U2 **manufacturer code** ("ask your service centre");
+  C3/B3/U3 reserved. Plain-language texts are bundled for the **3,705 generic P0xxx codes** from obdex
+  (https://github.com/foerbsnavi/OBDex, data CC0-1.0, file `data/generic/P0xxx_enriched.yaml`, commit
+  `1cfa1e1d1d17ad395791b5b3288bf9d3bc0bbdf4`, fetched 2026-11-04; each entry cites SAE J2012 and regulatory/OEM sources):
+  title, first sentence(s) of the description (≤ ≈ 260 chars), up to 3 likely causes, limp-mode flag
+  (`features/obd/data/dtcP0.json`, 1.5 MB, loaded on first use; rebuilt by `data/extract_dtc.py`). The screen notes that
+  these texts are written for OBD-II vehicles in general (mostly cars). Each read is kept per bike in `app_meta` (≤ 30).
+- Trends per bike use what each ride already stores (`RideSummary.obd`: coolant max, ECU-voltage min, codes seen) and
+  compare the last ride only with **this bike's own** history (≥ 5 earlier rides; coolant ≥ 8 °C above its median; ECU
+  voltage < 11.8 V), never with other bikes.
+
+### 16.3 Tests
+
+`features/crash/emergency.test.ts` (phone rules = engine's, app_meta export/wipe, consent version gating, withdrawal,
+plain-fake no-op, honest checklist), `features/obd/obd.test.ts` (code families, P0 texts, gear learning, trend query and
+notes), `features/__tests__/safetyScreens.test.tsx` (Emergency flow incl. test alarm, the warned experimental toggle,
+Bike Health off state, scan → connect → only-supported values → codes with manufacturer marking, no clear call),
+`modules/ride-engine/src/__tests__/safety.test.ts` (wrapper decode, event validation, rejections, unavailable engine).

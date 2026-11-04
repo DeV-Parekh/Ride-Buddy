@@ -15,6 +15,7 @@ import app.ridebuddy.engine.logic.EngineException
 import app.ridebuddy.engine.logic.ErrorCode
 import app.ridebuddy.engine.logic.J
 import app.ridebuddy.engine.obd.ObdClient
+import app.ridebuddy.engine.obd.ObdLiveSnapshot
 import app.ridebuddy.engine.obd.ObdPoller
 import app.ridebuddy.engine.obd.ObdSessionInfo
 import kotlinx.serialization.json.JsonObject
@@ -48,6 +49,10 @@ class ObdManager(
 
     @Volatile
     private var polling = false
+
+    /** Newest values for `obdGetLive` (the Bike Health screen outside a ride; research engine.md §16). */
+    private val live = ObdLiveSnapshot()
+    private var lastVoltsMs = 0L
 
     private fun checkEnabled() {
         if (!enabled()) throw EngineException(ErrorCode.FEATURE_DISABLED, "Bike Health is not enabled")
@@ -115,6 +120,9 @@ class ObdManager(
             set(State.INITIALIZING)
             val c = ObdClient(t, log)
             info = c.initialize()
+            live.clear()
+            live.onAdapterVoltage(info?.batteryVoltage, SystemClock.elapsedRealtime())
+            lastVoltsMs = SystemClock.elapsedRealtime()
             client = c
             set(State.POLLING)
             startPolling(c, info!!)
@@ -141,7 +149,14 @@ class ObdManager(
                         for (pid in due) {
                             val v = values[pid]
                             poller.onResult(pid, v != null, now)
-                            v?.forEach { (signal, value) -> onSample(ObdSample(t, signal, value)) }
+                            v?.forEach { (signal, value) ->
+                                live.onSample(signal, value, now)
+                                onSample(ObdSample(t, signal, value))
+                            }
+                        }
+                        if (now - lastVoltsMs >= VOLTS_EVERY_MS) {
+                            lastVoltsMs = now
+                            live.onAdapterVoltage(c.readAdapterVoltage(), now)
                         }
                     } catch (e: EngineException) {
                         log("poll failed: ${e.code}")
@@ -158,6 +173,12 @@ class ObdManager(
         })
     }
 
+    /** The newest values (CONTRACTS §4 `ObdLive` names + `adapterVoltageV`, `ageMs`); every value null when stale. */
+    fun liveSnapshot(): JsonObject {
+        checkEnabled()
+        return live.toJson(SystemClock.elapsedRealtime(), connected, info?.supportedSignals ?: emptyList())
+    }
+
     /** Stored and pending DTCs (Mode 03 / 07). Pauses polling while reading. */
     fun readDtcs(): Pair<List<String>, List<String>> {
         checkEnabled()
@@ -171,6 +192,7 @@ class ObdManager(
         transport = null
         client = null
         info = null
+        live.clear()
         if (state != State.IDLE) set(State.IDLE, null)
     }
 
@@ -180,4 +202,9 @@ class ObdManager(
     }
 
     val connected: Boolean get() = transport?.isConnected == true
+
+    private companion object {
+        /** `ATRV` (adapter voltage) at most this often, between PID polls. */
+        const val VOLTS_EVERY_MS = 10_000L
+    }
 }

@@ -244,6 +244,12 @@ export interface RideEngineApi {
   obdDisconnect(): Promise<void>;
   obdGetStatus(): Promise<ObdStatus>;
   obdReadDtcs(): Promise<{ stored: string[]; pending: string[] }>;   // Mode 03 / 07; read-only (no Mode 04 clear in v1)
+  // + additive (2026-11-04, research/engine.md §15–§16; types in src/SafetyEngine.types.ts):
+  //   obdGetLive(): Promise<ObdLiveSnapshot>                      — newest ObdLive values (+ adapterVoltageV), in or out of a ride
+  //   setEmergencyContacts(c): Promise<EmergencyContactsConfig>    — contacts + consent (d) → engine/sos.json (INVALID_ARGUMENT details.field)
+  //   getEmergencyContacts(); getCrashAlarmStatus(): Promise<{ setup, alarm }>; testCrashAlarm() (visible only, never sends);
+  //   crashAlarmOk(); openCrashAlarmSettings('FULL_SCREEN_INTENT'|'ALARM_CHANNEL'|'APP_DETAILS'): Promise<boolean>
+  //   PermissionKind += 'sms' (SEND_SMS); event onCrashAlarm: CrashAlarmState
 
   // events
   addListener<E extends keyof RideEngineEvents>(event: E, cb: (p: RideEngineEvents[E]) => void): { remove(): void };
@@ -382,6 +388,11 @@ no scanning, no BLE permission prompt, the JS functions reject `FEATURE_DISABLED
 
 Crash detection (`crash_detection`, default off): the engine never acts on `crashCandidate` in Phase 2. It records core's events in the `.rbr`
 only. The UI shows "Crash detection — coming soon".
+**Amended 2026-11-04 (research engine.md §15):** with the flag switched on locally (experimental, warned) **and** consent (d)
+stored in `engine/sos.json`, the engine runs the solo crash alarm: 30 s full-screen/heads-up alarm with sound and vibration, then
+an SOS SMS (`SEND_SMS`) or the prefilled SMS composer; riding resumed or "I'm OK" cancels; "Test the alarm" runs it without
+sending. With the flag off nothing changes from the rule above. Bike Health (`obd_bike_health`, same local switch) gains
+`obdGetLive` and the app's pairing / live / fault-code / trends screens; the OBD layer above is unchanged.
 
 ### 1.9 Amendments from the engine build (2026-10-05, engine team; additive)
 

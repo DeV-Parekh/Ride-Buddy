@@ -6,6 +6,8 @@
 import type { NativeEvent, NativeEventName, NativeRideEngineModule } from '../native';
 import type { EngineErrorCode, EngineState, ReanalyzeBike, StartRideOptions, UnfinishedRide } from '../RideEngine.types';
 import { sampleRideResult } from './samples';
+import type { DrillPhonePosition, VoiceSettings } from '../DrillVoice.types';
+import { DEFAULT_VOICE_SETTINGS, sampleBrakingDrillResult } from './drillSamples';
 
 type Listener = (event: NativeEvent) => void;
 
@@ -299,6 +301,64 @@ export class FakeRideEngineNative implements NativeRideEngineModule {
   obdGetStatus = () =>
     this.run('obdGetStatus', [], () => JSON.stringify({ state: 'DISABLED', adapter: null, protocol: null, supportedSignals: [], lastError: null }));
   obdReadDtcs = () => this.run('obdReadDtcs', [], () => JSON.stringify({ stored: [], pending: [] }));
+  obdGetLive = () =>
+    this.run('obdGetLive', [], () =>
+      JSON.stringify({
+        connected: false, supportedSignals: [], engineRpm: null, coolantTempC: null, intakeAirTempC: null, throttlePct: null,
+        engineLoadPct: null, mapPa: null, mafKgps: null, o2Voltage1V: null, stftPct: null, ltftPct: null, batteryV: null,
+        vehicleSpeedMps: null, milOn: null, dtcCount: null, timingAdvanceRad: null, runtimeS: null, adapterVoltageV: null, ageMs: null,
+      }),
+    );
+
+  /** The engine's stored emergency contacts (crash SOS, 2026-11-04). */
+  sosConfig: { contacts: { name: string; phone: string }[]; riderName: string | null; consentGranted: boolean; consentNoticeVersion: string | null } = {
+    contacts: [],
+    riderName: null,
+    consentGranted: false,
+    consentNoticeVersion: null,
+  };
+  setEmergencyContacts = (configJson: string) =>
+    this.run('setEmergencyContacts', [configJson], () => {
+      this.sosConfig = JSON.parse(configJson) as FakeRideEngineNative['sosConfig'];
+      return JSON.stringify({ ...this.sosConfig, updatedAtUtcMs: Date.now() });
+    });
+  getEmergencyContacts = () => this.run('getEmergencyContacts', [], () => JSON.stringify(this.sosConfig));
+  getCrashAlarmStatus = () =>
+    this.run('getCrashAlarmStatus', [], () =>
+      JSON.stringify({
+        setup: {
+          smsPermission: 'undetermined', telephony: true, fullScreenIntent: true, notifications: true, alarmChannelEnabled: true,
+          alarmVolume: 5, alarmVolumeMax: 7, sdkInt: 34, contacts: this.sosConfig.contacts.length,
+          consentGranted: this.sosConfig.consentGranted, crashDetectionFlag: false,
+        },
+        alarm: null,
+      }),
+    );
+  testCrashAlarm = () =>
+    this.run('testCrashAlarm', [], () =>
+      JSON.stringify({
+        phase: 'COUNTDOWN', cause: 'TEST', remainingS: 30, countdownS: 30, startedAtUtcMs: Date.now(), endedAtUtcMs: null, endReason: null,
+        sentTo: 0, failed: 0, recipients: this.sosConfig.contacts.length, message: 'SOS from Ride Buddy: test', armed: false, rideId: null,
+      }),
+    );
+  crashAlarmOk = () => this.run('crashAlarmOk', [], () => undefined);
+  openCrashAlarmSettings = (target: string) => this.run('openCrashAlarmSettings', [target], () => true);
+
+  // braking drills + break/voice prompts (DrillVoice.types.ts)
+  /** Builds the `analyzeBrakingDrill` reply for a ride and the parsed options. */
+  drillFor: (rideId: string, options: { phonePosition?: DrillPhonePosition }) => unknown = (rideId, options) =>
+    sampleBrakingDrillResult(rideId, undefined, options.phonePosition ?? 'TROUSER_POCKET');
+  voiceSettings: VoiceSettings = { ...DEFAULT_VOICE_SETTINGS };
+  voiceTestOutcome = 'SPOKEN';
+  analyzeBrakingDrill = (rideId: string, optionsJson: string) =>
+    this.run('analyzeBrakingDrill', [rideId, optionsJson], () => JSON.stringify(this.drillFor(rideId, JSON.parse(optionsJson) as { phonePosition?: DrillPhonePosition })));
+  setVoiceSettings = (settingsJson: string) =>
+    this.run('setVoiceSettings', [settingsJson], () => {
+      this.voiceSettings = JSON.parse(settingsJson) as VoiceSettings;
+      return JSON.stringify(this.voiceSettings);
+    });
+  getVoiceSettings = () => this.run('getVoiceSettings', [], () => JSON.stringify(this.voiceSettings));
+  testVoicePrompt = (settingsJson: string) => this.run('testVoicePrompt', [settingsJson], () => JSON.stringify({ outcome: this.voiceTestOutcome }));
 
   addListener = (eventName: NativeEventName, listener: Listener) => {
     let set = this.listeners.get(eventName);

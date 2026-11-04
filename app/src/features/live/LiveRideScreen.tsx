@@ -24,6 +24,8 @@ import { formatClock } from '@/format/time';
 import { formatDistance, formatG, formatLean, formatLeanMagnitude, formatSpeed, G0, speedUnit, type Units } from '@/format/units';
 import { useServices } from '@/services/ServicesProvider';
 
+import { ObdLiveStrip } from '@/features/obd/ObdLiveStrip';
+
 import { GBall } from './GBall';
 import { LeanArc } from './LeanArc';
 import { useLive } from './useLiveValue';
@@ -264,6 +266,7 @@ function LiveBody(props: {
         )}
       </View>
 
+      <ObdLiveStrip />
       {props.error ? (
         <Text variant="body" tone="danger" center style={{ marginBottom: space.xs }}>
           {props.error}

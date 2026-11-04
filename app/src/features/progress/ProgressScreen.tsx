@@ -142,6 +142,11 @@ export default function ProgressScreen() {
           <ListRow title="Documents & reminders" subtitle="Licence, insurance, PUC and RC expiry dates" icon="file-document-outline" />
         </Card>
       ) : null}
+      {flags.isOn('braking_drills') ? (
+        <Card onPress={() => router.push('/drills')} accessibilityLabel="Practice: braking drill" testID="rider-drills">
+          <ListRow title="Practice: braking drill" subtitle="Guided stops in an empty, safe place; vs your own earlier stops" icon="car-brake-alert" />
+        </Card>
+      ) : null}
       <Text tone="text2">Only against your own rides — never against anyone else.</Text>
       <Segmented
         options={[

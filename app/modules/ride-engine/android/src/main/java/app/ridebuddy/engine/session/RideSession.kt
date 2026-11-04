@@ -225,6 +225,22 @@ class RideSession private constructor(
         r.writer.addEvent(host.elapsedNs(), type, fields.mapValues { J.el(it.value) })
     }
 
+    /**
+     * Core's crash detector state for the crash alarm (flag `crash_detection`, engine.md §15). A read only: the engine
+     * never cancels core's detector, so the phone's result stays equal to a replay. Null while recovery replays.
+     */
+    fun crashStatus(): RideProcessor.CrashStatus? = if (isActive) processor?.crashStatus() else null
+
+    /** The engine sent an SOS for this ride: a `sos_sent` event (a replay applies it) and `events.sosSent` in the summary. */
+    fun noteSosSent() {
+        if (!isActive) return
+        val tq = control(host.elapsedNs(), RbrFormat.EVENT_SOS_SENT)
+        apply(null, tq) {
+            it.noteSosSent()
+            null
+        }
+    }
+
     private fun accepting(streamId: Int, tNs: Long): Boolean {
         if (!isActive) return false
         if (tNs < restartFloorNs) return false

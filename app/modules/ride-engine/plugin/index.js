@@ -27,6 +27,10 @@ const PERMISSIONS = [
   'android.permission.WAKE_LOCK',
   'android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS',
   'android.permission.BLUETOOTH_CONNECT',
+  // crash alarm + SOS (flag crash_detection, research engine.md §15)
+  'android.permission.SEND_SMS',
+  'android.permission.USE_FULL_SCREEN_INTENT',
+  'android.permission.VIBRATE',
 ];
 
 const REPO_BEGIN = '// @ride-engine core repository (begin)';

@@ -633,7 +633,7 @@ u32 crc32        CRC-32 of the *stored* payload bytes
   - for a `nullable` column, a presence bitmap of `ceil(count/8)` bytes first (LSB-first; bit = 1 means present);
   - then the present values, each an integer `q = round(physical / scale)`. The first value is written as a ZigZag LEB128 varint of `q`. Each later value is a ZigZag LEB128 varint of `q[i] − q[i−1]`.
   - Column `t` is microseconds since `t0BootNs`, so `tNs = t0BootNs + t × 1000`.
-- **EVENTS payload** is UTF-8 JSON Lines. Each line is `{"t": <µs since t0BootNs>, "type": "...", ...}`. Types include `placement_changed`, `sensor_accuracy`, `sample_dropped_nonmonotonic`, `sample_rejected` (`stream`, `sampleT` in µs since `t0BootNs`, `reason`), `gnss_lost`, `gnss_regained`, `user_pause`, `user_resume`, `service_restarted`, `obd_connected`, `obd_disconnected`, `obd_dtcs` (`codes`), `sos_sent`, `rate_changed` and `crash_candidate`.
+- **EVENTS payload** is UTF-8 JSON Lines. Each line is `{"t": <µs since t0BootNs>, "type": "...", ...}`. Types include `placement_changed`, `sensor_accuracy`, `sample_dropped_nonmonotonic`, `sample_rejected` (`stream`, `sampleT` in µs since `t0BootNs`, `reason`), `gnss_lost`, `gnss_regained`, `user_pause`, `user_resume`, `service_restarted`, `obd_connected`, `obd_disconnected`, `obd_dtcs` (`codes`), `sos_sent`, `rate_changed` and `crash_candidate` (v1.11: `trigger`, `peakAccelMps2`, `saturated`, `speedBeforeMps`, `orientationChangeDeg`, `tumbled`; diagnostic, ignored by replay), plus `crash_alarm_ended` (v1.11: `reason` = `USER_OK`\|`RIDING_RESUMED`\|`RIDE_STOPPED`\|`FLAG_OFF`; diagnostic). `sos_sent` is written by the engine when an unanswered crash alarm sent an SOS SMS (replayed into `events.sosSent`).
 - **END payload** is JSON: `{"endedAtUtcMs", "endReason": "USER_STOP"|"SEGMENT_ROLLOVER"|"LOW_STORAGE"|"ERROR"|"SERVICE_RESTART", "isLastSegment": bool, "sampleCounts": {"1": n, ...}, "recordCount": n, "lastTNs": n}`.
 - Writers flush a DATA record per stream at least every **5 s**, or at 4096 samples. They `fsync` after each flush cycle.
 - Readers process records sequentially. A truncated record or a CRC mismatch ends reading, and the reader reports `truncated = true` while keeping all earlier records. A missing END record means abnormal termination, which is still valid data.
@@ -1019,8 +1019,8 @@ The keys are binding. The compiled-in defaults are below. A remote value from `f
 
 | Key | Default |
 |---|---|
-| `obd_bike_health` | `false` |
-| `crash_detection` | `false` |
+| `obd_bike_health` | `false` (v1.11: the rider may switch it on locally for testing after a warning) |
+| `crash_detection` | `false` (v1.11: the rider may switch it on locally for testing after a warning; a remote value never turns it on in Phase 2; it arms a ride only with consent (d)) |
 | `group_rides` | `true` |
 | `raw_upload` | `true` (also requires the `raw_upload` consent) |
 | `style_insights` | `true` |
@@ -1170,3 +1170,14 @@ WebSocket-only codes:
     its mean sd and the caps of every tick (one roll-in tick no longer makes it `low`).
   - Effect on the field ride (15 min): placement BODY 100 % (was MOUNTED 89.6 %), corners with lean 8 of 9 (was 2 of 10), corners
     ≥ medium 5 of 9 (was 0 of 10), braking/acceleration maxima `medium` (were `high` from MOUNTED parameters); distance −0.08 %.
+- **v1.11 (2026-11-04)**: Solo crash alarm + SOS and Bike Health screens (docs/research/engine.md §15–§16, app.md §16).
+  Additive; no field of LiveMetrics, RideSummary, Corner or the `.rbr` streams changes; no `coreVersion` change.
+  - §6.3: `crash_candidate` fields and the new diagnostic event `crash_alarm_ended`; `sos_sent` now actually written by the
+    engine (an unanswered alarm that sent an SOS). The engine never calls core's `cancelCrashAlert()` (a cancel the file does
+    not record would break device == replay); a device ride with an SOS still equals its replay (engine `CrashAlarmRideTest`).
+  - §11: `crash_detection` and `obd_bike_health` stay default **off**; the rider may override them locally for testing
+    after an "experimental" warning (app `EXPERIMENTAL_TOGGLES`). Remote values still never enable `crash_detection`.
+  - Engine API additions (normative in PHASE2_PLAN §1.2 / `RideEngine.types.ts`): `setEmergencyContacts`,
+    `getEmergencyContacts`, `getCrashAlarmStatus`, `testCrashAlarm`, `crashAlarmOk`, `openCrashAlarmSettings`, `obdGetLive`,
+    event `onCrashAlarm`, permission kind `sms`. Consent purpose `crash_detection` (§10, already in the enum) is now
+    recorded by the app with notice `sos-2026-11-1`.

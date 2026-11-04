@@ -752,3 +752,116 @@ bike" on the summary only rewrote `rides.bike_id`; the ESTIMATED bike lean (CONT
 - **Open.** A ride whose raw recording was already pruned cannot change bike at all (the lean would stay the old
   bike's). If the founder prefers to allow re-labelling with a visible "lean not recomputed" note, that is an app-only
   change.
+
+## 15. Crash alarm + SOS for solo rides (flag `crash_detection`, 2026-11-04)
+
+Research → build → test → audit for ARCHITECTURE §2.3 (solo part; group SOS needs Phase 3). Code: `logic/CrashAlarm.kt`,
+`logic/Sos.kt`, `record/SosStore.kt` (pure, JVM-tested), `crash/` (Android: `CrashAlarmController`, `CrashAlarmEffects`,
+`CrashAlarmActivity`, `CrashAlarmHub`, `SmsSender`), glue in `RideRecordingService`, two read/record methods in `RideSession`.
+
+### 15.1 Design decisions
+
+- **Core decides, the engine reacts.** Core's `CrashDetector` (impact/tumble/free-fall → speed collapse → 15 s without
+  riding motion → `COUNTDOWN`) is unchanged. The engine polls `RideProcessor.crashStatus()` once a second (every 250 ms while
+  an alarm runs) and runs its own 30 s countdown on `elapsedRealtime`.
+- **Replay equality kept.** The engine never calls `cancelCrashAlert()`: a cancel that is not in the `.rbr` would make
+  the phone's result differ from a replay (CONTRACTS §6.7). "I'm OK" dismisses that crash event in the engine only; core
+  stays in COUNTDOWN/ALERT until riding speed is held for 5 s and then re-arms (≈ 10 s of riding without detection after a
+  dismissed alarm). An unanswered alarm calls `RideSession.noteSosSent()`, which writes `sos_sent` (replayed) and sets
+  `summary.events.sosSent`. Diagnostic `.rbr` events `crash_candidate` (trigger, peak g, speed before, orientation change)
+  and `crash_alarm_ended` (reason) are ignored by replay. Test: `verify/.../CrashAlarmRideTest` (simulated high-side →
+  one alarm, one SOS 30 s later, `sosSent=true`, device result == replay; flag off → nothing read or recorded; potholes,
+  a speed breaker and a 0.87 g stop → no alarm).
+- **Off means off.** Armed only when the ride was started with `crash_detection` on (start options **and** the engine's
+  `app-settings.json`) and `engine/sos.json` holds consent (d). Otherwise the controller logs
+  `crash_detection_not_armed` once and never reads core. Switching the flag off mid-ride disarms and ends a real alarm;
+  switching it on mid-ride does not arm (start-options rule). Every step runs in the service's `EngineGuard` or a
+  try/catch: an exception can never end the recording process.
+- **Riding resumed** ends the countdown by itself (core goes to CANCELLED after 5 s at ≥ 15 km/h). After an SOS went out
+  by SMS, the same event sends one "moving at riding speed again" follow-up; "I'm OK" after an SOS sends an all-clear.
+- **Contacts reach the engine as a file**, written by the UI process (`setEmergencyContacts` → `sos.json`, atomic) and
+  read by `:engine` at arm time and when the alarm expires (JS may be suspended or dead then).
+
+### 15.2 Full-screen alarm, sound, vibration (Android 14/15 rules)
+
+- `USE_FULL_SCREEN_INTENT`: since Android 14 (target 34) it is meant for calling and alarm apps; Google Play revokes the
+  default grant for other apps, the user can toggle it, and `NotificationManager.canUseFullScreenIntent()` +
+  `Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT` check and fix it [S-FSI]. The engine checks it, logs it with every
+  candidate, and the Emergency screen offers the settings page. **Without it** the same `CATEGORY_ALARM`, IMPORTANCE_HIGH
+  notification shows as a heads-up banner (the sound and vibration still run) instead of taking over the lock screen.
+- Full-screen intents only launch the activity when the screen is off/locked; on an unlocked phone they show as heads-up.
+  The controller also tries `startActivity` directly, which Android allows only while the app has a visible window
+  (background activity starts are restricted; [S-BAL]); the failure is logged and harmless.
+- `CrashAlarmActivity` runs in `:engine` (no React Native needed), `showWhenLocked` + `turnScreenOn`, own task,
+  framework views (research R6). "I'M OK" needs a **1.2 s hold** (a pocket rarely holds that long; accessibility uses the
+  long-click action); Back does not dismiss a running countdown. The notification's "I'm OK" action is a single tap
+  (it needs the shade pulled down first).
+- Sound: the service plays the default alarm tone itself with `USAGE_ALARM` (alarm stream: plays in silent/vibrate mode;
+  Do Not Disturb lets alarms through by default), looping (`Ringtone.isLooping`, API 28+); the channel itself is silent so
+  nothing plays twice. It keeps sounding 120 s after the SOS (to help people nearby find the rider), then stops. The alarm
+  volume is reported in `getCrashAlarmStatus` (0 = silent alarm, said on screen). Vibration: repeating waveform with
+  alarm attributes. A 60 s screen-on wake lock keeps the countdown readable.
+
+### 15.3 SMS: what Android allows without the default-SMS role
+
+- `SmsManager.sendTextMessage/sendMultipartTextMessage` only need the runtime permission `SEND_SMS`; the default-SMS-app
+  role is needed to write the SMS provider, not to send [S-SMS]. API 31+: `getSystemService(SmsManager)` +
+  `createForSubscriptionId(defaultSmsSubscriptionId)`, which never shows the "which SIM?" dialog `getDefault()` can raise
+  on dual-SIM phones [S-SMS]; without a default SMS SIM the system uses slot 0. Result per part via an explicit,
+  immutable `sentIntent` broadcast to a `RECEIVER_NOT_EXPORTED` receiver (Android 14 rules [S-FSI]); "sent" =
+  `RESULT_OK` (the network accepted it). Delivery reports are not requested; the UI says delivery is not confirmed.
+  60 s without a report counts as failed.
+- **Play policy** (not binding for the internal APK, recorded for later): `SEND_SMS` is a restricted permission on Google
+  Play, allowed for the default SMS handler or an approved exception; "SMS alerts in emergency situations" is a listed
+  exception category, temporary and reviewed [S-PLAY]. A Play release needs that declaration or the composer-only path.
+- **Sideloaded APK on Android 13–15**: "restricted settings" block some sensitive permissions for apps installed from a
+  file; Android 15 extends them, reportedly including SMS permissions [S-RS]. If the prompt does not appear, the user opens
+  App info → ⋮ → "Allow restricted settings" (wording varies by OEM; HyperOS may also show its own SMS prompt). The
+  Emergency screen says exactly this when the request returns denied/blocked. Not verified on the POCO yet.
+- **Fallback** (no permission, no telephony, or every send failed): the alarm screen and notification offer "Send SOS
+  SMS", which opens the SMS composer (`ACTION_SENDTO smsto:a;b` + `sms_body`) with the text ready; **someone must press
+  Send**. The text: plain ASCII (GSM 7-bit, 160 chars per part), name, time, `https://maps.google.com/?q=lat,lon`, accuracy
+  and fix age (ride fix, else the phone's last known GPS/network fix), "did not answer a 30 s alarm". Numbers in
+  `engine.log` keep only the last 3 digits.
+
+### 15.4 Logging (validation)
+
+`engine.log` (per ride) and `diagnostics.log`: `crash_detection_armed|not_armed|disarmed` (flag, consent, contacts, SMS
+permission), `crash_candidate` (trigger, peak, speed, orientation change, FSI allowed), `crash_alarm_started` (sound,
+vibration, alarm volume), `crash_alarm_ok` (source screen/notification/app), `crash_alarm_ended` (reason),
+`crash_test_started|ended`, `sos_sending|sent|failed|not_sent|composer_fallback`, `sms_queued|sms_result`,
+`sos_all_clear`, `sos_moving_again`, `crash_alarm_silenced`, `crash_alarm_lost` (service destroyed mid-alarm).
+
+### 15.5 Known limits
+
+- Process death during a countdown loses that countdown; after recovery the replayed detector is still in COUNTDOWN/ALERT,
+  so a fresh 30 s alarm starts (it also re-rings an alarm that was answered before the kill: the safe side).
+- Below 15 km/h, without GPS, or with a mock location nothing is detected (core limits). A phone thrown from a pocket
+  while riding can look like a crash: that is what the cancellable alarm is for.
+- Not run on a phone yet: lock-screen behaviour, the HyperOS SMS prompt, alarm audibility in a helmet.
+
+## 16. OBD live snapshot and pairing support (flag `obd_bike_health`, 2026-11-04)
+
+- `obdGetLive()` (op `obdLive`): `obd/ObdLiveSnapshot` keeps the newest value per signal from the poller (in or out of
+  a ride) and returns the CONTRACTS §4 `ObdLive` field names, each null when unsupported or older than 10 s, with the
+  bike's Mode 01 `supportedSignals` (not merely those seen) and the adapter's own `ATRV` voltage (`adapterVoltageV`, read
+  every 10 s between PID polls; ≈ battery at the OBD socket, never written to the `.rbr` and never presented as the ECU's
+  PID 0x42). Test: `ObdLiveTest` (scripted K-line single-cylinder transcript: RPM/coolant/throttle/MIL only, no 0x42).
+- Scan name patterns gained `VLINK`, `KONNWEI`, `VIECAR`. BLE only; classic-Bluetooth (SPP) adapters are not found
+  (research R10) and the screen says so.
+- Not changed: connect/initialise/poll/DTC logic, read-only (no Mode 04), and the FGS type (`connectedDevice` is still
+  not added during a ride, PHASE2_PLAN §1.7; deferred until a real-bike test shows it is needed).
+
+Sources (§15–§16):
+- [S-FSI] Android 14 behaviour changes (full-screen intents, `canUseFullScreenIntent`, settings intent; implicit/pending
+  intent and runtime-receiver export rules): https://developer.android.com/about/versions/14/behavior-changes-14
+- [S-BAL] Restrictions on starting activities from the background:
+  https://developer.android.com/guide/components/activities/background-starts
+- [S-SMS] `SmsManager` reference (deprecated `getDefault`, `createForSubscriptionId` without the disambiguation dialog,
+  result codes): https://developer.android.com/reference/android/telephony/SmsManager
+- [S-PLAY] Google Play Console Help, "Use of SMS or Call Log permission groups" (exceptions incl. SMS alerts in
+  emergencies): https://support.google.com/googleplay/android-developer/answer/10208820 (read via search summary; the page
+  itself is outside this session's network allowlist)
+- [S-RS] Android 15 restricted settings for sideloaded apps (news reports, not Google docs):
+  https://9to5google.com/2024/09/12/android-15-sideloaded-apps-restrictions/ ,
+  https://www.androidauthority.com/android-15-restricted-settings-sideloading-3481098/

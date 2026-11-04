@@ -9,6 +9,7 @@ import { CRASH_REPORTING_TEXT, NOTICE_TEXT, NOTICE_VERSION } from '@/data/consen
 import { sha256Hex } from '@/data/hash';
 import { useConsents } from '@/data/hooks';
 import { exportAllData, wipeAllData } from '@/data/privacy';
+import { clearEngineEmergency } from '@/features/crash/emergency';
 import { qk } from '@/data/queryClient';
 import { Button } from '@/design/components/Button';
 import { Card } from '@/design/components/Card';
@@ -75,6 +76,7 @@ export default function PrivacySettingsScreen() {
         // engine unavailable: nothing raw to delete
       }
       for (const id of ids) await engine().deleteRawRide(id).catch(() => undefined);
+      await clearEngineEmergency(engine()); // the engine's copy of the emergency contacts (crash SOS)
       await wipeAllData(db);
       try {
         photos.purgeOrphans(new Set());
