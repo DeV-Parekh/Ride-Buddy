@@ -7,7 +7,7 @@
 **Last updated:** 2026-11-04 — **First field test done** (2 pocket rides, Hero Passion Pro, POCO X5 Pro): recording continuous (199.5 Hz,
 0 gaps, 0 restarts), replay equals the phone exactly, distance/speed/braking/lateral g agree with raw GNSS (`docs/research/field-test-1.md`).
 Fixed from it: thigh pocket misdetected as MOUNTED on a vibrating single (overconfident labels), lean hidden below 22 km/h in city corners,
-"Change bike" not recomputing bike lean, Passion Pro + 8 commuters added to the catalog. Core 0.3.2 / contracts v1.9.3. Next: APK 0.2.10 →
+"Change bike" not recomputing bike lean, Passion Pro + 8 commuters added to the catalog. Core 0.3.2 / contracts v1.9.3. APK **0.2.10** published (commit e5f45cb, all five workflows green). Next:
 founder re-checks (select Passion Pro, Change bike on the two rides), trip-meter distance check, a ride with a firm stop and a mounted ride.
 **Working branch:** `claude/lucid-pasteur-2ybaz7` (continues `claude/eager-ride-r298wf`; repo `DeV-Parekh/Ride-Buddy`, private).
 Any `claude/**` branch and `main` trigger CI.
