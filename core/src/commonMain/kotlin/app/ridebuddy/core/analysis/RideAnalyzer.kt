@@ -20,6 +20,7 @@ import app.ridebuddy.core.math.PolylineEncoder
 import app.ridebuddy.core.math.Stats
 import app.ridebuddy.core.math.Wgs84
 import app.ridebuddy.core.math.savitzkyGolayDerivative
+import app.ridebuddy.core.math.savitzkyGolaySecondDerivative
 import app.ridebuddy.core.math.slidingMin
 import app.ridebuddy.core.math.wrapPi
 import app.ridebuddy.core.model.AccelSummary
@@ -166,7 +167,7 @@ internal class RideAnalyzer(
             brakingEventCount = braking.size,
             hardBrakingEventCount = braking.count { it.peakMps2 >= LongitudinalEvents.HARD_BRAKING_MPS2 },
         )
-        if (cornerStats.any { it.lowSpeed }) notes.add(DataQualityNote.LOW_SPEED_LEAN_SUPPRESSED)
+        if (corners.any { it.maxLeanRad.value == null }) notes.add(DataQualityNote.LOW_SPEED_LEAN_SUPPRESSED)
 
         val startedAt = iso(startNs)
         val endedAt = iso(endNs)
@@ -360,9 +361,13 @@ internal class RideAnalyzer(
         leanKin = DoubleArray(n) {
             if (aLat[it].isNaN() || v[it] < LeanModel.MIN_SPEED_MPS) Double.NaN else atan(aLat[it] / G0)
         }
-        val leanRate = savitzkyGolayDerivative(leanKin.map { if (it.isNaN()) 0.0 else it }.toDoubleArray(), 1.0 / hz, 4)
+        // Lean rate and roll acceleration from the unmasked equilibrium lean, so that the speed mask does not create
+        // steps (a jump to 0 at MIN_SPEED_MPS would read as a large roll rate and acceleration).
+        val leanAll = DoubleArray(n) { if (aLat[it].isNaN()) 0.0 else atan(aLat[it] / G0) }
+        val leanRate = savitzkyGolayDerivative(leanAll, 1.0 / hz, 4)
+        val leanAccel = savitzkyGolaySecondDerivative(leanAll, 1.0 / hz, (ROLL_ACCEL_HALF_S * hz).roundToInt())
         val kinSd = DoubleArray(n) {
-            if (leanKin[it].isNaN()) Double.NaN else LeanModel.leanSd(v[it], yaw[it], vSd[it], yawSd[it], leanRate[it])
+            if (leanKin[it].isNaN()) Double.NaN else LeanModel.leanSd(v[it], yaw[it], vSd[it], yawSd[it], leanRate[it], leanAccel[it])
         }
 
         // Lean method for the ride. A phone that stayed MOUNTED gets ATTITUDE lean for the whole ride, recomputed
@@ -433,8 +438,7 @@ internal class RideAnalyzer(
 
     private fun leanMv(i: Int): MeasuredValue {
         if (i !in 0 until n || lean[i].isNaN() || v[i].isNaN() || v[i] < LeanModel.MIN_SPEED_MPS) return MeasuredValue.UNAVAILABLE
-        var c = ConfidenceRules.lean(leanSd[i]).cap(cap(i))
-        if (v[i] < LeanModel.LOW_CONFIDENCE_SPEED_MPS) c = c.cap(Confidence.LOW)
+        var c = ConfidenceRules.lean(leanSd[i]).cap(cap(i)).cap(LeanModel.speedCap(v[i]))
         if (bodyYawSpan[i] && leanMethod == LeanMethod.KINEMATIC) c = c.cap(Confidence.LOW)
         if (leanMethod == LeanMethod.ATTITUDE && config.mountIsHandlebar && v[i] < 8.0) c = c.cap(Confidence.MEDIUM)
         // A bag swings and twists on the rider's back: its yaw is not the bike's (audit H6, CONTRACTS §3.4).
@@ -963,21 +967,30 @@ internal class RideAnalyzer(
                 if (!v[k].isNaN()) length += v[k] * dt
             }
             val minSpeed = v[minSpeedIdx]
-            val lowSpeed = minSpeed.isNaN() || minSpeed < LeanModel.MIN_SPEED_MPS
             val apex = s.apexIdx
             // Apex lean and radius are averaged over the apex region, not read at the apex tick (selection bias, see
             // CornerDetector.apexRegion).
             val region = CornerDetector.apexRegion(v, yawSmooth, s.entryIdx, s.exitIdx)
+            // v0.3.2: lean is judged where it is measured. A junction turn starts and ends slowly (stop line,
+            // pull-away), so the corner's minimum speed said nothing about the speed of the lean (field test 1: 8 of
+            // 10 city corners had no lean). The apex lean needs the apex region at ≥ MIN_SPEED_MPS; the corner maximum
+            // is the largest sustained lean of the corner (eligible from LOW_CONFIDENCE_SPEED_MPS), with or without it.
+            var regionMinSpeed = Double.NaN
+            for (k in region) if (!v[k].isNaN() && (regionMinSpeed.isNaN() || v[k] < regionMinSpeed)) regionMinSpeed = v[k]
+            val apexTooSlow = regionMinSpeed.isNaN() || regionMinSpeed < LeanModel.MIN_SPEED_MPS
+            // Smoothness scores keep their 4 m/s floor over the whole corner (lean rate and lateral jerk need lean
+            // on every tick; style semantics unchanged).
+            val styleLowSpeed = minSpeed.isNaN() || minSpeed < STYLE_MIN_SPEED_MPS
             val (radius, radiusSd) = apexRadius(region)
             val crossCheckOk = gnssCrossCheck(s)
             var cornerCap = cap(apex)
             if (!crossCheckOk) cornerCap = cornerCap.cap(Confidence.MEDIUM)
 
             val braked = brakingFor(s, braking)
-            val leanRateRms = if (lowSpeed) Double.NaN else Scoring.rms(leanRate, s.entryIdx, s.exitIdx)
-            val latJerkRms = if (lowSpeed) Double.NaN else Scoring.rms(latJerk, s.entryIdx, s.exitIdx)
+            val leanRateRms = if (styleLowSpeed) Double.NaN else Scoring.rms(leanRate, s.entryIdx, s.exitIdx)
+            val latJerkRms = if (styleLowSpeed) Double.NaN else Scoring.rms(latJerk, s.entryIdx, s.exitIdx)
             val longJerkRms = Scoring.rms(longJerk, s.entryIdx, s.exitIdx)
-            val score = if (lowSpeed) Double.NaN else Scoring.cornerScore(leanRateRms, latJerkRms)
+            val score = if (styleLowSpeed) Double.NaN else Scoring.cornerScore(leanRateRms, latJerkRms)
 
             var exitAccel = 0.0
             var exitN = 0
@@ -988,13 +1001,14 @@ internal class RideAnalyzer(
                 exitN++
             }
             val apexSpeedMv = speedMv(apex)
-            val apexLeanMv = if (lowSpeed) MeasuredValue.UNAVAILABLE else apexLean(apex, region)
-            val maxLeanMv = if (lowSpeed) MeasuredValue.UNAVAILABLE else cornerMaxLean(s, apexLeanMv).let {
-                MeasuredValue.of(it.value, it.confidence?.cap(cornerCap), it.sd)
+            val apexLeanMv = if (apexTooSlow) MeasuredValue.UNAVAILABLE else apexLean(apex, region)
+            val maxLeanMv = cornerMaxLean(s, apexLeanMv).let {
+                if (it.value == null) MeasuredValue.UNAVAILABLE else MeasuredValue.of(it.value, it.confidence?.cap(cornerCap), it.sd)
             }
+            val lowSpeed = maxLeanMv.value == null
             val confidence = minOf(
                 apexSpeedMv.confidence ?: Confidence.LOW,
-                if (lowSpeed) Confidence.LOW else apexLeanMv.confidence ?: Confidence.LOW,
+                (if (apexLeanMv.value != null) apexLeanMv.confidence else maxLeanMv.confidence) ?: Confidence.LOW,
                 cornerCap,
             )
             val entryPos = positionAt(tr.tNs[s.entryIdx])
@@ -1008,7 +1022,7 @@ internal class RideAnalyzer(
                 lengthM = round1(length),
                 entry = CornerPoint(
                     offsetS(s.entryIdx), entryPos?.first, entryPos?.second, speedMv(s.entryIdx),
-                    if (lowSpeed) MeasuredValue.UNAVAILABLE else leanMv(s.entryIdx),
+                    leanMv(s.entryIdx),
                 ),
                 apex = CornerApex(
                     offsetS(apex), apexPos?.first, apexPos?.second, apexSpeedMv, apexLeanMv,
@@ -1019,7 +1033,7 @@ internal class RideAnalyzer(
                 ),
                 exit = CornerPoint(
                     offsetS(s.exitIdx), exitPos?.first, exitPos?.second, speedMv(s.exitIdx),
-                    if (lowSpeed) MeasuredValue.UNAVAILABLE else leanMv(s.exitIdx),
+                    leanMv(s.exitIdx),
                 ),
                 maxLeanRad = maxLeanMv,
                 minSpeedMps = speedMv(minSpeedIdx),
@@ -1043,11 +1057,11 @@ internal class RideAnalyzer(
                     radiusM = radius,
                     entrySpeedMps = v[s.entryIdx],
                     apexSpeedMps = v[apex],
-                    apexLeanAbsRad = apexLeanMv.value?.let { abs(it) } ?: Double.NaN,
+                    apexLeanAbsRad = if (styleLowSpeed) Double.NaN else apexLeanMv.value?.let { abs(it) } ?: Double.NaN,
                     leanRateRms = leanRateRms,
                     latJerkRms = latJerkRms,
                     score = score,
-                    lowSpeed = lowSpeed,
+                    lowSpeed = styleLowSpeed,
                     pattern = braked.pattern,
                     cap = capOver(s.entryIdx, s.exitIdx),
                 ),
@@ -1415,6 +1429,10 @@ internal class RideAnalyzer(
         /** The path radius is not constant over the apex region (κ ≥ 0.8·κ_max): ≈ 2 % model error (simulation). */
         const val RADIUS_MODEL_REL_SD = 0.02
         const val LEAN_SUSTAIN_HALF_S = 0.35 // ± 7 ticks at 20 Hz: a 0.75 s window
+        /** Half window of the quadratic fit for the roll acceleration φ̈ (± 0.5 s: smooths yaw noise, keeps a 2 s turn). */
+        const val ROLL_ACCEL_HALF_S = 0.5
+        /** Corners slower than this anywhere are left out of the smoothness and consistency scores (unchanged in 0.3.2). */
+        const val STYLE_MIN_SPEED_MPS = 4.0
         const val HIST_BIN_DEG = 5.0
         /** Corner trace (v1.9, A4): padding before entry and after exit, rate and size budget. */
         const val TRACE_PAD_S = 3.0

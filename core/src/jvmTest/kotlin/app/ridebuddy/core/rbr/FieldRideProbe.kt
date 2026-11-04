@@ -39,13 +39,25 @@ class FieldRideProbe {
             )
         }
         val cd = pipeline.changeDetector
-        println("== change detector: rotation=${cd.rotationChanges} orientation=${cd.orientationChanges}")
+        println("== change detector: rotation=${cd.rotationChanges} orientation=${cd.orientationChanges} detected=${pipeline.placementChangesDetected} whileRiding=${pipeline.placementChanges} lastOrientationDeg=${cd.lastOrientationChangeRad * 180 / PI}")
         val tr = pipeline.trace
         val t0 = tr.tNs[0]
         var last = -1
         for (i in 0 until tr.size) if (tr.placement[i] != last) {
             last = tr.placement[i]
             println("placement @%.1f s -> %s".format((tr.tNs[i] - t0) / 1e9, Placement.entries[last]))
+        }
+        System.getenv("RB_FIELD_DOWN")?.split(",")?.map { it.toDouble() }?.let { (from, to) ->
+            for (i in 0 until tr.size step 10) {
+                val t = (tr.tNs[i] - t0) / 1e9
+                if (t < from || t > to) continue
+                println(
+                    "   tD %.1f down=(%.3f, %.3f, %.3f) moving=%s still=%s".format(
+                        t, tr.downX[i], tr.downY[i], tr.downZ[i], tr.has(i, app.ridebuddy.core.analysis.TickFlags.MOVING),
+                        tr.has(i, app.ridebuddy.core.analysis.TickFlags.STILL),
+                    ),
+                )
+            }
         }
         val r = restored.finish()
         val s = r.summary
@@ -56,11 +68,27 @@ class FieldRideProbe {
         println("notes ${s.dataQuality.notes} overall=${s.dataQuality.overallConfidence}")
         for (c in r.corners) {
             println(
-                "C${c.index} ${c.direction} dpsi=%.0f° dur=%.1f vmin=%.2f vapex=%.2f R=%s lean=%s bike=%s apexLean=%s conf=%s".format(
-                    c.headingChangeRad * 180 / PI, c.durationS, c.minSpeedMps.value, c.apex.speedMps.value, c.apex.radiusM,
+                "C${c.index} @%.1f ${c.direction} dpsi=%.0f° dur=%.1f vmin=%.2f vapex=%.2f R=%s lean=%s bike=%s apexLean=%s conf=%s".format(
+                    c.apex.offsetS, c.headingChangeRad * 180 / PI, c.durationS, c.minSpeedMps.value, c.apex.speedMps.value, c.apex.radiusM,
                     c.maxLeanRad, c.maxBikeLeanRad, c.apex.leanRad, c.confidence,
                 ),
             )
+            if (System.getenv("RB_FIELD_TICKS") == null) continue
+            val ser = restored.processor.analysisSeries ?: continue
+            val start = pipeline.startNs ?: continue
+            fun idx(off: Double): Int = ser.tNs.indexOfFirst { (it - start) / 1e9 >= off }.coerceAtLeast(0)
+            val step = (0.25 * 20).toInt()
+            for (i in idx(c.entry.offsetS - 1.0)..idx(c.exit.offsetS + 1.0) step step) {
+                val fl = tr.flags[i]
+                println(
+                    "   t%+5.1f v=%.2f yaw=%+.3f aLat=%+.2f lean=%+5.1f° sd=%4.1f° conf=%s%s%s".format(
+                        (ser.tNs[i] - start) / 1e9 - c.apex.offsetS, ser.speed[i], ser.yawRate[i], ser.latAccel[i],
+                        ser.lean[i] * 180 / PI, ser.leanSd[i] * 180 / PI, ser.leanConfidence[i],
+                        if (fl and app.ridebuddy.core.analysis.TickFlags.BODY_YAW != 0) " BODYYAW" else "",
+                        if (fl and app.ridebuddy.core.analysis.TickFlags.PLACEMENT_UNSETTLED != 0) " UNSETTLED" else "",
+                    ),
+                )
+            }
         }
     }
 }

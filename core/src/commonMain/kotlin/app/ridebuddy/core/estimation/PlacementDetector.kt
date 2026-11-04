@@ -7,20 +7,28 @@ import kotlin.math.acos
 import kotlin.math.sqrt
 
 /**
- * Classifies where the phone is (research §3.2) from 10 s windows of riding (v ≥ 5 m/s):
+ * Classifies where the phone is (research §3.2, field test 1) from 10 s windows of riding (v ≥ 5 m/s):
  *
- *  - F1, high-frequency vibration level: RMS of the accelerometer content inside each 50 ms tick (above ~10 Hz:
- *    engine orders and road texture). A rigid mount passes engine vibration (2–10 m/s² RMS on a handlebar); soft
- *    tissue and a bag damp it (≈ 0.1–1 m/s²). The absolute level is used, not a share of the total: on a steady
- *    straight the low-frequency content is tiny, so any share is dominated by noise.
- *  - F2, residual rotation on straights: RMS of the horizontal angular rate when the bike neither yaws nor rolls.
- *    A mount barely rotates (< 0.1 rad/s); a thigh or torso sways (≈ 0.15–0.5 rad/s); a backpack swings like a
+ *  - F2, residual rotation on straights: RMS of the horizontal angular rate (tick means, so engine vibration above
+ *    ≈ 20 Hz averages out) when the bike neither yaws nor rolls. A rigid mount rotates only with the chassis
+ *    (pitch on the suspension, steering corrections); a thigh pocket sways and resonates (field test 1: 0.11–0.46
+ *    rad/s, median 0.19, with most energy at 5–10 Hz, the seated body's vertical resonance); a backpack swings like a
  *    pendulum (≥ 0.6 rad/s).
- *  - F4, orientation stationarity on straights: angular spread of the down vector in the phone frame
- *    (mount < 1.5°, body 2–6°, bag larger).
+ *  - F4, orientation stationarity on straights: angular spread of the down vector in the phone frame. Not specific
+ *    on its own: a thigh pressed on the tank of a commuter showed 0.7–2.7°.
+ *  - F1, high-frequency vibration (RMS of the accelerometer inside each 50 ms tick) is computed for diagnostics but
+ *    does **not** vote (v0.3.2): it depends on the engine and on how hard the legs grip the tank. A 113 cc single
+ *    gave 1.2–3.3 m/s² through the rider's thigh, as much as a handlebar mount (field test 1).
  *
- * The thresholds are provisional engineering estimates and must be calibrated on recorded rides. A decision
- * needs 60 s of moving evidence before leaving UNKNOWN and 30 s of consistent contrary evidence to change.
+ * A MOUNTED vote needs rigidity evidence: F2 ≤ 0.08 rad/s **and** F4 ≤ 1.5° on the same window. A window with no
+ * straight riding does not vote. A user declaration is overturned only by "clear" contrary windows (a mount: F2 ≤
+ * 0.05 rad/s and F4 ≤ 1.0°; a body: F2 ≥ 0.15 rad/s or F4 ≥ 3°; a bag: its own thresholds) for 60 s in a row, so
+ * the declaration wins whenever the evidence is ambiguous. Misreading a pocket as a mount makes lean and acceleration
+ * look more certain than they are; the reverse only widens the error bars, so ambiguity resolves towards BODY.
+ *
+ * The rotation thresholds are set with margin below the field pocket minimum (0.107 rad/s); no mount has been
+ * recorded yet, so the mount side is from simulation and estimates. A decision needs 60 s of moving evidence before
+ * leaving UNKNOWN and 30 s of consistent contrary evidence to change (60 s against a declaration).
  */
 class PlacementDetector(declared: Placement?) {
     var placement: Placement = declared ?: Placement.UNKNOWN
@@ -92,14 +100,23 @@ class PlacementDetector(declared: Placement?) {
         if (windowS >= WINDOW_S) closeWindow()
     }
 
-    /** A placement change was detected: forget the current class and restart from UNKNOWN. */
-    fun onPlacementChanged() {
-        placement = Placement.UNKNOWN
-        declaredPrior = null
+    /**
+     * A placement change was detected: forget the evidence. Before any riding (less than one window at ≥ 5 m/s since
+     * the start) the change is the phone being stowed where the rider declared it (field test 1: both rides were
+     * started in the hand and pocketed while standing), so a declaration is kept; otherwise the class restarts from
+     * UNKNOWN. Returns true when the change came before riding.
+     */
+    fun onPlacementChanged(): Boolean {
+        val beforeRiding = ridingS < WINDOW_S
+        if (!beforeRiding || declaredPrior == null) {
+            placement = Placement.UNKNOWN
+            declaredPrior = null
+        }
         for (k in evidenceS.keys) evidenceS[k] = 0.0
         contraryClass = null
         contraryS = 0.0
         resetWindow()
+        return beforeRiding
     }
 
     private fun closeWindow() {
@@ -113,28 +130,30 @@ class PlacementDetector(declared: Placement?) {
         }
         val features = Features(hfRms, rot, spread)
         lastFeatures = features
-        val vote = classify(hfRms, rot, spread)
+        val vote = classify(rot, spread)
         vote?.let { addEvidence(it, windowS) }
-        if (log.size < MAX_WINDOW_LOG) log.add(WindowRecord(ridingS, features, vote, placement))
+        if (log.size < MAX_WINDOW_LOG) log.add(WindowRecord(ridingS, features, vote?.placement, placement))
         resetWindow()
     }
 
-    private fun classify(hfRms: Double, rot: Double?, spread: Double?): Placement? {
-        if (rot == null || spread == null) return if (hfRms >= STRONG_VIBRATION_RMS) Placement.MOUNTED else null
-        // Strong engine vibration is the most specific mount signature, so it counts twice; lane changes and lean
-        // adjustments on a "straight" can inflate the rotation and spread of a mounted phone.
-        var mountedVotes = 0
-        if (hfRms >= STRONG_VIBRATION_RMS) mountedVotes += 2 else if (hfRms >= MOUNTED_MIN_VIBRATION_RMS) mountedVotes++
-        if (rot <= MOUNTED_MAX_ROTATION) mountedVotes++
-        if (spread <= MOUNTED_MAX_SPREAD) mountedVotes++
+    /** A window's vote; [clear] = strong enough to count against a user declaration. */
+    data class Vote(val placement: Placement, val clear: Boolean)
+
+    private fun classify(rot: Double?, spread: Double?): Vote? {
+        // Without straight riding there is no rigidity evidence; vibration alone is not a placement signature.
+        if (rot == null || spread == null) return null
         return when {
-            mountedVotes >= 2 -> Placement.MOUNTED
-            rot >= BAG_ROTATION || spread >= BAG_SPREAD && rot >= BAG_MIN_ROTATION_WITH_SPREAD -> Placement.BAG
-            else -> Placement.BODY
+            rot >= BAG_ROTATION || spread >= BAG_SPREAD && rot >= BAG_MIN_ROTATION_WITH_SPREAD -> Vote(Placement.BAG, true)
+            rot <= MOUNTED_MAX_ROTATION && spread <= MOUNTED_MAX_SPREAD ->
+                Vote(Placement.MOUNTED, rot <= CLEAR_MOUNT_ROTATION && spread <= CLEAR_MOUNT_SPREAD)
+            else -> Vote(Placement.BODY, rot >= CLEAR_BODY_ROTATION || spread >= CLEAR_BODY_SPREAD)
         }
     }
 
-    private fun addEvidence(cls: Placement, seconds: Double) {
+    private fun addEvidence(vote: Vote, seconds: Double) {
+        val cls = vote.placement
+        // Against a standing declaration only clear windows count; ambiguous ones neither add nor reset.
+        if (placement == declaredPrior && cls != placement && !vote.clear) return
         evidenceS[cls] = (evidenceS[cls] ?: 0.0) + seconds
         if (placement == Placement.UNKNOWN) {
             val total = evidenceS.values.sum()
@@ -151,7 +170,7 @@ class PlacementDetector(declared: Placement?) {
             contraryClass = cls
             contraryS = seconds
         }
-        // A user declaration is a strong prior: overturning it takes as much evidence as leaving UNKNOWN.
+        // A user declaration is a strong prior: overturning it takes as much clear evidence as leaving UNKNOWN.
         val required = if (placement == declaredPrior) LEAVE_UNKNOWN_S else CHANGE_AFTER_S
         if (contraryS >= required) {
             placement = cls
@@ -176,10 +195,15 @@ class PlacementDetector(declared: Placement?) {
         const val WINDOW_S = 10.0
         const val LEAVE_UNKNOWN_S = 60.0
         const val CHANGE_AFTER_S = 30.0
-        const val STRONG_VIBRATION_RMS = 1.2 // m/s² (estimate)
-        const val MOUNTED_MIN_VIBRATION_RMS = 0.9 // m/s² (estimate)
-        const val MOUNTED_MAX_ROTATION = 0.1 // rad/s (estimate)
+        /** Rigidity for a MOUNTED vote (v0.3.2: 0.1 → 0.08 rad/s, 25 % below the field pocket minimum 0.107). */
+        const val MOUNTED_MAX_ROTATION = 0.08 // rad/s
         val MOUNTED_MAX_SPREAD = 1.5 * kotlin.math.PI / 180 // rad (estimate)
+        /** Clear rigidity, needed to overturn a BODY/BAG declaration. */
+        const val CLEAR_MOUNT_ROTATION = 0.05 // rad/s
+        val CLEAR_MOUNT_SPREAD = 1.0 * kotlin.math.PI / 180 // rad
+        /** Clear non-rigidity, needed to overturn a MOUNTED declaration (field pocket median 0.19 rad/s). */
+        const val CLEAR_BODY_ROTATION = 0.15 // rad/s
+        val CLEAR_BODY_SPREAD = 3.0 * kotlin.math.PI / 180 // rad
         const val BAG_ROTATION = 0.6 // rad/s (estimate)
         val BAG_SPREAD = 10.0 * kotlin.math.PI / 180 // rad (estimate)
         const val BAG_MIN_ROTATION_WITH_SPREAD = 0.4 // rad/s (estimate)
@@ -201,7 +225,8 @@ class PlacementDetector(declared: Placement?) {
  *    of degrees for good. Rotation about the vertical is indistinguishable from the bike yawing with the phone's gyro
  *    alone; a pure twist in the pocket is absorbed by the forward-axis regression's forgetting instead;
  *  - orientation: the down vector in the phone frame, smoothed over ≈ 1.5 s in "reference" states where the bike is
- *    upright (straight and steady, or stopped), differs by more than 25° between two reference states. Leaning in
+ *    upright (steady straight riding; v0.3.2: no longer stops, where a pocket tilts with the leg as a foot goes
+ *    down), differs by more than 25° between two reference states. Leaning in
  *    corners rotates d̂ too, so corners are never compared directly. This catches changes the gyro missed (e.g.
  *    during an IMU gap).
  */
@@ -224,6 +249,10 @@ class PlacementChangeDetector {
     var rotationChanges = 0
         private set
     var orientationChanges = 0
+        private set
+
+    /** Angle of the last change found by the orientation criterion (rad; diagnostics). */
+    var lastOrientationChangeRad = Double.NaN
         private set
 
     /** Last evaluated rotation between the averaged ends of the window (rad); NaN when not evaluated (diagnostics). */
@@ -300,6 +329,7 @@ class PlacementChangeDetector {
         }
         val angle = acos((ref dot current).coerceIn(-1.0, 1.0))
         if (angle > THRESHOLD_RAD) {
+            lastOrientationChangeRad = angle
             reference = current
             changes++
             orientationChanges++

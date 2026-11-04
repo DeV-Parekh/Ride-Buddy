@@ -143,6 +143,30 @@ fun savitzkyGolayDerivative(x: DoubleArray, dtS: Double, halfWindow: Int): Doubl
     return out
 }
 
+/**
+ * Savitzky–Golay second derivative on a uniform grid: the quadratic fit over a symmetric window of 2m+1 points has
+ * curvature 2c with c = Σ(k² − S₂/N)·x_k / Σ(k² − S₂/N)², S₂ = Σk², N = 2m+1 (Savitzky & Golay 1964), divided by
+ * the squared step. The window shrinks symmetrically near the ends (0 at the first and last sample).
+ */
+fun savitzkyGolaySecondDerivative(x: DoubleArray, dtS: Double, halfWindow: Int): DoubleArray {
+    val n = x.size
+    val out = DoubleArray(n)
+    for (i in 0 until n) {
+        val m = minOf(halfWindow, i, n - 1 - i)
+        if (m == 0) continue
+        val mean = m * (m + 1) / 3.0 // S₂/N for k = −m..m
+        var num = 0.0
+        var den = 0.0
+        for (k in -m..m) {
+            val w = k * k - mean
+            num += w * x[i + k]
+            den += w * w
+        }
+        out[i] = 2 * num / den / (dtS * dtS)
+    }
+    return out
+}
+
 /** Centred moving average over 2·halfWindow+1 samples (window shrinks at the ends). */
 fun movingAverage(x: DoubleArray, halfWindow: Int): DoubleArray {
     val n = x.size

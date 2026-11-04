@@ -287,7 +287,7 @@ class RideProcessor(val config: RideConfig) {
         val leanValue = if (useAttitude) s.leanAtt else s.leanKin
         val leanSd = if (useAttitude) s.leanAttSd else s.leanKinSd
         var leanCap = imuCap
-        if (s.speedMps.isFinite() && s.speedMps < LeanModel.LOW_CONFIDENCE_SPEED_MPS) leanCap = leanCap.cap(Confidence.LOW)
+        if (s.speedMps.isFinite()) leanCap = leanCap.cap(LeanModel.speedCap(s.speedMps))
         if (s.flags and TickFlags.BODY_YAW != 0 && !useAttitude) leanCap = leanCap.cap(Confidence.LOW)
         if (useAttitude && config.mountIsHandlebar && s.speedMps < 8.0) leanCap = leanCap.cap(Confidence.MEDIUM)
         if (placement == Placement.BAG) leanCap = leanCap.cap(Confidence.LOW) // audit H6

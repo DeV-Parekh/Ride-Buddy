@@ -180,8 +180,20 @@ internal class RidePipeline(private val config: RideConfig) {
     fun distanceGapVarianceM2(): Double = closedGapVarM2 + sq(openGapSdM)
 
     // Placement bookkeeping.
-    var placementChanges = 0
+    /** Every detected change or reclassification, including the phone being stowed before and taken out after riding. */
+    var placementChangesDetected = 0
         private set
+    private val placementChangeTimesNs = ArrayList<Long>()
+    private var firstMovingNs = Long.MIN_VALUE
+    private var lastMovingNs = Long.MIN_VALUE
+
+    /**
+     * Placement changes between two moving periods (v0.3.2). A change before the bike first moved (the phone being
+     * pocketed or mounted after pressing start) or after it last moved (taken out at the end) affects no measurement
+     * and is not a change of where the phone rode (field test 1). Live, a change counts once riding resumes after it.
+     */
+    val placementChanges: Int
+        get() = placementChangeTimesNs.count { it > firstMovingNs && it <= lastMovingNs && firstMovingNs != Long.MIN_VALUE }
     private var lastPlacementChangeNs = Long.MIN_VALUE
     private var lastPlacement = placementDetector.placement
     val placementSeconds = mutableMapOf<Placement, Double>()
@@ -658,7 +670,11 @@ internal class RidePipeline(private val config: RideConfig) {
             val residual = if (xHat != null) omegaH - xHat * rollKinRate else omegaH
             placementDetector.onRidingTick(dt, withinVar, residual, down, straightRoad)
         }
-        val upright = down != null && (steadyStraight || still)
+        // Reference states are steady straight riding only (v0.3.2). Stops were references too, but a phone in a
+        // trouser pocket tilts with the leg when the rider puts a foot down: field test 1 had a 26° difference between
+        // riding and a traffic stop, a false placement change. A phone moved during a stop is still found at the first
+        // steady straight afterwards, and by the rotation criterion while it is moved.
+        val upright = down != null && steadyStraight
         var placementChanged = down != null && changeDetector.onTick(dt, down, upright)
         // Tilt-changing rotation relative to the bike (see PlacementChangeDetector). The roll term needs the forward
         // axis; without it (e.g. the regression has just noticed the move) the upright gating alone cancels the roll.
@@ -667,9 +683,13 @@ internal class RidePipeline(private val config: RideConfig) {
             val residual = if (xHat != null) omegaH - xHat * leanRate else omegaH
             placementChanged = changeDetector.onRotation(dt, residual, bikeUpright)
         }
+        if (moving) {
+            if (firstMovingNs == Long.MIN_VALUE) firstMovingNs = endNs
+            lastMovingNs = endNs
+        }
         if (placementChanged) onPlacementStepChange(endNs)
         if (placementDetector.placement != lastPlacement) {
-            if (lastPlacement != Placement.UNKNOWN) placementChanges++
+            if (lastPlacement != Placement.UNKNOWN) recordPlacementChange(endNs)
             lastPlacement = placementDetector.placement
             lastPlacementChangeNs = endNs
         }
@@ -933,14 +953,21 @@ internal class RidePipeline(private val config: RideConfig) {
     )
 
     private fun onPlacementStepChange(tNs: Long) {
-        placementDetector.onPlacementChanged()
+        val beforeRiding = placementDetector.onPlacementChanged()
         axis.reset(keepWeakPrior = true)
         mountReference.reset()
         eskf.inflateTilt(0.1, null)
         yawNoise.reset()
+        recordPlacementChange(tNs)
+        // Stowed where the rider declared it before riding: the placement is known, only R_vp is re-learnt.
+        if (beforeRiding && placementDetector.placement != Placement.UNKNOWN) return
         lastPlacementChangeNs = tNs
-        placementChanges++
         lastPlacement = Placement.UNKNOWN
+    }
+
+    private fun recordPlacementChange(tNs: Long) {
+        placementChangesDetected++
+        if (placementChangeTimesNs.size < MAX_PLACEMENT_CHANGES_KEPT) placementChangeTimesNs.add(tNs)
     }
 
     // ---------------------------------------------------------------- live head prediction
@@ -1099,6 +1126,7 @@ internal class RidePipeline(private val config: RideConfig) {
         const val JERK_TICKS = 4
         const val BODY_YAW_SLEW = 40.0 // m/s³: faster than any bike roll-in (≈ 10–25 m/s³)
         const val BODY_YAW_HOLD_NS = 500_000_000L
+        const val MAX_PLACEMENT_CHANGES_KEPT = 10_000
         const val STRAIGHT_YAW_SLOW = 0.05 // rad/s, 1 s-averaged yaw rate on a straight road
         const val STRAIGHT_HOLD_S = 2.0
         const val UPRIGHT_LEAN_RAD = 0.1 // ≈ 6°
