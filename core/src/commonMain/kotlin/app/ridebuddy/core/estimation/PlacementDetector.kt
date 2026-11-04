@@ -46,6 +46,14 @@ class PlacementDetector(declared: Placement?) {
 
     data class Features(val hfRmsMps2: Double, val residualRotationRadps: Double?, val downSpreadRad: Double?)
 
+    /** One closed window: its features, the class it voted for (null = no vote) and the placement after it. */
+    data class WindowRecord(val ridingS: Double, val features: Features, val vote: Placement?, val placementAfter: Placement)
+
+    /** Closed windows, oldest first, at most [MAX_WINDOW_LOG] (≈ 5.5 h of riding); for diagnostics and field analysis. */
+    val windowLog: List<WindowRecord> get() = log
+    private val log = ArrayList<WindowRecord>()
+    private var ridingS = 0.0
+
     val confidence: Confidence
         get() {
             if (placement == Placement.UNKNOWN) return Confidence.LOW
@@ -72,6 +80,7 @@ class PlacementDetector(declared: Placement?) {
         straight: Boolean,
     ) {
         windowS += dtS
+        ridingS += dtS
         hfVarSum += withinTickAccelVar
         dynTicks++
         if (straight) {
@@ -102,8 +111,11 @@ class PlacementDetector(declared: Placement?) {
             val meanDown = straightDownSum.normalized()
             spread = sqrt(straightDowns.sumOf { val a = acos((it dot meanDown).coerceIn(-1.0, 1.0)); a * a } / straightDowns.size)
         }
-        lastFeatures = Features(hfRms, rot, spread)
-        classify(hfRms, rot, spread)?.let { addEvidence(it, windowS) }
+        val features = Features(hfRms, rot, spread)
+        lastFeatures = features
+        val vote = classify(hfRms, rot, spread)
+        vote?.let { addEvidence(it, windowS) }
+        if (log.size < MAX_WINDOW_LOG) log.add(WindowRecord(ridingS, features, vote, placement))
         resetWindow()
     }
 
@@ -173,6 +185,7 @@ class PlacementDetector(declared: Placement?) {
         const val BAG_MIN_ROTATION_WITH_SPREAD = 0.4 // rad/s (estimate)
         private const val MIN_STRAIGHT_TICKS = 40
         private const val MAX_DOWN_SAMPLES = 400
+        const val MAX_WINDOW_LOG = 2000
     }
 }
 
