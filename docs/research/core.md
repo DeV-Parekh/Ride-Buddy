@@ -854,3 +854,83 @@ of cornering ticks, so a flat `low` made almost every corner `low`.
 - [S8] Rider Magazine, "Which way do you lean?": https://ridermagazine.com/motor-school-with-quinn-redeker-which-way-do-you-lean/
 
 Only abstracts or excerpts of S1–S3 were read. The resonance figures and the steady-turn statement come from those.
+
+## 17. Braking practice drills: `BrakingDrill` (feature A5, 2026-11-04)
+
+### 17.1 Where the analysis lives, and why
+
+The drill needs the **IMU-rate fused** deceleration and speed of each stop: the onset instant, the rise to full braking,
+the held level, and ∫v dt from onset to standstill. The ride's stored `RideResult` only has `extras.brakingEvents`
+(start/end/peak/jerk, no speed at onset, no distance, merged events) and `summary.accel` maxima, so it cannot answer
+"how far did that stop take" or "how long did the squeeze take". The 20 Hz post-ride series inside core
+(`AnalysisSeries`: RTS-smoothed GNSS+IMU speed, zero-phase 3 Hz longitudinal acceleration with its per-tick sd, yaw
+rate, `longFromImu`) has all of it, so the analysis is a **pure core function** over that series:
+`BrakingDrill.analyze(processor: RideProcessor (finished), BrakingDrillOptions): BrakingDrillResult` (also
+`BrakingDrill.analyze(Input, options)` over plain arrays for synthetic tests) and `WireJson.analyzeBrakingDrill`.
+The engine calls it after replaying the drill ride's `.rbr` files (engine.md §17), so the stored result stays exactly the
+ride result. **No existing output changes**: the ride JSON, fixtures and DB payloads are untouched, so `CORE_VERSION`
+stays 0.3.2 (a bump would also split the rolling style profiles by version, StyleAggregator). The drill payload carries its
+own `schemaVersion` 1 and the `coreVersion` that produced it.
+
+### 17.2 Method
+
+| Step | Rule | Why |
+|---|---|---|
+| Stop | speed falls below 1 m/s and stays below it for 1 s, after moving > 2 m/s since the previous stop | the smoothed GNSS speed hovers at 0.2–0.6 m/s for seconds after a real stop (Doppler noise is rectified at standstill; seen in the simulator dump of a jacket-pocket run) — a 0.3 m/s threshold found the stop up to 3 s late and lost reps |
+| Braking phase | walk back from the stop while speed is not rising (0.05 m/s tolerance), ≤ 15 s | |
+| Peak | max of the 0.2 s moving average of the deceleration | same definition as `LongitudinalEvents` |
+| Plateau | median deceleration over the ticks ≥ 50 % of the peak | a pocket wobbles ±0.4 m/s² at 1–2 Hz on the hold; "90 % of the single highest instant" was reached late (build-up read 0.53 s for a true 0.28 s) |
+| Onset | last upward crossing of max(20 % of plateau, 0.5 m/s²) before the peak | consistent with the 20→80 % jerk definition; the floor ignores throttle-off engine braking |
+| Stop instant | the earlier of speed < 0.15 m/s and the deceleration ending (< 0.3 m/s² at < 1.5 m/s) | the IMU sees the stop itself; GNSS speed lags it |
+| Stopping distance | ∫v dt on the fused speed from onset to the stop instant ("GNSS ∫v plus IMU") | |
+| Average deceleration | **mean fully developed deceleration** (MFDD, the UN ECE R13/R78 brake-test definition, from v_b = 0.8 v₀ to v_e = 0.1 v₀) computed as ∫a·v dt / ∫v dt over that speed span, which equals (v_b² − v_e²)/(2Δs) for a = −dv/dt | the speed-only form (v_b² − v_e²)/(2Δs) read ≈ 8 % low because the speed smoother stretches Δs; the IMU form has a −0.04…−0.07 m/s² median error |
+| Build-up | onset → 90 % of plateau, mapped back through the filter's own response to linear ramps (`RampCalibration`, 40 ramps 0.05–2 s through the same `zeroPhaseLowPass(3 Hz)`); below 0.2 s it is "below resolution" | the 3 Hz zero-phase filter smears short ramps |
+| Onset jerk | 0.6·plateau / (t₈₀ − t₂₀) with the same calibration | the summary's jerk definition |
+| Exclusions | run-up above cap + 0.3 m/s (≈ 1 km/h); v₀ < 3.5 m/s; peak < 1.5 m/s² (rolled to a stop); \|∫ψ̇ dt\| > 15° above 2 m/s while braking; any NaN or gap in the stop | |
+| Session cap | `overSpeedCap` when the smoothed speed ever exceeded cap + 0.3 m/s | the app discards such a session (research A5: "the drill aborts and records nothing above 40 km/h") |
+| Consistency | with ≥ 3 reps: mean, min, max, sample sd, the typical **random** per-rep sd (the shared 10 % peak-filter term is left out: it moves every rep the same way), CV, `withinMeasurementNoise` = sd ≤ measurement sd; confidence by rep count (≥ 8 high, ≥ 5 medium) | so "your stops varied" is said only when the phone can tell |
+
+**Uncertainty and confidence.** Peak: √(longSd² + (0.1·peak)²) (audit H7: every event peak adds 10 %); > 20 %
+GNSS-sourced ticks → LOW, sd + 50 % of the value, timing hidden (`FORWARD_AXIS_NOT_LEARNT`). Distance:
+√((mean speed sd · stop time)² + (v₀ · 0.05 s)²) (0.5 s onset sd when GNSS-sourced, then LOW), confidence by a drill rule
+(high ≤ 5 %, medium ≤ 12 % of the distance), capped at medium until the GNSS lag estimate is adopted. MFDD:
+√((mean longSd / √(span/0.3 s))² + (0.06·value)²) (0.3 s = correlation time of the 3 Hz signal; 6 % = forward-axis angle,
+scale and filter, shared). Build-up: sd 0.06 s; HIGH only mounted (and declared mounted), otherwise MEDIUM, LOW when below
+resolution. Jerk: LOW in a pocket, MEDIUM mounted (audit P8: THIGH p10/p90 of onset jerk 0.66–1.33 × truth). Timing is
+hidden (`PHONE_POSITION`) when the rider says jacket pocket or bag (audit M9: jacket p10/p90 0.17–2.3 × truth) and
+(`PLACEMENT_UNCERTAIN`) when core's placement at the peak is UNKNOWN or BAG.
+
+**No reaction time.** The phone knows no stimulus time; an audio cue's output latency (Bluetooth helmet sets: 100–300 ms [estimate])
+is the size of the quantity (features.md §3.7). The distance is from brake onset, and the UI says so.
+
+### 17.3 Simulator survey (`BrakingDrillTest.measuresEveryStopWithinItsStatedUncertainty`)
+
+Session: 90 s warm-up (three pull-aways and stops, then a 20 s straight), then 6 straight stops from 25–35 km/h with
+peak 2.5–4.5 m/s² and ramps 0.3–0.6 s; THIGH, MOUNTED, JACKET × seeds 1–3 = 54 drill reps. Truth uses the same
+definitions on the simulator's exact 20 Hz along-path deceleration and distance (crossings interpolated).
+
+| Placement | Reps | Peak error, median / max | MFDD error, median / max | Distance error, median / max | Build-up error, median / max |
+|---|---|---|---|---|---|
+| THIGH | 18 | +0.09 / 0.40 m/s² | −0.07 / 0.19 m/s² | −0.38 / 0.81 m | +0.01 / 0.14 s |
+| MOUNTED | 18 | +0.10 / 0.14 m/s² | −0.04 / 0.10 m/s² | −0.21 / 0.88 m | −0.01 / 0.06 s |
+| JACKET | 18 | +0.28 / 0.51 m/s² | −0.06 / 0.62 m/s² | −0.44 / 4.02 m (a GNSS-sourced first stop, LOW, sd 4.2 m) | hidden |
+
+Worst |z| over every peak, distance, MFDD and v₀ = 2.28; every build-up within 3 sd. Distances read ≈ 3 % short
+(the smoothed speed is ≈ 0.2 m/s low at onset), inside the stated sd. Other tests: a run-up to 46 km/h is
+`EXCEEDED_SPEED_CAP` and flags the session; a 0.9 m/s² roll-out is `NO_FIRM_BRAKING`; a stop from 3 m/s is `TOO_SLOW`;
+synthetic stops with 0.25 rad/s yaw are `NOT_STRAIGHT`; a speed gap is `DATA_GAP`; an exact synthetic 3 m/s² stop reads
+3.0 ± 0.05 with build-up 0.28 s (truth 0.28); GNSS-sourced stops hide timing and are LOW; consistency is null with 2
+reps, `withinMeasurementNoise` for 3.0/3.05/2.95/3.0 and not for 2/4/3/5 m/s²; options above 40 km/h are rejected.
+
+### 17.4 Limits
+
+- Simulation only. The simulator's thigh pocket sways more at low frequency than the field pocket and has no 5–10 Hz
+  body resonance (field-test-1 §6); the wobble on the hold is therefore a simulator property. Field check: 10 stops
+  from 30 km/h in an empty lot, pocket and a mounted second phone, compare reps.
+- Stops on a slope: the forward-axis regression removes gravity only through the attitude filter; a 5 % grade adds
+  ≈ 0.5 m/s² to the measured deceleration (assumption: drills are on level ground — the safety copy says so).
+- A stop that is not separated from the next run-up by ≥ 1 s below 1 m/s is not a stop (rolling restarts are not reps).
+
+Sources: UN ECE Regulation No. 78 (motorcycle braking; MFDD definition, 03 series consolidated text, UNECE WP.29) —
+the definition only, regulatory minimum values were not verified here (the UNECE and mirror PDFs are outside this
+session's network allowlist); audit-core-accuracy H7, M9, P8; features.md §3.7.

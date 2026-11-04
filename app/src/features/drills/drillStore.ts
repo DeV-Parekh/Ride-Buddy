@@ -8,7 +8,7 @@ import type { StoredDrillSession } from './drillLogic';
 
 /**
  * Drill sessions live in `app_meta` (keys `drill_session:<id>`), so the data export and "Delete all data" include them
- * with no schema change (docs/research/app.md §16). The underlying recording is a self-check ride (`is_self_test`),
+ * with no schema change (docs/research/app.md §17). The underlying recording is a self-check ride (`is_self_test`),
  * kept out of the ride history, the style profiles and same-road comparisons.
  */
 const SESSION_PREFIX = 'drill_session:';

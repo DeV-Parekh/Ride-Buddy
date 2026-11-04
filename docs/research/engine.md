@@ -865,3 +865,74 @@ Sources (§15–§16):
 - [S-RS] Android 15 restricted settings for sideloaded apps (news reports, not Google docs):
   https://9to5google.com/2024/09/12/android-15-sideloaded-apps-restrictions/ ,
   https://www.androidauthority.com/android-15-restricted-settings-sideloading-3481098/
+
+## 17. Braking drills and break/voice prompts (features A5, A6; 2026-11-04)
+
+### 17.1 `analyzeBrakingDrill(rideId, optionsJson)` (A5)
+
+A drill is an ordinary recording started with `selfTest: true` (so it stays out of history, style profiles, same-road
+and the GNSS-lag prior). After it is stopped, the module (UI process, `Dispatchers.Default`) runs
+`drill/BrakingDrillCall`: read the journal (refused while it is open: `INVALID_ARGUMENT`), refuse recordings over 8 MiB
+(≈ 45 min at ≈ 10 MB/h) so the UI process never replays hours, `RideRecovery.restore` + `finish` with the journal's
+`RideConfig`, then core `WireJson.analyzeBrakingDrill` (core.md §17). Read-only: nothing is written; `result.json` stays
+the ride result (test: a second call gives the same JSON, the stored result is unchanged). Bad options →
+`INVALID_ARGUMENT`; unknown ride or no raw → `NOT_FOUND`. The verify test records a simulated drill through
+`RideSession`, checks ≥ 4 reps and writes `src/__tests__/fixtures/braking-drill.json` (shape-checked;
+`RB_UPDATE_FIXTURES=1` rewrites it), which the TS schema test parses. Why replay and not the stored result: the stored
+`extras.brakingEvents` have no onset speed, no distance and merged events; the IMU-rate fused series exists only inside
+core during `finish`.
+
+### 17.2 Break reminder and voice prompts (A6)
+
+`voice/VoicePolicy` (Android-free, JVM-tested) + `voice/VoicePrompter` (Android), created in `began()` (start and
+recovery) and released in `stopLoops()`; one `onTick(lastLive)` per second on `rb-engine`. Settings are a file the UI
+process writes (`engine/voice-settings.json`, via `setVoiceSettings`; the service re-reads it every 30 s on a background
+thread, so a change applies mid-ride without new IPC). The break timer is persisted in `engine/voice-state.json` (keyed by
+ride id, written on a background thread on every change), so a killed-and-recovered service keeps it.
+
+| Rule | Value | Source / why |
+|---|---|---|
+| Break | a stop (motion ≠ MOVING) or user pause of ≥ 10 min | research A6 (features.md §3.8): a 5 min stop must not reset |
+| Riding time | moving time since the end of the last break | "2 h of riding" is the driver-fatigue rule borrowed for riders (SWOV/DfT review); a **time rule**, labelled so |
+| Interval | 60–180 min, default 120 | features.md §5 A6 |
+| Repeat | after 20 min of further riding | "one prompt, then silence for 20 min" |
+| Calm moment | not braking, no corner phase, \|a_long\| and \|a_lat\| < 1.5 m/s²; wait ≤ 120 s, then a **silent** notification (a summary is dropped) | never startle the rider during hard braking or in a corner |
+| Summary (optional) | every 15/30/60 min of riding: "Riding time 1 hour 20 minutes. Distance 42 kilometres." | **never speed** (founder §2 rule 3) |
+| No prompt while stopped | | the rider may already be on the break |
+
+**Delivery.** Break reminder = notification on the new channel `ride_breaks` (IMPORTANCE_DEFAULT: the phone's own
+notification sound; respects silent and Do Not Disturb by itself). With voice on: `TextToSpeech` in the `:engine`
+process with `AudioAttributes(USAGE_ASSISTANCE_NAVIGATION_GUIDANCE, CONTENT_TYPE_SPEECH)` and an `AudioFocusRequest`
+of `AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK`, abandoned in the utterance listener; the written copy then goes on the silent
+channel `ride_breaks_quiet`, so the rider does not hear both. Speech is skipped (notification instead, outcome logged
+`voice_prompt … NOTIFIED_<reason>`) when the ringer is silent or vibrate, the interruption filter is not ALL (Do Not
+Disturb), the audio mode is a call/ringtone, focus is refused, or no TTS voice is ready (en-IN, else en-GB, en-US).
+`AndroidManifest.xml` declares `<queries><intent android.intent.action.TTS_SERVICE/></queries>`: on Android 11+ the
+app cannot see the TTS engine without it (package visibility).
+
+**The YouTube question.** Android 8+ ducks the current player automatically on a transient-may-duck request only if
+that player uses `USAGE_MEDIA`/`USAGE_GAME`, is **not** playing `CONTENT_TYPE_SPEECH`, and did not call
+`setWillPauseWhenDucked(true)` [A6-1]. Players that declare speech content (podcasts, many video apps) or opt out receive
+`AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK` and usually **pause**; some do not resume (media-samples #116 [A6-2],
+features.md §2). So the outcome is per app and per phone and cannot be decided in code: Settings → Breaks & voice
+offers **"Notification sound only"** (`voiceMode SOUND_ONLY`: no speech, no summary, the notification with sound) and
+a **"Play a test prompt"** button (`testVoicePrompt`, same checks and focus, from the UI process) so the founder can
+check it with YouTube playing.
+
+**Tests** (`verify/.../DrillAndVoiceTest.kt`, JVM): the 2 h rule with a 5 min stop that does not reset and a 12 min stop
+that does; the 20 min repeat; restore after a "restart" from the persisted JSON (no early repeat); a 15 min user pause is
+a break; nothing while braking, then speech at the first calm second; 2 min of braking → silent notification; summaries
+only with voice + SPEECH, never containing "speed"/"per hour"; settings validation (30 min, 7 min summary, unknown mode
+and units rejected; a damaged file → defaults: reminder on, voice off); a state of another ride is ignored. Android
+code (`VoicePrompter`) is typechecked against API 35 and the API-29 floor; not run (no device here).
+
+**Not verified (needs the phone):** how YouTube/Spotify on HyperOS react to the duck request; whether HyperOS throttles
+TTS in a background process; the default TTS engine on the POCO X5 Pro has an English voice installed.
+
+Sources:
+- [A6-1] Android developers, "Manage audio focus" (automatic ducking conditions, `setWillPauseWhenDucked`, Android 12
+  fade-out): https://developer.android.com/media/optimize/audio-focus
+- [A6-2] android/media-samples issue #116 (apps pausing on transient-may-duck), cited in features.md §2
+- `AudioFocusRequest` reference: https://developer.android.com/reference/android/media/AudioFocusRequest
+- Package visibility for TTS (`TTS_SERVICE` intent query): https://developer.android.com/training/package-visibility/use-cases
+- SWOV, motorcycle rider fatigue review (the 2 h rule is from driver research): https://swov.nl/en/publicatie/motorcycle-rider-fatigue-review

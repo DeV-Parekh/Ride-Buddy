@@ -565,6 +565,45 @@ own earlier rides from local storage. Each input is an object with `summary` and
   times, no stretch durations and no "fastest" anything. Speeds are compared only with the rider's own earlier run of
   the same corner. At most 50 previous rides are considered (the newest).
 
+### 5.7 Braking drill result (v1.12, on-device only; feature A5)
+
+Core `BrakingDrill.analyze` over a finished drill ride (a ride recorded with `selfTest: true` and replayed from its
+`.rbr` files by the engine call `analyzeBrakingDrill`). Never part of `submit_ride`; never compared across riders.
+Method and simulator accuracy: docs/research/core.md §17. All accelerations are **magnitudes in m/s²** (≥ 0), offsets are
+seconds from the ride start, every measured quantity is a §3 `MeasuredValue`.
+
+`BrakingDrillOptions` (input): `targetSpeedMps: number | null` (≤ 40 km/h, else rejected), `speedCapMps` (default and
+maximum 40 km/h = 11.111 m/s; larger values are clamped), `phonePosition: TROUSER_POCKET | JACKET_POCKET | BAG | MOUNTED`.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `schemaVersion` | 1 | |
+| `rideId`, `coreVersion` | string | |
+| `options` | as above, with the cap actually used | |
+| `reps[]` | `BrakingDrillRep` | each measured straight-line stop, in time order (never ranked) |
+| `excluded[]` | `{ stopOffsetS, onsetOffsetS \| null, reason, runUpMaxSpeedMps }` | `reason` ∈ `EXCEEDED_SPEED_CAP`, `TOO_SLOW` (onset < 3.5 m/s), `NOT_STRAIGHT` (\|Δψ\| > 15°), `DATA_GAP`, `NO_FIRM_BRAKING` (peak < 1.5 m/s²) |
+| `overSpeedCap` | boolean | the speed exceeded cap + 0.3 m/s at any time; the app **MUST** discard the session |
+| `maxSpeedMps` | number \| null | |
+| `consistency` | null with < 3 reps; else `{ peakDecelMps2, meanDecelMps2, buildUpS }`, each `DrillSpread \| null` | |
+
+`BrakingDrillRep`: `index`, `onsetOffsetS` (deceleration rises through max(20 % of the held level, 0.5 m/s²)),
+`stopOffsetS`, `startSpeedMps` (at onset), `peakDecelMps2` (highest 0.2 s mean), `meanDecelMps2` (**MFDD**, the UN ECE
+R78 definition from 0.8·v₀ to 0.1·v₀), `stoppingDistanceM` (∫v dt from onset to standstill), `stoppingTimeS`, `buildUpS`
+(onset → 90 % of the held level; value null when `timingHidden`), `buildUpBelowResolution` (faster than 0.2 s; the value
+then holds 0.2), `onsetJerkMps3` (0.6·level / (t₈₀ − t₂₀)), `timingHidden` ∈ `PHONE_POSITION` (jacket pocket or bag),
+`FORWARD_AXIS_NOT_LEARNT` (> 20 % of the stop's deceleration from 1 Hz GNSS) or `PLACEMENT_UNCERTAIN` (core placement
+UNKNOWN or BAG), or null; `imuShare`, `runUpMaxSpeedMps`, `placement`.
+
+`DrillSpread`: `mean`, `min`, `max`, `spreadSd` (sample sd across reps), `measurementSd` (typical random 1σ of one rep),
+`cvPct`, `withinMeasurementNoise` (`spreadSd ≤ measurementSd`), `repCount`, `confidence` (≥ 8 reps high, ≥ 5 medium,
+else low).
+
+Confidence rules specific to this payload: peak and MFDD use §3.2 acceleration; a GNSS-sourced stop is `low` (peak sd
++ 50 % of the value); stopping distance is `high` ≤ 5 %, `medium` ≤ 12 % of the value (1σ), capped `medium` until the
+GNSS lag estimate is adopted, `low` when GNSS-sourced; build-up `high` only when both declared and detected MOUNTED,
+else `medium`, `low` below resolution; onset jerk `medium` mounted, else `low`. There is **no reaction time** field and
+there MUST NOT be one (the phone knows no stimulus time).
+
 ### 5.4 Group style cards (no rankings, normative)
 
 - There MUST NOT be leaderboards, ranks, positions or performance-sorted lists anywhere: API, DB functions or UI. Every group listing is in **join order**.
@@ -1040,6 +1079,16 @@ Local features that never touch recording or the live screen; on for the interna
 | `garage_reminders` | `true`: maintenance and document reminders, local notifications |
 | `journal_share` | `true`: ride notes, tags, photos and the share card (no speed; route ends trimmed 500 m) |
 
+### 11.2 App feature flags for A5, A6 (v1.12)
+
+Rider toggles (Settings → Feature flags); none changes what is recorded.
+
+| Key | Default |
+|---|---|
+| `braking_drills` | `true`: braking practice drills (§5.7) |
+| `break_reminder` | `true`: a time-rule break reminder as a notification from the engine (default 2 h of riding since the last stop of ≥ 10 min) |
+| `voice_prompts` | `false`: spoken break reminders and optional ride-time/distance summaries from the engine (never speed) |
+
 ---
 
 ## 12. Error format and codes
@@ -1181,3 +1230,12 @@ WebSocket-only codes:
     `getEmergencyContacts`, `getCrashAlarmStatus`, `testCrashAlarm`, `crashAlarmOk`, `openCrashAlarmSettings`, `obdGetLive`,
     event `onCrashAlarm`, permission kind `sms`. Consent purpose `crash_detection` (§10, already in the enum) is now
     recorded by the app with notice `sos-2026-11-1`.
+- **v1.12 (2026-11-04)**: Braking practice drills (A5) and break reminder + voice prompts (A6) (docs/research/core.md §17,
+  engine.md §17, app.md §17). Additive; no existing field, payload or fixture changes; `coreVersion` stays 0.3.2.
+  - §5.7 (new): `BrakingDrillResult` from core `BrakingDrill.analyze` / `WireJson.analyzeBrakingDrill`; on-device only.
+  - §11.2 (new): flags `braking_drills` (on), `break_reminder` (on), `voice_prompts` (off).
+  - Engine API additions (normative in PHASE2_PLAN §1.2 / `DrillVoice.types.ts`): `analyzeBrakingDrill(rideId, options)`
+    (read-only replay of a finished drill ride), `setVoiceSettings`, `getVoiceSettings`, `testVoicePrompt`. Engine files
+    `engine/voice-settings.json` (written by the UI process, re-read by the service every 30 s) and
+    `engine/voice-state.json` (break timer across a service restart); notification channels `ride_breaks` (default
+    importance) and `ride_breaks_quiet` (silent copy after a spoken prompt).

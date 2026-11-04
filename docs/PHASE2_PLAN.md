@@ -250,6 +250,11 @@ export interface RideEngineApi {
   //   getEmergencyContacts(); getCrashAlarmStatus(): Promise<{ setup, alarm }>; testCrashAlarm() (visible only, never sends);
   //   crashAlarmOk(); openCrashAlarmSettings('FULL_SCREEN_INTENT'|'ALARM_CHANNEL'|'APP_DETAILS'): Promise<boolean>
   //   PermissionKind += 'sms' (SEND_SMS); event onCrashAlarm: CrashAlarmState
+  // + additive (2026-11-04, A5/A6, research/engine.md §17, CONTRACTS §5.7; types in src/DrillVoice.types.ts):
+  //   analyzeBrakingDrill(rideId, { targetSpeedMps, speedCapMps?, phonePosition }): Promise<BrakingDrillResult>
+  //                                                                 — read-only replay of a finished (selfTest) drill ride; ≤ 8 MiB raw
+  //   setVoiceSettings(s) / getVoiceSettings(): Promise<VoiceSettings> — break reminder + voice → engine/voice-settings.json
+  //   testVoicePrompt(s): Promise<{ outcome: 'SPOKEN'|'NOTIFIED'|'SILENT_MODE'|'DO_NOT_DISTURB'|'IN_CALL'|'FOCUS_DENIED'|'TTS_UNAVAILABLE' }>
 
   // events
   addListener<E extends keyof RideEngineEvents>(event: E, cb: (p: RideEngineEvents[E]) => void): { remove(): void };

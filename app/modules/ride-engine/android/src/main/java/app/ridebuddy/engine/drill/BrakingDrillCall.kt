@@ -16,8 +16,11 @@ import app.ridebuddy.engine.session.RideRecovery
  * series (onset, build-up, stopping distance), which only exist inside core during `finish` (engine.md §17).
  */
 object BrakingDrillCall {
-    /** A drill is a short session; longer rides are refused so the UI process never replays hours of data. */
-    const val MAX_DRILL_RAW_BYTES = 48L * 1024 * 1024
+    /**
+     * A drill is a short session: ≈ 10 MB of raw data per hour (a 3 h ride is 25–35 MB, PHASE2_PLAN §1.6), so 8 MiB is
+     * ≈ 45 min. Longer recordings are refused so the UI process never replays hours of data.
+     */
+    const val MAX_DRILL_RAW_BYTES = 8L * 1024 * 1024
 
     fun analyze(store: RideStore, rideId: String, optionsJson: String): String {
         try {
@@ -29,7 +32,7 @@ object BrakingDrillCall {
         if (journal.isOpen) throw EngineException(ErrorCode.INVALID_ARGUMENT, "the drill is still being recorded; stop it first")
         val bytes = store.rawBytes(rideId)
         if (bytes <= 0L) throw EngineException(ErrorCode.NOT_FOUND, "no raw data for $rideId")
-        if (bytes > MAX_DRILL_RAW_BYTES) throw EngineException(ErrorCode.INVALID_ARGUMENT, "this recording is too long for a braking drill")
+        if (bytes > MAX_DRILL_RAW_BYTES) throw EngineException(ErrorCode.INVALID_ARGUMENT, "this recording is too long for a braking drill (over about 45 minutes)")
         val restored = try {
             RideRecovery.restore(store, journal)
         } catch (e: Exception) {

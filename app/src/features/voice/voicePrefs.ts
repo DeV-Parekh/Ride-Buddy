@@ -7,7 +7,7 @@ import type { Units } from '@/format/units';
 import { drillVoiceApi } from '@/features/drills/drillStore';
 
 /**
- * Break reminder and voice prompts (feature A6, docs/research/app.md §16): the rider's own choices (stored in
+ * Break reminder and voice prompts (feature A6, docs/research/app.md §17): the rider's own choices (stored in
  * `app_meta` key `voice_prefs`), combined with the flags `break_reminder` / `voice_prompts` into the settings the
  * engine acts on. The engine keeps its copy in `engine/voice-settings.json` and re-reads it every 30 s mid-ride.
  */

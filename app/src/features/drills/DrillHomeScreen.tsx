@@ -36,7 +36,7 @@ export default function DrillHomeScreen() {
   const units = settings?.units ?? 'metric';
   const bikes = useBikes().data ?? [];
   const bike = bikes.find((b) => b.isDefault) ?? null;
-  const { service, invalidate } = useDrill();
+  const { service, invalidateSessions } = useDrill();
   const sessions = useDrillSessions().data ?? [];
   const engineState = useLiveStore((s) => s.engineState);
   const [target, setTarget] = useState<DrillTargetKmh>(20);
@@ -51,7 +51,7 @@ export default function DrillHomeScreen() {
     queryKey: drillKeys.pending,
     queryFn: async () => {
       const r = await service.resumePending();
-      if (r?.outcome) invalidate();
+      if (r?.outcome) invalidateSessions();
       return r ?? null;
     },
   });

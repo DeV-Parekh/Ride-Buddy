@@ -1,10 +1,10 @@
 import type { BrakingDrillRep, BrakingDrillResult, DrillExclusion, DrillPhonePosition, DrillSpread, DrillTimingHidden } from '@ride-engine';
 
 import type { LeanClass, LiveMetrics } from '@/engine/types';
-import { G0 } from '@/format/units';
+import { G0, NO_VALUE, type Formatted, type Units } from '@/format/units';
 
 /**
- * Braking practice drills (feature A5, docs/research/app.md §16): the live guidance state machine, the rider-facing
+ * Braking practice drills (feature A5, docs/research/app.md §17): the live guidance state machine, the rider-facing
  * reading of core's `BrakingDrillResult`, comparisons with the rider's own earlier sessions only, one coaching cue and
  * the context card. Pure and unit-tested; no speed glorification, no reaction time, no ranking.
  */
@@ -79,6 +79,12 @@ export const PHASE_TEXT: Record<DrillPhase, { title: string; body: string }> = {
 // ------------------------------------------------------------------------------------------------- reading results
 
 export const toG = (mps2: number): number => mps2 / G0;
+
+/** A stopping distance: metres with one decimal (feet whole); the ride formatter rounds to 10 m, too coarse here. */
+export function formatStopDistance(m: number | null | undefined, units: Units): Formatted {
+  if (m == null || !Number.isFinite(m)) return { value: NO_VALUE, unit: units === 'metric' ? 'm' : 'ft' };
+  return units === 'metric' ? { value: Math.max(0, m).toFixed(1), unit: 'm' } : { value: Math.round(Math.max(0, m) / 0.3048).toString(), unit: 'ft' };
+}
 
 export const EXCLUSION_TEXT: Record<DrillExclusion, string> = {
   EXCEEDED_SPEED_CAP: 'the run-up went above the 40 km/h cap',
@@ -208,7 +214,7 @@ export function spreadText(s: DrillSpread | null | undefined, format: (v: number
 }
 
 /**
- * Context with sources (docs/research/app.md §16). Figures are what riders reached in studies, never a target: the
+ * Context with sources (docs/research/app.md §17). Figures are what riders reached in studies, never a target: the
  * phone cannot measure grip, and the surface, tyres and brakes decide the limit.
  */
 export function brakingContext(leanClass: LeanClass | null): { lines: string[]; bikeLine: string; sources: string[] } {
@@ -236,6 +242,6 @@ export const SAFETY_POINTS: readonly string[] = [
   'Full gear: helmet, gloves, jacket, boots. A dry, clean, level surface; no sand, gravel, oil or paint lines.',
   'Leave plenty of room ahead and around you. Check behind before every run.',
   'Keep the bike upright and straight. Squeeze, don’t grab. Look ahead, not down.',
-  'Start gentle and from 20 km/h. Go firmer only when it feels easy. The drill stops above 40 km/h.',
+  'Start gentle and from 20 km/h. Go firmer only when it feels easy. Above 40 km/h the drill ends and nothing is kept (with the phone in a pocket you see this when you finish).',
   'Stop the session if you feel tired, the brakes fade, or anything feels wrong.',
 ];

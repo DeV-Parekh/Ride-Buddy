@@ -13,7 +13,7 @@ export const drillKeys = {
   pending: ['drills', 'pending'] as const,
 };
 
-export function useDrill(): { store: DrillStore; service: DrillService; invalidate: () => void } {
+export function useDrill(): { store: DrillStore; service: DrillService; invalidate: () => void; invalidateSessions: () => void } {
   const s = useServices();
   const qc = useQueryClient();
   return useMemo(() => {
@@ -22,6 +22,7 @@ export function useDrill(): { store: DrillStore; service: DrillService; invalida
       store,
       service: createDrillService({ engine: s.engine, rides: s.rideService, store }),
       invalidate: () => void qc.invalidateQueries({ queryKey: drillKeys.all }),
+      invalidateSessions: () => void qc.invalidateQueries({ queryKey: drillKeys.sessions }),
     };
   }, [s, qc]);
 }

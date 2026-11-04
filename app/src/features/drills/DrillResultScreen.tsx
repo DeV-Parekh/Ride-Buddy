@@ -12,13 +12,14 @@ import { Screen } from '@/design/components/Screen';
 import { Text } from '@/design/components/Text';
 import { space } from '@/design/tokens';
 import { displayMeasured } from '@/format/confidence';
-import { formatDistance, formatSpeed, type Units } from '@/format/units';
+import { formatSpeed, type Units } from '@/format/units';
 
 import {
   brakingContext,
   coachingCue,
   compareWithOwnSessions,
   EXCLUSION_TEXT,
+  formatStopDistance,
   POSITION_LABEL,
   spreadText,
   TIMING_HIDDEN_TEXT,
@@ -48,9 +49,7 @@ function Decel({ label, m }: { label: string; m: MeasuredValue }) {
 }
 
 function RepCard({ rep, units }: { rep: BrakingDrillRep; units: Units }) {
-  const dist = displayMeasured('Stopping distance', rep.stoppingDistanceM, (v) => formatDistance(v, units), {
-    formatSd: (v) => formatDistance(v, units),
-  });
+  const dist = displayMeasured('Stopping distance', rep.stoppingDistanceM, (v) => formatStopDistance(v, units));
   const v0 = displayMeasured('From', rep.startSpeedMps, (v) => formatSpeed(v, units));
   const build = rep.buildUpS.value != null ? displayMeasured('Build-up', rep.buildUpS, sText) : null;
   return (

@@ -827,3 +827,70 @@ plain-fake no-op, honest checklist), `features/obd/obd.test.ts` (code families, 
 notes), `features/__tests__/safetyScreens.test.tsx` (Emergency flow incl. test alarm, the warned experimental toggle,
 Bike Health off state, scan → connect → only-supported values → codes with manufacturer marking, no clear call),
 `modules/ride-engine/src/__tests__/safety.test.ts` (wrapper decode, event validation, rejections, unavailable engine).
+
+## 17. Braking practice drills (A5) and breaks & voice prompts (A6) (flags `braking_drills`, `break_reminder`, `voice_prompts`, 2026-11-04)
+
+### 17.1 Braking drill (`features/drills/`, Rider → Practice: braking drill → `/drills`)
+
+Flow: **safety first** card (empty closed area, never a public road or traffic, full gear, dry level surface, room
+around, squeeze don't grab, start at 20 km/h, stop if tired) with a "I am in an empty, safe place with full gear"
+switch that must be on before Start → target 20/30/40 km/h → where the phone is (trouser, jacket, bag, mounted; the
+jacket/bag note says timing is not shown) → Start records a self-check ride (`rideService.startRide({ selfTest: true })`)
+and remembers it as the pending drill (`app_meta` `drill_pending`) → `/drills/braking` guides live from the 5 Hz metrics:
+warm-up (≈ 1 min of riding first, so core learns the forward axis; GNSS-sourced stops are low, audit H7) → ready →
+run-up → at speed → braking → stop counted (only after reaching the target, haptic) → hold to finish → the engine
+measures the stops (`analyzeBrakingDrill`) → `/drills/<session>`.
+
+**40 km/h cap, twice.** Live: two ticks (0.4 s) above 40 km/h + 0.3 m/s end the drill: stop, delete the recording, keep
+nothing, explain why. In a pocket the screen is off and JS gets no live ticks, so the second guard is core:
+`overSpeedCap` (any speed above the cap) → the session is discarded with a message. The safety copy says both.
+
+**Result screen.** One cue first (most stops below 0.25 s build-up → "practise a progressive squeeze, about half a
+second"; varied stops not within measurement noise → "same squeeze every time first"; consistent → "a little firmer next
+session"). Consistency (from 3 stops; "very consistent" only when the spread is within the phone's own noise). Comparison
+**only with the rider's own earlier sessions** from a similar speed (±5 km/h, newest five), on the MFDD (independent of
+the start speed); a change is called only beyond 2 × the combined standard error, otherwise "no clear change". Per stop:
+peak and average deceleration in g and m/s² with ≈/± and confidence, stopping distance (m with one decimal — the ride
+formatter rounds to 10 m) from v₀, stop time, build-up (or why it is hidden). "Not counted" lists excluded stops with
+reasons. "What the numbers mean": peak vs MFDD, distance from brake onset and **no reaction time**, and context:
+
+| Context line | Source |
+|---|---|
+| Everyday stops ≈ 0.15–0.25 g; MSF 100 average braking ≈ 0.18 g; the founder's own firm stop 0.25 g | VTTI MSF 100 naturalistic study slides (figures read from search summaries of the slides; garbled text, treat as approximate); docs/research/field-test-1.md (2.45 m/s² max braking) |
+| Planned hard braking, experienced riders with ABS: 6.24–7.71 m/s² (0.64–0.79 g) | Huertas-Leyva et al., "Does ABS ensure good performance in emergency braking for less skilled motorcyclists?", Accident Analysis & Prevention 2023 (pubmed 37348453) |
+| Emergency stops without ABS ≈ 0.6–0.7 g on average, novices lower | Vavryn & Winkelbauer 2004 as reported by the IIHS 2011 review and secondary articles (0.67 g non-ABS average) |
+| Commuter/scooter (catalog `leanClass`): drum or CBS brakes and narrow tyres → expect lower; compare with yourself | [estimate] from the bike class; the catalog has no brake data |
+
+Never a target, never a ranking: the phone cannot measure grip.
+
+**Storage.** Sessions are `app_meta` rows `drill_session:<id>` (JSON with the core result) — no migration (another
+module is adding tables in parallel), and the data export and "Delete all data" cover `app_meta` already (test). The
+recording stays a hidden self-check ride; deleting a session deletes it and its raw data. A drill stopped elsewhere (live
+screen, app closed) is measured the next time `/drills` opens (`resumePending`).
+
+### 17.2 Breaks & voice prompts (`features/voice/`, Settings → Breaks & voice prompts)
+
+The rider's choices (`app_meta` `voice_prefs`: reminder on/off, 1–3 h, voice on/off, Spoken / Notification sound only,
+summary off/15/30/60 min) combine with the flags into the engine settings (`effectiveVoiceSettings`: a flag that is off
+wins). `VoiceSyncHost` (mounted beside `ReminderHost`) pushes them at start, after any `['flags']` invalidation (the
+Feature-flags screen) and after a units change; a failure is harmless (the engine defaults are reminder on, voice off).
+Copy: "This is a time rule … it does not measure tiredness"; the YouTube/pausing explanation and the "Notification
+sound only" fallback; silent/DND/calls respected; nothing during hard braking or a corner; "Play a test prompt" shows
+why a prompt was not spoken (silent mode, DND, call, focus refused, no TTS voice). Flags: `braking_drills` on,
+`break_reminder` on (notification), `voice_prompts` **off** (founder switches it on to test); all three are rider
+toggles in Settings → Feature flags.
+
+### 17.3 Tests
+
+`features/drills/drills.test.ts` (live machine: warm-up, run-up, counted stop, slow roll not counted, cap abort only
+after 0.4 s; own-history comparison clear/no-clear/none and ±5 km/h; cue variants and no "reaction"; low-confidence reps
+excluded; sourced context; start → finish saves and hides the ride; over-cap discards and deletes raw; abort; stopped
+elsewhere measured later; > 40 km/h rejected; export/wipe include sessions; engine without the calls →
+UNSUPPORTED_PLATFORM; prefs lenient parse, flags win, sync never throws), `features/drills/drillScreens.test.tsx`
+(Start disabled until safe; live guidance, counted stop and the over-cap end with nothing kept; result screen g + m/s²,
+first-session text, sources, jacket hides timing; breaks screen time-rule copy, voice gated by its flag, test outcome
+text), `modules/ride-engine/src/__tests__/drillVoice.test.ts` (schema accepts the real core output fixture, options sent
+as JSON, strict validation, rejections, voice round trip, unavailable engine).
+
+Perf: the drill screen processes ticks in a zustand transient subscription and re-renders only on a phase or count
+change; the current speed is its own selector component that returns the drawn string (audit-app P2).
